@@ -689,11 +689,7 @@ pub unsafe fn run_boot_menu(
         return (BootAction::MacOs, settings);
     }
 
-    // Emit single-line serial marker so headless QEMU automation can send `[L]` cleanly
-    print_ascii_serial(
-        con_out,
-        "[Silica] [L]=ARM64 Linux | [M]=macOS | [G]=GPU Fast-Test | [B]=Boot Manager\n",
-    );
+    print_ascii_serial(con_out, "[Silica] UEFI Boot Menu ready\n");
 
     let canvas = GopCanvas::new(gop_base, gop_w, gop_h, gop_row_bytes);
     if !con_out.is_null() {
@@ -729,37 +725,6 @@ pub unsafe fn run_boot_menu(
 
             match page {
                 MenuPage::Main => {
-                    if ch == b'l' as u16 || ch == b'L' as u16 {
-                        clear_to_dark(&canvas);
-                        return (BootAction::Linux, settings);
-                    }
-                    if ch == b'm' as u16 || ch == b'M' as u16 {
-                        clear_to_dark(&canvas);
-                        return (BootAction::MacOs, settings);
-                    }
-                    if ch == b'g' as u16 || ch == b'G' as u16 {
-                        clear_to_dark(&canvas);
-                        return (BootAction::GpuFastTest, settings);
-                    }
-                    if ch == b'b' as u16 || ch == b'B' as u16 {
-                        page = MenuPage::BootManager;
-                        boot_sel = if settings.default_linux { 0 } else { 1 };
-                        if let Some(ref c) = canvas {
-                            draw_boot_manager_page(c, boot_sel, &settings);
-                        }
-                        continue;
-                    }
-                    if ch == b's' as u16 || ch == b'S' as u16 {
-                        page = MenuPage::Setup;
-                        setup_sel = 0;
-                        if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
-                        }
-                        continue;
-                    }
-                    if ch == b'r' as u16 || ch == b'R' as u16 {
-                        return (BootAction::Reboot, settings);
-                    }
                     if sc == 0x01 {
                         main_sel = if main_sel == 0 { 2 } else { main_sel - 1 };
                         if let Some(ref c) = canvas {
