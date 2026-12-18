@@ -1052,10 +1052,11 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                             rt_val
                         };
                         let va = clean_va & !0x3FFF;
-                        if (va >> 63) != 0 {
+                        // Only flush the kernel cache for kernel text VAs (not phystokv page-in aliases!)
+                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
-                        } else {
+                        } else if (va >> 63) == 0 {
                             let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
@@ -1063,9 +1064,6 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                     } else if cpu.current_el == 0 {
                         cache.invalidate_user_blocks();
                         mmu::signal_icache_shootdown(false);
-                    } else {
-                        cache.invalidate_all();
-                        mmu::signal_icache_shootdown(true);
                     }
                     continue;
                 }
@@ -1629,10 +1627,11 @@ pub fn run_ap_vcpu(
                             rt_val
                         };
                         let va = clean_va & !0x3FFF;
-                        if (va >> 63) != 0 {
+                        // Only flush the kernel cache for kernel text VAs (not phystokv page-in aliases!)
+                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
-                        } else {
+                        } else if (va >> 63) == 0 {
                             let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
@@ -1640,9 +1639,6 @@ pub fn run_ap_vcpu(
                     } else if cpu.current_el == 0 {
                         cache.invalidate_user_blocks();
                         mmu::signal_icache_shootdown(false);
-                    } else {
-                        cache.invalidate_all();
-                        mmu::signal_icache_shootdown(true);
                     }
                     continue;
                 }

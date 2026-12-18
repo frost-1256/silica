@@ -378,7 +378,9 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
             chain_patched,
             valid: true,
         };
-        self.bloom_mark(guest_pc);
+        if tag != Self::SHARED_DYLD_ASID {
+            self.bloom_mark(guest_pc);
+        }
         self.last_inv_page = None;
 
         // 2. O(1) incoming chain from the immediately preceding block (same ASID tag & epoch only)
