@@ -290,7 +290,7 @@ show_banner() {
 
 echo "<6>[init] banner start" >/dev/kmsg
 show_banner >/dev/tty0 2>&1
-echo "<6>[init] banner done, launching bash on tty0" >/dev/kmsg
+echo "<6>[init] banner done, launching bash on tty1" >/dev/kmsg
 
 SHELL_BIN=/bin/bash
 [ -x "$SHELL_BIN" ] || SHELL_BIN=/bin/sh
@@ -298,7 +298,8 @@ SHELL_BIN=/bin/bash
 chvt 1 2>/dev/null || true
 while true; do
     if [ -c /dev/tty1 ]; then
-        getty -n -l /bin/silica-shell 38400 tty1 linux 2>/dev/kmsg || /bin/sh -i </dev/tty1 >/dev/tty1 2>&1
+        setsid /bin/sh -c 'exec /bin/silica-shell </dev/tty1 >/dev/tty1 2>&1'
+        echo "<6>[init] shell exited rc=$?" >/dev/kmsg
     else
         /bin/sh -i
     fi
@@ -369,6 +370,7 @@ def main() -> None:
                 "export TERM=linux\n"
                 "export PS1='\\[\\e[1;36m\\]silica-arm64\\[\\e[0m\\]:\\[\\e[1;33m\\]\\w\\[\\e[0m\\]# '\n"
                 "cd /root 2>/dev/null || cd /\n"
+                "echo '<6>[silica-shell] starting on '$(tty 2>&1) >/dev/kmsg\n"
                 "if [ -x /bin/bash ] && /bin/bash -c true 2>/dev/null; then\n"
                 "    exec /bin/bash --rcfile /root/.bashrc -i\n"
                 "fi\n"

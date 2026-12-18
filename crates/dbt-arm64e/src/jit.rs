@@ -592,6 +592,22 @@ where
                     asm.and_rr(Reg64::Rax, Reg64::Rcx, true);
                 }
                 asm.mov_mr(Reg64::Rbx, CpuState::OFF_DAIF, Reg64::Rax);
+                // If unmasking IRQ/FIQ while an interrupt is already pending (e.g. Linux `do_idle`
+                // calling `local_irq_enable()` right after `WFI`), exit the JIT block immediately
+                // so the monitor delivers the pending IRQ before a chained loop re-masks DAIF.I!
+                if !is_set && (imm4 & 0x3) != 0 {
+                    asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_PENDING_SGI);
+                    asm.mov_rm(Reg64::Rdx, Reg64::Rbx, CpuState::OFF_PENDING_SPI_HI);
+                    asm.or_rr(Reg64::Rcx, Reg64::Rdx, true);
+                    asm.test_rr(Reg64::Rcx, Reg64::Rcx, true);
+                    let jz_no_irq = asm.jcc_rel8_placeholder(0x4); // JZ -> no pending IRQ
+                    asm.mov_ri64(Reg64::Rax, next_pc);
+                    asm.mov_mr(Reg64::Rbx, CpuState::OFF_PC, Reg64::Rax);
+                    asm.mov_ri64(Reg64::Rax, ExitReason::NextBlock as u64);
+                    asm.pop(Reg64::Rbx);
+                    asm.ret();
+                    asm.patch_rel8_here(jz_no_irq);
+                }
             }
             Insn::MsrPan { imm1 } => {
                 asm.mov_ri64(Reg64::Rax, u64::from(imm1) << 22);
@@ -822,6 +838,25 @@ where
                 if let Some(off) = off {
                     load_gpr(&mut asm, Reg64::Rax, rt, false);
                     asm.mov_mr(Reg64::Rbx, off, Reg64::Rax);
+                    if sr == sysreg::DAIF {
+                        // If writing DAIF unmasks IRQ (bit 7 == 0) while an IRQ is pending,
+                        // exit immediately so the monitor delivers it before re-masking.
+                        asm.mov_ri64(Reg64::Rcx, 0x80);
+                        asm.test_rr(Reg64::Rax, Reg64::Rcx, true);
+                        let jnz_masked = asm.jcc_rel8_placeholder(0x5); // JNZ -> still masked
+                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_PENDING_SGI);
+                        asm.mov_rm(Reg64::Rdx, Reg64::Rbx, CpuState::OFF_PENDING_SPI_HI);
+                        asm.or_rr(Reg64::Rcx, Reg64::Rdx, true);
+                        asm.test_rr(Reg64::Rcx, Reg64::Rcx, true);
+                        let jz_no_irq = asm.jcc_rel8_placeholder(0x4); // JZ -> no pending IRQ
+                        asm.mov_ri64(Reg64::Rax, next_pc);
+                        asm.mov_mr(Reg64::Rbx, CpuState::OFF_PC, Reg64::Rax);
+                        asm.mov_ri64(Reg64::Rax, ExitReason::NextBlock as u64);
+                        asm.pop(Reg64::Rbx);
+                        asm.ret();
+                        asm.patch_rel8_here(jz_no_irq);
+                        asm.patch_rel8_here(jnz_masked);
+                    }
                 }
                 }
                 // Trap MMU-activating / page-table / GIC SGI writes to the Ring 0 monitor
