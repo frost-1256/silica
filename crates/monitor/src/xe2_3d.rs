@@ -60,10 +60,23 @@ pub(crate) enum SurfFmt {
 }
 
 static LAST_RCS_FAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static RCS_TO_FENCE: AtomicU64 = AtomicU64::new(0); // (fval << 32) | seq
+static RCS_TO_RING: AtomicU64 = AtomicU64::new(0);  // (head << 32) | tail
+static RCS_TO_STAT: AtomicU64 = AtomicU64::new(0);  // (ipehr << 32) | elst
 
 #[inline]
 pub(crate) fn last_fail_code() -> u32 {
     LAST_RCS_FAIL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn rcs_timeout_diag() -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let f = RCS_TO_FENCE.load(Ordering::Acquire);
+    if f == 0 {
+        return None;
+    }
+    let r = RCS_TO_RING.load(Ordering::Acquire);
+    let s = RCS_TO_STAT.load(Ordering::Acquire);
+    Some(((f >> 32) as u32, f as u32, (r >> 32) as u32, r as u32, s as u32, (s >> 32) as u32))
 }
 
 #[derive(Clone, Copy)]
@@ -596,6 +609,13 @@ impl Rcs3dEngine {
             }
             core::hint::spin_loop()
         }
+        let fval = unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } as u32;
+        let head_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF);
+        let elst_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_EXECLIST_STATUS_LO);
+        let ipehr_now = mmio_r32(self.bar, REG_RCS0_BASE + 0x68);
+        RCS_TO_RING.store(((head_now as u64) << 32) | (tail as u64), Ordering::Release);
+        RCS_TO_STAT.store(((ipehr_now as u64) << 32) | (elst_now as u64), Ordering::Release);
+        RCS_TO_FENCE.store(((fval as u64) << 32) | ((self.seq as u32) as u64).max(1), Ordering::Release);
         self.timed_out = true;
         LAST_RCS_FAIL.store(0xA, Ordering::Relaxed);
         RCS_3D_READY.store(false, Ordering::Release);

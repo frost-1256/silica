@@ -617,8 +617,8 @@ pub fn blit_bgra_paged(
     }
 }
 
-/// Draw a compact single-line live status HUD at the very top edge (`y = 0..10` or `0..14`)
-/// directly on UEFI GOP so real bare-metal hardware without COM1 shows live boot & GPU telemetry.
+/// Draw a compact single-line live status HUD at the bottom edge (or top edge for fatal errors)
+/// directly on UEFI GOP so real bare-metal hardware shows telemetry without covering the macOS menu bar.
 pub fn draw_hud_line(text: &str, fatal: bool) {
     unsafe {
         let fb = &mut *core::ptr::addr_of_mut!(FB);
@@ -628,10 +628,11 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
         let bg = if fatal { 0x00A0_1010u32 } else { 0x0008_121Eu32 };
         let fg = if fatal { 0x00FF_FFFFu32 } else { 0x0055_EEFFu32 };
         let bar_h = if fatal { 14usize } else { 10usize };
+        let bar_y0 = if fatal { 0usize } else { fb.height - bar_h };
         let max_chars = (fb.width / 8).min(text.len() + 2);
         let bar_w = (max_chars * 8).min(fb.width);
-        let y_off = if fatal { 3usize } else { 1usize };
-        for y in 0..bar_h {
+        let y_off = bar_y0 + if fatal { 3usize } else { 1usize };
+        for y in bar_y0..(bar_y0 + bar_h) {
             let row = fb.base.add(y * fb.stride_px);
             for x in 0..bar_w {
                 core::ptr::write_volatile(row.add(x), bg);
@@ -655,14 +656,21 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
             }
         }
         // Invalidate only the shadow-FB rows overlapped by the HUD bar so the next GUI SWAP
-        // cleanly refreshes the macOS menu bar without triggering a full-screen redraw.
-        if fb.shadow_valid && !fb.shadow.is_null() && fb.shadow_scale > 0 && fb.shadow_off_y < bar_h {
-            let overlap_px = bar_h - fb.shadow_off_y;
-            let inv_rows = overlap_px.div_ceil(fb.shadow_scale).min(fb.shadow_h);
-            let count = inv_rows.saturating_mul(fb.shadow_w).min(fb.shadow_pixels);
-            for i in 0..count {
-                let p = fb.shadow.add(i);
-                *p ^= 0xFFFF_FFFF;
+        // cleanly refreshes the overlapped strip without triggering a full-screen redraw.
+        if fb.shadow_valid && !fb.shadow.is_null() && fb.shadow_scale > 0 && fb.shadow_h > 0 {
+            let guest_y0 = fb.shadow_off_y;
+            let guest_y1 = guest_y0 + fb.shadow_h * fb.shadow_scale;
+            let ov_y0 = bar_y0.max(guest_y0);
+            let ov_y1 = (bar_y0 + bar_h).min(guest_y1);
+            if ov_y1 > ov_y0 {
+                let r0 = (ov_y0 - guest_y0) / fb.shadow_scale;
+                let r1 = (ov_y1 - guest_y0).div_ceil(fb.shadow_scale).min(fb.shadow_h);
+                let start = r0.saturating_mul(fb.shadow_w);
+                let end = r1.saturating_mul(fb.shadow_w).min(fb.shadow_pixels);
+                for i in start..end {
+                    let p = fb.shadow.add(i);
+                    *p ^= 0xFFFF_FFFF;
+                }
             }
         }
     }

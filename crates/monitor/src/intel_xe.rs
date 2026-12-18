@@ -563,7 +563,33 @@ fn write_context(lrc_phys: u64, ppgtt_phys: u64, b: u32, ring: u32, head: u32, t
     clflush_range(lrc_phys + 4096, 4096);
 }
 
+static BCS_TO_FENCE: AtomicU64 = AtomicU64::new(0); // (fval << 32) | seq
+static BCS_TO_RING: AtomicU64 = AtomicU64::new(0);  // (head << 32) | tail
+static BCS_TO_STAT: AtomicU64 = AtomicU64::new(0);  // (fw_ack << 32) | elst
+
+pub(crate) fn bcs_timeout_diag() -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let f = BCS_TO_FENCE.load(Ordering::Acquire);
+    if f == 0 {
+        return None;
+    }
+    let r = BCS_TO_RING.load(Ordering::Acquire);
+    let s = BCS_TO_STAT.load(Ordering::Acquire);
+    Some(((f >> 32) as u32, f as u32, (r >> 32) as u32, r as u32, s as u32, (s >> 32) as u32))
+}
+
+fn ensure_forcewake(bar: u64) {
+    let gt_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_GT_MTL) | mmio_r32(bar, REG_FORCEWAKE_ACK_GT);
+    if (gt_ack & 1) == 0 {
+        let _ = forcewake_acquire_any(bar, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT);
+    }
+    let rnd_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_RENDER);
+    if (rnd_ack & 1) == 0 {
+        let _ = forcewake_acquire_any(bar, REG_FORCEWAKE_RENDER, REG_FORCEWAKE_ACK_RENDER, REG_FORCEWAKE_ACK_RENDER);
+    }
+}
+
 fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
+    ensure_forcewake(bar);
     if first_init {
         mmio_w32(bar, b + RING_HWS_PGA_OFF, lrc);
         mmio_w32(bar, b + RING_MODE_OFF, 0x80008);
@@ -974,6 +1000,14 @@ impl BcsEngine {
             core::hint::spin_loop();
         }
         // A timeout leaves ownership of the ring and mappings uncertain.
+        let fval = unsafe { core::ptr::read_volatile((out + 64) as *const u64) } as u32;
+        let head_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF);
+        let elst_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_EXECLIST_STATUS_LO);
+        let fw_ack = (mmio_r32(self.bar, REG_FORCEWAKE_ACK_GT_MTL) & 0xFFFF)
+            | ((mmio_r32(self.bar, REG_FORCEWAKE_ACK_RENDER) & 0xFFFF) << 16);
+        BCS_TO_RING.store(((head_now as u64) << 32) | (tail as u64), Ordering::Release);
+        BCS_TO_STAT.store(((fw_ack as u64) << 32) | (elst_now as u64), Ordering::Release);
+        BCS_TO_FENCE.store(((fval as u64) << 32) | ((seq as u32) as u64).max(1), Ordering::Release);
         self.timed_out = true;
         BCS_COPY_READY.store(false, Ordering::Release);
         BCS_FILL_READY.store(false, Ordering::Release);
