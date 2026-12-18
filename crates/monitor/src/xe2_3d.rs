@@ -65,6 +65,8 @@ static RCS_TO_RING: AtomicU64 = AtomicU64::new(0);  // (head << 32) | tail
 static RCS_TO_STAT: AtomicU64 = AtomicU64::new(0);  // (ipehr << 32) | elst
 static RCS_TO_CSB: AtomicU64 = AtomicU64::new(0);   // (hws_wr << 32) | csb_ptr
 static RCS_TO_IIR: AtomicU64 = AtomicU64::new(0);   // (el_ctrl << 32) | ring_iir
+static RCS_TO_CSB_HWS: AtomicU64 = AtomicU64::new(0);
+static RCS_TO_CSB_MMIO: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn last_fail_code() -> u32 {
@@ -631,7 +633,7 @@ impl Rcs3dEngine {
             self.bar,
             REG_RCS0_BASE,
             GGTT + slot as u32,
-            super::context_id(self.seq),
+            ((self.seq & 1) as u32) + 1,
             first_init,
         );
         for _ in 0..2_000_000 {
@@ -652,13 +654,19 @@ impl Rcs3dEngine {
         let csb_ptr_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF);
         let ring_iir_now = mmio_r32(self.bar, REG_RCS0_BASE + 0xA4);
         let el_ctrl_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_EL_CTRL_OFF);
-        clflush_range(self.dma + RCS_HWS_DMA + 0x80, 128);
+        clflush_range(self.dma + RCS_HWS_DMA + 0x40, 192);
         let hws_wr_now = unsafe { core::ptr::read_volatile((self.dma + RCS_HWS_DMA + 0xBC) as *const u32) };
+        let wr_idx = (csb_ptr_now & 0xF).min(11) as u64;
+        let csb_hws = unsafe { core::ptr::read_volatile((self.dma + RCS_HWS_DMA + 0x40 + wr_idx * 8) as *const u64) };
+        let csb_mmio_lo = mmio_r32(self.bar, REG_RCS0_BASE + 0x370 + (wr_idx as u32) * 8);
+        let csb_mmio_hi = mmio_r32(self.bar, REG_RCS0_BASE + 0x374 + (wr_idx as u32) * 8);
         RCS_TO_RING.store(((head_now as u64) << 32) | (tail as u64), Ordering::Release);
         RCS_TO_STAT.store(((ipehr_now as u64) << 32) | (elst_now as u64), Ordering::Release);
         RCS_TO_FENCE.store(((fval as u64) << 32) | ((self.seq as u32) as u64).max(1), Ordering::Release);
         RCS_TO_CSB.store(((hws_wr_now as u64) << 32) | (csb_ptr_now as u64), Ordering::Release);
         RCS_TO_IIR.store(((el_ctrl_now as u64) << 32) | (ring_iir_now as u64), Ordering::Release);
+        RCS_TO_CSB_HWS.store(csb_hws, Ordering::Release);
+        RCS_TO_CSB_MMIO.store(((csb_mmio_hi as u64) << 32) | (csb_mmio_lo as u64), Ordering::Release);
         self.timed_out = true;
         super::reset_engine(self.bar, 1 << 1);
         self.scrub_guest_windows();
@@ -1075,18 +1083,17 @@ pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob, fast: bool) -> bool {
         }
         let csb = RCS_TO_CSB.load(Ordering::Acquire);
         let stat = RCS_TO_STAT.load(Ordering::Acquire);
-        let iir = RCS_TO_IIR.load(Ordering::Acquire);
         let _ = writeln!(
             SerialPort,
-            "[intel-xe] RCS0 rcs12=(ok={}, pass={}/12, seq={}, pre_ptr={:#x}, hws_wr={:#x}, pre_elst={:#x}, iir={:#x}, ctrl={:#x})",
+            "[intel-xe] RCS0 rcs12=(ok={}, pass={}/12, seq={}, pre_ptr={:#x}, hws_wr={:#x}, pre_elst={:#x}, hws={:#x}, mmio={:#x})",
             pass == 12,
             pass,
             e.seq,
             csb as u32,
             (csb >> 32) as u32,
             stat as u32,
-            iir as u32,
-            (iir >> 32) as u32
+            RCS_TO_CSB_HWS.load(Ordering::Acquire),
+            RCS_TO_CSB_MMIO.load(Ordering::Acquire)
         );
     }
     let live = solid && !e.timed_out;
