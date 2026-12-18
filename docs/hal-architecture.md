@@ -55,7 +55,7 @@ flowchart TB
 ```
 
 ### 設計の絶対原則
-1. **100% クリーンルーム `#![no_std]` Rust（MIT / Apache-2.0）**：GPL コード・外部 OS（Linux/Mesa）への依存ゼロ。UEFI から直起動し、x86_64 `CR3` ハードウェアシャドウ MMU を Ring 0 で直接操る優位性を維持する。
+1. **100% クリーンルーム `#![no_std]` Rust（AGPL-3.0-or-later）**：外部 OS（Linux/Mesa）やサードパーティ GPLv2 コードへの依存ゼロ。UEFI から直起動し、x86_64 `CR3` ハードウェアシャドウ MMU を Ring 0 で直接操る優位性を維持する。
 2. **ゼロアロケーション & 割り込み安全**：すべての HAL トレイトはヒープ確保不要（固定長バッファ・静的ステート）、再入禁止（`AtomicBool` ロック時は即 `false` を返してフォールバック）。
 3. **実機 Readback 自己検証ゲート**：各バックエンドの機能（2D Fill / 2D Copy / 3D Solid / 3D Tex / 3D Blend / A8 / GOP Scanout / HWP 等）は初期化時にハードウェア検証を通過したものだけ有効化し、失敗時は自動で安全なフォールバックへ退避する。
 4. **破壊的ハードウェア操作の禁止**：UEFI GOP 低位 GGTT (`< 0x1000_0000`) や稼働中 Display Pipe レジスタへの書き込み、未検証の EC 書き込みは禁止。

@@ -71,9 +71,11 @@ SMP=1 TIMEOUT_SECS=20 bash scripts/run-ovmf.sh
 
 ## Legal & Clean-Room Notice
 
-- All source code in this repository is **100% clean-room** dual-licensed under **MIT OR Apache-2.0**.
+- All source code in this repository is **100% clean-room** and licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.
 - **No proprietary OS images, kernelcaches, firmware blobs, or copyrighted vendor binaries are included** in this repository. Users must supply their own lawfully obtained OS images and hardware firmware files on their local ESP.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Copyright (C) 2026 Silica Contributors.
+
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
