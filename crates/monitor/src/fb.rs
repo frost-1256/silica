@@ -7,6 +7,11 @@ struct FbConsole {
     shadow: *mut u32,
     shadow_pixels: usize,
     shadow_valid: bool,
+    shadow_w: usize,
+    shadow_h: usize,
+    shadow_scale: usize,
+    shadow_off_y: usize,
+    shadow_fmt: u32,
     width: usize,
     height: usize,
     stride_px: usize,
@@ -16,6 +21,7 @@ struct FbConsole {
     rows: usize,
     enabled: bool,
     gui_active: bool,
+    cleared_for_gui: bool,
     row_dirty_cols: [u16; 256],
 }
 
@@ -24,6 +30,11 @@ static mut FB: FbConsole = FbConsole {
     shadow: core::ptr::null_mut(),
     shadow_pixels: 0,
     shadow_valid: false,
+    shadow_w: 0,
+    shadow_h: 0,
+    shadow_scale: 0,
+    shadow_off_y: 0,
+    shadow_fmt: 0,
     width: 0,
     height: 0,
     stride_px: 0,
@@ -33,6 +44,7 @@ static mut FB: FbConsole = FbConsole {
     rows: 0,
     enabled: false,
     gui_active: false,
+    cleared_for_gui: false,
     row_dirty_cols: [0; 256],
 };
 
@@ -362,7 +374,8 @@ pub fn blit_bgra_paged(
         if !fb.enabled || fb.base.is_null() || pt_phys == 0 {
             return (0, 0);
         }
-        let first_gui_frame = !fb.gui_active;
+        let first_gui_frame = !fb.cleared_for_gui;
+        fb.cleared_for_gui = true;
         fb.gui_active = true;
         let scale = if width * 2 <= fb.width && height * 2 <= fb.height { 2 } else { 1 };
         let copy_w = width.min(fb.width / scale);
@@ -370,6 +383,15 @@ pub fn blit_bgra_paged(
         let off_x = (fb.width.saturating_sub(copy_w * scale)) / 2;
         let off_y = (fb.height.saturating_sub(copy_h * scale)) / 2;
         let use_shadow = !fb.shadow.is_null() && (copy_w * copy_h) <= fb.shadow_pixels;
+        if fb.shadow_valid
+            && (fb.shadow_w != copy_w
+                || fb.shadow_h != copy_h
+                || fb.shadow_scale != scale
+                || fb.shadow_off_y != off_y
+                || fb.shadow_fmt != pixel_format)
+        {
+            fb.shadow_valid = false;
+        }
 
         if first_gui_frame {
             // Fast 64-bit clear of early boot text console across the entire physical GOP display once
@@ -585,6 +607,11 @@ pub fn blit_bgra_paged(
         }
         if use_shadow {
             fb.shadow_valid = true;
+            fb.shadow_w = copy_w;
+            fb.shadow_h = copy_h;
+            fb.shadow_scale = scale;
+            fb.shadow_off_y = off_y;
+            fb.shadow_fmt = pixel_format;
         }
         (non_zero, center_px)
     }
@@ -594,7 +621,7 @@ pub fn blit_bgra_paged(
 /// directly on UEFI GOP so real bare-metal hardware without COM1 shows live boot & GPU telemetry.
 pub fn draw_hud_line(text: &str, fatal: bool) {
     unsafe {
-        let fb = &*core::ptr::addr_of!(FB);
+        let fb = &mut *core::ptr::addr_of_mut!(FB);
         if !fb.enabled || fb.base.is_null() || fb.width < 160 || fb.height < 20 {
             return;
         }
@@ -625,6 +652,17 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
                         core::ptr::write_volatile(row.add(gx), fg);
                     }
                 }
+            }
+        }
+        // Invalidate only the shadow-FB rows overlapped by the HUD bar so the next GUI SWAP
+        // cleanly refreshes the macOS menu bar without triggering a full-screen redraw.
+        if fb.shadow_valid && !fb.shadow.is_null() && fb.shadow_scale > 0 && fb.shadow_off_y < bar_h {
+            let overlap_px = bar_h - fb.shadow_off_y;
+            let inv_rows = overlap_px.div_ceil(fb.shadow_scale).min(fb.shadow_h);
+            let count = inv_rows.saturating_mul(fb.shadow_w).min(fb.shadow_pixels);
+            for i in 0..count {
+                let p = fb.shadow.add(i);
+                *p ^= 0xFFFF_FFFF;
             }
         }
     }

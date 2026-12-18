@@ -80,9 +80,9 @@ impl Layout {
             || !(1..=4096).contains(&self.h)
             || self.pitch < self.w * bpp
             || self.pitch > 1 << 18
-            || self.pitch % bpp != 0
+            || self.pitch % 64 != 0
             || self.offset >= 16384
-            || self.offset % bpp != 0
+            || self.offset % 64 != 0
         {
             return None;
         }
@@ -652,13 +652,20 @@ impl Rcs3dEngine {
         let pages_16k = byte_len.div_ceil(16384);
         let new_ptes = pages_16k * 4;
         for i in 0..pages_16k {
-            let Some(pa) = page_fn(i) else { return false };
-            if pa & 16383 != 0
-                || !crate::valid_guest_range(pa, 16384)
-                || (pa < self.dma + 0x400000 && pa + 16384 > self.dma)
-            {
+            let valid_pa = page_fn(i).filter(|&pa| {
+                pa & 16383 == 0
+                    && crate::valid_guest_range(pa, 16384)
+                    && !(pa < self.dma + 0x400000 && pa + 16384 > self.dma)
+            });
+            let Some(pa) = valid_pa else {
+                let clear_ptes = (i * 4).max(*prev_used);
+                if clear_ptes > 0 {
+                    pt[..clear_ptes].fill(0);
+                    clflush_range(self.dma + pt_base, clear_ptes.max(4) * 8);
+                    *prev_used = 0;
+                }
                 return false;
-            }
+            };
             if flush.contains(&i) {
                 clflush_range(pa, 16384);
             }
@@ -975,6 +982,14 @@ pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob) -> bool {
             input, constant, raw, fixed
         );
     }
+    // Clear scratch PPGTT mappings installed by boot probes before exposing RCS0 to guest draws.
+    for pt_off in [RT_PT, TEX_PT] {
+        let pt = unsafe { core::slice::from_raw_parts_mut((dma + pt_off) as *mut u64, 4) };
+        pt.fill(0);
+        clflush_range(dma + pt_off, 64);
+    }
+    e.rt_pt_used = 0;
+    e.tex_pt_used = 0;
     let live = solid && !e.timed_out;
     RCS_TEX_READY.store(tex && live, Ordering::Release);
     RCS_BLEND_READY.store(blend && live, Ordering::Release);

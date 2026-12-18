@@ -17,7 +17,7 @@ pub mod virtio_input;
 pub mod virtio_net;
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use cpuid::HostCpuFeatures;
 use dbt_arm64e::{BlockCache, CpuState, ExitReason, sysreg};
 use macho_adt::{
@@ -31,9 +31,9 @@ static mut AP_BLOCK_CACHE: BlockCache<'static, 32768> = BlockCache::empty();
 static mut GUEST_STACK: [u8; 16 * 1024] = [0; 16 * 1024];
 /// Hardware-verified reference `(page_va, page_pa)` of the primary macOS `dyld_shared_cache`
 /// (`0x1_8000_0000..0x2_8000_0000`) plus per-ASID state (`0=unknown, 1=primary shared, 2=private/DriverKit`).
-static mut DYLD_REF_VA: u64 = 0;
-static mut DYLD_REF_PA: u64 = 0;
-static mut ASID_DYLD_SHARED: [u8; 4096] = [0; 4096];
+static DYLD_REF_VA: AtomicU64 = AtomicU64::new(0);
+static DYLD_REF_PA: AtomicU64 = AtomicU64::new(0);
+static ASID_DYLD_SHARED: [AtomicU8; 4096] = [const { AtomicU8::new(0) }; 4096];
 
 /// Dynamic physical range of the allocated guest RAM arena (supports real x86_64 PCs
 /// where 2 GiB free RAM may live at any address above 4 GiB, not only `0x2_0000_0000`).
@@ -597,8 +597,12 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
     loop {
         loop_iters += 1;
         cpu.pending_sgi |= smp::take_pending_sgi(0);
-        if smp::online_cpu_count() > 1 && mmu::check_tlb_shootdown_cpu(0) {
-            cache.invalidate_user_blocks();
+        if smp::online_cpu_count() > 1 {
+            match mmu::check_tlb_shootdown_cpu(0) {
+                2 => cache.invalidate_all(),
+                1 => cache.invalidate_user_blocks(),
+                _ => {}
+            }
         }
         if let Some(intid) = idt::poll_delayed_irq() {
             if intid < 64 {
@@ -792,6 +796,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                         cpu.sp_sel = 1;
                     }
                     cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
                     cache.clear_last_slot();
                     if el0_eret_count >= 8000 && (cpu.pc < 0x1_0000_0000 || cpu.pc >= 0x2_0000_0000) {
                         let _ = writeln!(com, "[exc] EL0 Insn Abort: PC={:#x} LR={:#x} SP={:#x}", cpu.pc, cpu.x[30], cpu.sp);
@@ -803,34 +808,38 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 // (keeps DriverKit's separate shared region at 0x1_8000_0000..0x2_8000_0000 isolated!)
                 if cur_asid != 0 && (0x1_8000_0000..0x2_8000_0000).contains(&cpu.pc) {
                     let slot = (cur_asid & 0x0FFF) as usize;
-                    let st = unsafe { ASID_DYLD_SHARED[slot] };
+                    let st = ASID_DYLD_SHARED[slot].load(Ordering::Acquire);
                     if st == 0 {
                         let pc_page = cpu.pc & !0x3FFF;
                         let phys_page = par & 0x0000_FFFF_FFFF_C000;
-                        unsafe {
-                            if DYLD_REF_VA == 0 {
-                                DYLD_REF_VA = pc_page;
-                                DYLD_REF_PA = phys_page;
-                                ASID_DYLD_SHARED[slot] = 1;
+                        let ref_va = DYLD_REF_VA.load(Ordering::Acquire);
+                        if ref_va == 0 {
+                            DYLD_REF_PA.store(phys_page, Ordering::Release);
+                            if DYLD_REF_VA
+                                .compare_exchange(0, pc_page, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                ASID_DYLD_SHARED[slot].store(1, Ordering::Release);
+                                cache.set_asid_shared_dyld(cur_asid, true);
+                            }
+                        } else {
+                            let ref_pa = DYLD_REF_PA.load(Ordering::Acquire);
+                            let ref_par = mmu::translate_at(
+                                ref_va,
+                                cpu.ttbr0_el1,
+                                cpu.ttbr1_el1,
+                                cpu.mair_el1,
+                                cpu.tcr_el1,
+                                true,
+                            );
+                            if (ref_par & 1) == 0
+                                && (ref_par & 0x0000_FFFF_FFFF_C000) == ref_pa
+                            {
+                                ASID_DYLD_SHARED[slot].store(1, Ordering::Release);
                                 cache.set_asid_shared_dyld(cur_asid, true);
                             } else {
-                                let ref_par = mmu::translate_at(
-                                    DYLD_REF_VA,
-                                    cpu.ttbr0_el1,
-                                    cpu.ttbr1_el1,
-                                    cpu.mair_el1,
-                                    cpu.tcr_el1,
-                                    true,
-                                );
-                                if (ref_par & 1) == 0
-                                    && (ref_par & 0x0000_FFFF_FFFF_C000) == DYLD_REF_PA
-                                {
-                                    ASID_DYLD_SHARED[slot] = 1;
-                                    cache.set_asid_shared_dyld(cur_asid, true);
-                                } else {
-                                    ASID_DYLD_SHARED[slot] = 2;
-                                    cache.set_asid_shared_dyld(cur_asid, false);
-                                }
+                                ASID_DYLD_SHARED[slot].store(2, Ordering::Release);
+                                cache.set_asid_shared_dyld(cur_asid, false);
                             }
                         }
                     } else if st == 1 && !cache.is_asid_shared_dyld(cur_asid) {
@@ -984,7 +993,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                             let prev = unsafe { ASID_TTBR0[slot] };
                             if prev != 0 && prev != cpu.ttbr0_el1 {
                                 cache.invalidate_asid(asid);
-                                unsafe { ASID_DYLD_SHARED[slot] = 0; }
+                                ASID_DYLD_SHARED[slot].store(0, Ordering::Release);
                             }
                             unsafe { ASID_TTBR0[slot] = cpu.ttbr0_el1 };
                         }
@@ -1036,15 +1045,27 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                     let crm = (raw >> 8) & 0xF;
                     let op2 = (raw >> 5) & 0x7;
                     if crm == 5 && op2 == 1 {
-                        let va = rt_val & !0x3FFF;
-                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
+                        // Strip EL0 TBI0 top byte if canonical user address
+                        let clean_va = if (rt_val & 0x00FF_8000_0000_0000) == 0 {
+                            rt_val & 0x00FF_FFFF_FFFF_FFFF
+                        } else {
+                            rt_val
+                        };
+                        let va = clean_va & !0x3FFF;
+                        if (va >> 63) != 0 {
                             cache.invalidate_all();
-                        } else if (va >> 63) == 0 {
+                            mmu::signal_icache_shootdown(true);
+                        } else {
                             let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
                             cache.invalidate_user_page(cur_asid, va);
+                            mmu::signal_icache_shootdown(false);
                         }
                     } else if cpu.current_el == 0 {
                         cache.invalidate_user_blocks();
+                        mmu::signal_icache_shootdown(false);
+                    } else {
+                        cache.invalidate_all();
+                        mmu::signal_icache_shootdown(true);
                     }
                     continue;
                 }
@@ -1054,7 +1075,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                     1 => {
                         cache.invalidate_asid(tlbi_asid);
                         if tlbi_asid != 0 {
-                            unsafe { ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize] = 0; }
+                            ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize].store(0, Ordering::Release);
                         }
                     }
                     3 => {
@@ -1357,7 +1378,7 @@ pub fn run_ap_vcpu(
     let cache = unsafe { &mut *core::ptr::addr_of_mut!(AP_BLOCK_CACHE) };
     cache.init_buffer(code_cache);
     cpu.indirect_cache = cache.indirect_table_ptr();
-    let mut asid_ttbr0: [u64; 256] = [0; 256];
+    static mut AP_ASID_TTBR0: [u64; 4096] = [0; 4096];
     let mut loop_iters: u64 = 0;
 
     let _ = writeln!(com, "[smp] AP cpu{} entering Arm64e DBT at PC={:#x}", cpu_id, entry_phys);
@@ -1365,8 +1386,10 @@ pub fn run_ap_vcpu(
     loop {
         loop_iters += 1;
         cpu.pending_sgi |= smp::take_pending_sgi(cpu_id);
-        if mmu::check_tlb_shootdown_cpu(cpu_id) {
-            cache.invalidate_user_blocks();
+        match mmu::check_tlb_shootdown_cpu(cpu_id) {
+            2 => cache.invalidate_all(),
+            1 => cache.invalidate_user_blocks(),
+            _ => {}
         }
 
         if cpu.pending_sgi != 0 && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
@@ -1460,6 +1483,7 @@ pub fn run_ap_vcpu(
                         cpu.sp_sel = 1;
                     }
                     cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
                     cache.clear_last_slot();
                     cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
                     continue;
@@ -1501,6 +1525,7 @@ pub fn run_ap_vcpu(
                         cpu.sp_sel = 1;
                     }
                     cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
                     cache.clear_last_slot();
                     cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
                 }
@@ -1557,13 +1582,13 @@ pub fn run_ap_vcpu(
                         cache.clear_indirect_user();
                         let asid = (cpu.ttbr0_el1 >> 48) as u16;
                         if asid != 0 {
-                            let slot = (asid & 0xFF) as usize;
-                            let prev = asid_ttbr0[slot];
+                            let slot = (asid & 0x0FFF) as usize;
+                            let prev = unsafe { AP_ASID_TTBR0[slot] };
                             if prev != 0 && prev != cpu.ttbr0_el1 {
                                 cache.invalidate_asid(asid);
-                                unsafe { ASID_DYLD_SHARED[slot] = 0; }
+                                ASID_DYLD_SHARED[slot].store(0, Ordering::Release);
                             }
-                            asid_ttbr0[slot] = cpu.ttbr0_el1;
+                            unsafe { AP_ASID_TTBR0[slot] = cpu.ttbr0_el1 };
                         }
                     }
                     sysreg::TTBR1_EL1 => {
@@ -1597,15 +1622,27 @@ pub fn run_ap_vcpu(
                     let crm = (raw >> 8) & 0xF;
                     let op2 = (raw >> 5) & 0x7;
                     if crm == 5 && op2 == 1 {
-                        let va = rt_val & !0x3FFF;
-                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
+                        // Strip EL0 TBI0 top byte if canonical user address
+                        let clean_va = if (rt_val & 0x00FF_8000_0000_0000) == 0 {
+                            rt_val & 0x00FF_FFFF_FFFF_FFFF
+                        } else {
+                            rt_val
+                        };
+                        let va = clean_va & !0x3FFF;
+                        if (va >> 63) != 0 {
                             cache.invalidate_all();
-                        } else if (va >> 63) == 0 {
+                            mmu::signal_icache_shootdown(true);
+                        } else {
                             let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
                             cache.invalidate_user_page(cur_asid, va);
+                            mmu::signal_icache_shootdown(false);
                         }
                     } else if cpu.current_el == 0 {
                         cache.invalidate_user_blocks();
+                        mmu::signal_icache_shootdown(false);
+                    } else {
+                        cache.invalidate_all();
+                        mmu::signal_icache_shootdown(true);
                     }
                     continue;
                 }
@@ -1615,7 +1652,7 @@ pub fn run_ap_vcpu(
                     1 => {
                         cache.invalidate_asid(tlbi_asid);
                         if tlbi_asid != 0 {
-                            unsafe { ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize] = 0; }
+                            ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize].store(0, Ordering::Release);
                         }
                     }
                     3 => {

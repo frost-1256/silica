@@ -1595,11 +1595,14 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
         css.rsa_offset
     );
 
-    // 5. If GuC uKernel is already running (e.g. booted by firmware), report immediately
+    // 5. If GuC uKernel is already running (e.g. warm boot), still bring up BCS0/RCS0/xe2_3d
     let cur_ukernel = (guc_st_init >> GS_UKERNEL_SHIFT) & GS_UKERNEL_MASK;
     if cur_ukernel == GS_UKERNEL_READY {
         XE_GUC_READY.store(true, Ordering::Release);
         let _ = writeln!(com, "[intel-xe]   GuC ALREADY READY (GUC_STATUS={:#010x})!", guc_st_init);
+        if pat_ok && dma_size >= 0x400000 && dma_phys & 4095 == 0 && dma_phys <= (1u64 << 48) - 0x400000 {
+            test_bcs0_execlist(bar0, dma_phys, run_bcs_test);
+        }
         return true;
     }
 

@@ -7,7 +7,7 @@
 
 use core::arch::asm;
 use core::fmt::Write;
-use core::ptr::{read_unaligned, write_unaligned};
+use core::ptr::{read_unaligned, read_volatile, write_unaligned, write_volatile};
 use crate::serial::SerialPort;
 
 pub const VIRTIO_INPUT_PCI_DEV: u8 = 3;
@@ -87,6 +87,13 @@ struct VirtioInputState {
     mouse_pkt: [u8; 3],
     mouse_idx: usize,
     mouse_buttons: u8,
+    pending_keys: [(u16, u32); 32],
+    pending_key_head: usize,
+    pending_key_tail: usize,
+    pending_dx: i32,
+    pending_dy: i32,
+    pending_btn: u8,
+    pending_btn_dirty: bool,
     events_sent: u64,
 }
 
@@ -113,6 +120,13 @@ impl VirtioInputState {
             mouse_pkt: [0; 3],
             mouse_idx: 0,
             mouse_buttons: 0,
+            pending_keys: [(0, 0); 32],
+            pending_key_head: 0,
+            pending_key_tail: 0,
+            pending_dx: 0,
+            pending_dy: 0,
+            pending_btn: 0,
+            pending_btn_dirty: false,
             events_sent: 0,
         }
     }
@@ -707,13 +721,14 @@ unsafe fn drain_status_queue(s: &mut VirtioInputState) {
     {
         return;
     }
-    let avail_idx = unsafe { read_unaligned((q.avail_addr + 2) as *const u16) };
+    let avail_idx = unsafe { read_volatile((q.avail_addr + 2) as *const u16) };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     let mut completed = false;
     let mut steps = 0usize;
     while q.last_avail_idx != avail_idx && steps < QUEUE_SIZE as usize {
         steps += 1;
         let ring_slot = (q.last_avail_idx % QUEUE_SIZE) as u64;
-        let head = unsafe { read_unaligned((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
+        let head = unsafe { read_volatile((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
         q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         if head >= QUEUE_SIZE {
             continue;
@@ -722,15 +737,15 @@ unsafe fn drain_status_queue(s: &mut VirtioInputState) {
         let used_slot = (q.used_idx % QUEUE_SIZE) as u64;
         let used_elem = q.used_addr + 4 + used_slot * 8;
         unsafe {
-            write_unaligned(used_elem as *mut u32, head as u32);
-            write_unaligned((used_elem + 4) as *mut u32, 0u32);
+            write_volatile(used_elem as *mut u32, head as u32);
+            write_volatile((used_elem + 4) as *mut u32, 0u32);
         }
         q.used_idx = q.used_idx.wrapping_add(1);
         completed = true;
     }
     if completed {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        unsafe { write_unaligned((q.used_addr + 2) as *mut u16, q.used_idx); }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        unsafe { write_volatile((q.used_addr + 2) as *mut u16, q.used_idx); }
         s.isr_status |= 1;
         s.irq_pending = true;
     }
@@ -743,7 +758,8 @@ unsafe fn avail_eventq_slots(s: &VirtioInputState) -> u16 {
     if !q.enabled || !valid_guest_phys_range(q.avail_addr, 6 + (QUEUE_SIZE as u64) * 2) {
         return 0;
     }
-    let avail_idx = unsafe { read_unaligned((q.avail_addr + 2) as *const u16) };
+    let avail_idx = unsafe { read_volatile((q.avail_addr + 2) as *const u16) };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     avail_idx.wrapping_sub(q.last_avail_idx)
 }
 
@@ -757,12 +773,13 @@ unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u
     {
         return false;
     }
-    let avail_idx = unsafe { read_unaligned((q.avail_addr + 2) as *const u16) };
+    let avail_idx = unsafe { read_volatile((q.avail_addr + 2) as *const u16) };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     if q.last_avail_idx == avail_idx {
         return false;
     }
     let ring_slot = (q.last_avail_idx % QUEUE_SIZE) as u64;
-    let head = unsafe { read_unaligned((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
+    let head = unsafe { read_volatile((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
     if head >= QUEUE_SIZE {
         return false;
     }
@@ -782,12 +799,12 @@ unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u
     let used_slot = (q.used_idx % QUEUE_SIZE) as u64;
     let used_elem = q.used_addr + 4 + used_slot * 8;
     unsafe {
-        write_unaligned(used_elem as *mut u32, head as u32);
-        write_unaligned((used_elem + 4) as *mut u32, 8u32);
+        write_volatile(used_elem as *mut u32, head as u32);
+        write_volatile((used_elem + 4) as *mut u32, 8u32);
     }
     q.used_idx = q.used_idx.wrapping_add(1);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    unsafe { write_unaligned((q.used_addr + 2) as *mut u16, q.used_idx); }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    unsafe { write_volatile((q.used_addr + 2) as *mut u16, q.used_idx); }
     s.events_sent += 1;
     true
 }
@@ -916,46 +933,70 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
                 if code == 0 {
                     continue;
                 }
-                if avail_eventq_slots(kbd) >= 2 {
-                    let val = if released { 0u32 } else { 1u32 };
-                    let _ = push_event(kbd, EV_KEY, code, val);
-                    let _ = push_event(kbd, EV_SYN, SYN_REPORT, 0);
-                    kbd.isr_status |= 1;
-                    kbd_irq = Some(kbd.gic_intid);
+                let val = if released { 0u32 } else { 1u32 };
+                let next_tail = (kbd.pending_key_tail + 1) & 31;
+                if next_tail != kbd.pending_key_head {
+                    kbd.pending_keys[kbd.pending_key_tail] = (code, val);
+                    kbd.pending_key_tail = next_tail;
                 }
             }
         }
 
-        if mouse_ready && (mouse_dx != 0 || mouse_dy != 0 || mouse_btn_dirty) {
-            let needed = u16::from(mouse_dx != 0)
-                + u16::from(mouse_dy != 0)
-                + if mouse_btn_dirty { 3 } else { 0 }
-                + 1;
-            if avail_eventq_slots(mouse) >= needed {
-                let mut sent = false;
-                if mouse_dx != 0 {
-                    sent |= push_event(mouse, EV_REL, REL_X, mouse_dx.clamp(-127, 127) as u32);
-                }
-                if mouse_dy != 0 {
-                    sent |= push_event(mouse, EV_REL, REL_Y, mouse_dy.clamp(-127, 127) as u32);
-                }
-                if mouse_btn_dirty {
-                    let diff = mouse_btn_new ^ mouse.mouse_buttons;
-                    mouse.mouse_buttons = mouse_btn_new;
-                    if (diff & 1) != 0 {
-                        sent |= push_event(mouse, EV_KEY, BTN_LEFT, u32::from((mouse_btn_new & 1) != 0));
+        if kbd_ready {
+            while kbd.pending_key_head != kbd.pending_key_tail && avail_eventq_slots(kbd) >= 2 {
+                let (code, val) = kbd.pending_keys[kbd.pending_key_head];
+                kbd.pending_key_head = (kbd.pending_key_head + 1) & 31;
+                let _ = push_event(kbd, EV_KEY, code, val);
+                let _ = push_event(kbd, EV_SYN, SYN_REPORT, 0);
+                kbd.isr_status |= 1;
+                kbd_irq = Some(kbd.gic_intid);
+            }
+        }
+
+        if mouse_ready {
+            mouse.pending_dx = mouse.pending_dx.saturating_add(mouse_dx);
+            mouse.pending_dy = mouse.pending_dy.saturating_add(mouse_dy);
+            if mouse_btn_dirty {
+                mouse.pending_btn = mouse_btn_new;
+                mouse.pending_btn_dirty = true;
+            }
+            if mouse.pending_dx != 0 || mouse.pending_dy != 0 || mouse.pending_btn_dirty {
+                let needed = u16::from(mouse.pending_dx != 0)
+                    + u16::from(mouse.pending_dy != 0)
+                    + if mouse.pending_btn_dirty { 3 } else { 0 }
+                    + 1;
+                if avail_eventq_slots(mouse) >= needed {
+                    let mut sent = false;
+                    if mouse.pending_dx != 0 {
+                        let dx = mouse.pending_dx.clamp(-127, 127);
+                        mouse.pending_dx -= dx;
+                        sent |= push_event(mouse, EV_REL, REL_X, dx as u32);
                     }
-                    if (diff & 2) != 0 {
-                        sent |= push_event(mouse, EV_KEY, BTN_RIGHT, u32::from((mouse_btn_new & 2) != 0));
+                    if mouse.pending_dy != 0 {
+                        let dy = mouse.pending_dy.clamp(-127, 127);
+                        mouse.pending_dy -= dy;
+                        sent |= push_event(mouse, EV_REL, REL_Y, dy as u32);
                     }
-                    if (diff & 4) != 0 {
-                        sent |= push_event(mouse, EV_KEY, BTN_MIDDLE, u32::from((mouse_btn_new & 4) != 0));
+                    if mouse.pending_btn_dirty {
+                        let new_btn = mouse.pending_btn;
+                        let diff = new_btn ^ mouse.mouse_buttons;
+                        mouse.mouse_buttons = new_btn;
+                        mouse.pending_btn_dirty = false;
+                        if (diff & 1) != 0 {
+                            sent |= push_event(mouse, EV_KEY, BTN_LEFT, u32::from((new_btn & 1) != 0));
+                        }
+                        if (diff & 2) != 0 {
+                            sent |= push_event(mouse, EV_KEY, BTN_RIGHT, u32::from((new_btn & 2) != 0));
+                        }
+                        if (diff & 4) != 0 {
+                            sent |= push_event(mouse, EV_KEY, BTN_MIDDLE, u32::from((new_btn & 4) != 0));
+                        }
                     }
-                }
-                if sent {
-                    let _ = push_event(mouse, EV_SYN, SYN_REPORT, 0);
-                    mouse.isr_status |= 1;
-                    mouse_irq = Some(mouse.gic_intid);
+                    if sent {
+                        let _ = push_event(mouse, EV_SYN, SYN_REPORT, 0);
+                        mouse.isr_status |= 1;
+                        mouse_irq = Some(mouse.gic_intid);
+                    }
                 }
             }
         }

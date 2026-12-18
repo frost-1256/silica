@@ -90,6 +90,8 @@ pub enum Insn {
     Nop,
     /// Barrier (DMB/DSB/ISB)
     Barrier,
+    /// Clear exclusive monitor (`CLREX`)
+    Clrex,
     /// Cache maintenance (`IC`, `DC`)
     SysMaint,
     /// Data Cache Zero by VA (`DC ZVA, Xt`) — zeroes 64-byte cache line aligned down
@@ -514,6 +516,9 @@ pub fn decode(word: u32) -> Insn {
     if (word & 0xFFFF_F01F) == 0xD503_301F {
         let op2 = (word >> 5) & 7;
         let crm = (word >> 8) & 0xF;
+        if op2 == 2 {
+            return Insn::Clrex;
+        }
         if op2 == 6 || (op2 == 5 && (crm & 3) != 3) {
             return Insn::Nop;
         }
@@ -2489,8 +2494,9 @@ pub fn decode(word: u32) -> Insn {
         };
     }
 
-    // NEON UADDLV Hd, Vn.8B (0x2E30_3800) / ADDV Bd, Vn.8B (0x0E31_B800)
-    if (word & 0xFFFF_FC00) == 0x2E30_3800 || (word & 0xFFFF_FC00) == 0x0E31_B800 {
+    // NEON UADDLV Hd, Vn.8B (0x2E30_3800) — unsigned widening sum (16-bit result)
+    // Note: ADDV Bd, Vn.8B (0x0E31_B800) falls through to Insn::Addv below for 8-bit wrapping sum.
+    if (word & 0xFFFF_FC00) == 0x2E30_3800 {
         return Insn::Uaddlv8b {
             vd: (word & 0x1F) as u8,
             vn: ((word >> 5) & 0x1F) as u8,

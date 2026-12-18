@@ -445,12 +445,17 @@ where
                 // x86_64 is natively TSO; mfence covers full DMB SY / DSB ordering
                 asm.mfence();
             }
+            Insn::Clrex => {
+                asm.xor_rr(Reg64::Rax, Reg64::Rax, false);
+                asm.mov_mr(Reg64::Rbx, CpuState::OFF_EXCL_ADDR, Reg64::Rax);
+            }
             Insn::SysMaint => {
                 // IC / DC: no-op in baseline bringup
             }
             Insn::DcZva { rt } => {
                 // Zero 64-byte cache line aligned down from X[rt]
                 load_gpr(&mut asm, Reg64::Rcx, rt, false);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rt, is_el0);
                 asm.mov_ri64(Reg64::Rdx, !63u64);
                 asm.and_rr(Reg64::Rcx, Reg64::Rdx, true);
                 asm.pxor_xx(0, 0);
@@ -1529,10 +1534,11 @@ where
                     asm.mov_rm(Reg64::Rdx, Reg64::Rbx, CpuState::OFF_EXCL_VAL_HI);
                     load_gpr(&mut asm, Reg64::R9, rt, false);
                     load_gpr(&mut asm, Reg64::Rcx, rt2, false);
-                    asm.push(Reg64::Rbx);
+                    // Save CpuState pointer (RBX) in RSI (no RSP change across #PF/#GP!)
+                    asm.mov_rr(Reg64::Rsi, Reg64::Rbx);
                     asm.mov_rr(Reg64::Rbx, Reg64::R9);
                     asm.lock_cmpxchg16b_m(Reg64::R8);
-                    asm.pop(Reg64::Rbx);
+                    asm.mov_rr(Reg64::Rbx, Reg64::Rsi);
                     asm.setcc_r8(0x5, Reg64::R8); // SETNE
                     asm.movzx8_rr(Reg64::R8, Reg64::R8);
                     asm.xor_rr(Reg64::Rax, Reg64::Rax, false);
@@ -1592,10 +1598,11 @@ where
                     load_gpr(&mut asm, Reg64::Rdx, (rs + 1) & 31, false);
                     load_gpr(&mut asm, Reg64::R9, rt, false);
                     load_gpr(&mut asm, Reg64::Rcx, (rt + 1) & 31, false);
-                    asm.push(Reg64::Rbx);
+                    // Save CpuState pointer (RBX) in RSI (no RSP change across #PF/#GP!)
+                    asm.mov_rr(Reg64::Rsi, Reg64::Rbx);
                     asm.mov_rr(Reg64::Rbx, Reg64::R9);
                     asm.lock_cmpxchg16b_m(Reg64::R8);
-                    asm.pop(Reg64::Rbx);
+                    asm.mov_rr(Reg64::Rbx, Reg64::Rsi);
                     store_gpr(&mut asm, rs, Reg64::Rax, false, true);
                     store_gpr(&mut asm, (rs + 1) & 31, Reg64::Rdx, false, true);
                 }
@@ -3060,6 +3067,7 @@ where
             }
             Insn::LdStSingle { vt, rn, nregs, elem_bytes, index, is_load, replicate, is_128, post_rm } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 for r in 0..nregs {
                     let v = (vt + r) & 31;
                     let mem_off = (r as i32) * (elem_bytes as i32);
@@ -3100,6 +3108,7 @@ where
                     }
                 }
                 if let Some(rm) = post_rm {
+                    load_gpr(&mut asm, Reg64::Rcx, rn, true);
                     if rm == 31 {
                         asm.mov_ri64(Reg64::Rdx, (nregs as u64) * (elem_bytes as u64));
                         asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
@@ -3113,6 +3122,7 @@ where
             Insn::LdStruct { vt, rn, nregs, interleave, elem_bytes, is_128, post_rm } => {
                 let reg_bytes: i32 = if is_128 { 16 } else { 8 };
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 if !interleave {
                     for r in 0..nregs {
                         let v = (vt + r) & 31;
@@ -3172,6 +3182,7 @@ where
             Insn::StStruct { vt, rn, nregs, interleave, elem_bytes, is_128, post_rm } => {
                 let reg_bytes: i32 = if is_128 { 16 } else { 8 };
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 if !interleave {
                     for r in 0..nregs {
                         let v = (vt + r) & 31;

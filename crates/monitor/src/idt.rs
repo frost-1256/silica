@@ -50,13 +50,14 @@ struct IdtDescriptor {
 #[repr(C, align(16))]
 struct IdtTable([IdtEntry; 256]);
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static mut IDT: IdtTable = IdtTable([IdtEntry::MISSING; 256]);
 static ACTIVE_CPU_PTRS: [AtomicU64; crate::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
-static mut DELAYED_IRQ_ACTIVE_MASK: u128 = 0;
-static mut DELAYED_IRQ_TICKS: [u32; 128] = [0; 128];
+static DELAYED_IRQ_ACTIVE_LO: AtomicU64 = AtomicU64::new(0);
+static DELAYED_IRQ_ACTIVE_HI: AtomicU64 = AtomicU64::new(0);
+static DELAYED_IRQ_TICKS: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 
 /// Register the active `CpuState` pointer for the current host CPU so `#PF` can safely deliver
 /// guest ARM64 Data Aborts in SMP mode.
@@ -75,13 +76,24 @@ fn get_active_cpu_ptr() -> u64 {
 /// (so MMIO submit paths finish enqueuing before completion IRQ delivery).
 pub fn schedule_delayed_irq(intid: u32, delay_iters: u32) {
     if intid < 128 {
-        unsafe {
-            let idx = intid as usize;
-            let d = delay_iters.max(1);
-            if DELAYED_IRQ_TICKS[idx] == 0 || d < DELAYED_IRQ_TICKS[idx] {
-                DELAYED_IRQ_TICKS[idx] = d;
+        let idx = intid as usize;
+        let d = delay_iters.max(1);
+        let mut cur = DELAYED_IRQ_TICKS[idx].load(Ordering::Relaxed);
+        while cur == 0 || d < cur {
+            match DELAYED_IRQ_TICKS[idx].compare_exchange_weak(
+                cur,
+                d,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
             }
-            DELAYED_IRQ_ACTIVE_MASK |= 1u128 << idx;
+        }
+        if idx < 64 {
+            DELAYED_IRQ_ACTIVE_LO.fetch_or(1u64 << idx, Ordering::Release);
+        } else {
+            DELAYED_IRQ_ACTIVE_HI.fetch_or(1u64 << (idx - 64), Ordering::Release);
         }
     }
 }
@@ -89,28 +101,49 @@ pub fn schedule_delayed_irq(intid: u32, delay_iters: u32) {
 /// Tick delayed IRQ countdown from the DBT loop; returns `Some(intid)` when ready.
 #[inline]
 pub fn poll_delayed_irq() -> Option<u32> {
-    unsafe {
-        let mut mask = DELAYED_IRQ_ACTIVE_MASK;
-        if mask == 0 {
-            return None;
-        }
-        let mut fired: Option<u32> = None;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= !(1u128 << idx);
-            let t = DELAYED_IRQ_TICKS[idx];
-            if t <= 1 {
-                if fired.is_none() {
-                    DELAYED_IRQ_TICKS[idx] = 0;
-                    DELAYED_IRQ_ACTIVE_MASK &= !(1u128 << idx);
+    let lo = DELAYED_IRQ_ACTIVE_LO.load(Ordering::Acquire);
+    let hi = DELAYED_IRQ_ACTIVE_HI.load(Ordering::Acquire);
+    let mut mask = (lo as u128) | ((hi as u128) << 64);
+    if mask == 0 {
+        return None;
+    }
+    let mut fired: Option<u32> = None;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= !(1u128 << idx);
+        let t = DELAYED_IRQ_TICKS[idx].load(Ordering::Acquire);
+        if t <= 1 {
+            if fired.is_none() {
+                if DELAYED_IRQ_TICKS[idx]
+                    .compare_exchange(t, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    if idx < 64 {
+                        DELAYED_IRQ_ACTIVE_LO.fetch_and(!(1u64 << idx), Ordering::AcqRel);
+                    } else {
+                        DELAYED_IRQ_ACTIVE_HI.fetch_and(!(1u64 << (idx - 64)), Ordering::AcqRel);
+                    }
+                    // Re-arm bit if another CPU concurrently rescheduled this INTID after we cleared ticks.
+                    if DELAYED_IRQ_TICKS[idx].load(Ordering::Acquire) != 0 {
+                        if idx < 64 {
+                            DELAYED_IRQ_ACTIVE_LO.fetch_or(1u64 << idx, Ordering::Release);
+                        } else {
+                            DELAYED_IRQ_ACTIVE_HI.fetch_or(1u64 << (idx - 64), Ordering::Release);
+                        }
+                    }
                     fired = Some(idx as u32);
                 }
-            } else {
-                DELAYED_IRQ_TICKS[idx] = t - 1;
             }
+        } else {
+            let _ = DELAYED_IRQ_TICKS[idx].compare_exchange(
+                t,
+                t - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
-        fired
     }
+    fired
 }
 
 /// Naked trampoline that cleanly unwinds a JIT basic block (`push rbx; ...`) and returns
@@ -168,15 +201,16 @@ extern "sysv64" fn rust_exception_handler(vector: u64, err_code: u64, rip: u64, 
 extern "sysv64" fn rust_page_fault_handler(
     cr2: u64,
     err_code: u64,
-    saved_rax: *mut u64,
+    regs: *mut SavedGpRegs,
     saved_rip: *mut u64,
     saved_rbx: u64,
 ) -> u64 {
-    match crate::mmu::handle_page_fault(cr2, err_code, saved_rax, saved_rip) {
+    match crate::mmu::handle_page_fault(cr2, err_code, regs, saved_rip) {
         crate::mmu::PfResult::Resolved => return 1,
         crate::mmu::PfResult::DataAbort { dfsc, is_write } => {
             let active = get_active_cpu_ptr();
-            if active != 0 && saved_rbx == active {
+            let in_jit = active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active);
+            if in_jit {
                 let cpu = unsafe { &mut *(active as *mut dbt_arm64e::cpu::CpuState) };
                 if cpu.vbar_el1 != 0 {
                     // Populate architectural ARM64 Data Abort syndrome & return state
@@ -203,7 +237,7 @@ extern "sysv64" fn rust_page_fault_handler(
     }
     let rip = unsafe { *saved_rip };
     let active = get_active_cpu_ptr();
-    if active != 0 && saved_rbx == active {
+    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active) {
         let cpu = unsafe { &*(active as *const dbt_arm64e::cpu::CpuState) };
         let mut com = SerialPort;
         let _ = writeln!(
@@ -245,16 +279,34 @@ extern "C" fn isr_df() {
 }
 
 #[repr(C)]
-struct SavedGpRegs {
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
-    rcx: u64,
-    rax: u64,
+pub struct SavedGpRegs {
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+}
+
+impl SavedGpRegs {
+    #[inline]
+    pub fn reg_mut(&mut self, reg: u8) -> Option<&mut u64> {
+        match reg {
+            0 => Some(&mut self.rax),
+            1 => Some(&mut self.rcx),
+            2 => Some(&mut self.rdx),
+            6 => Some(&mut self.rsi),
+            7 => Some(&mut self.rdi),
+            8 => Some(&mut self.r8),
+            9 => Some(&mut self.r9),
+            10 => Some(&mut self.r10),
+            11 => Some(&mut self.r11),
+            _ => None,
+        }
+    }
 }
 
 static GP_TBI_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -285,7 +337,7 @@ extern "sysv64" fn rust_gp_handler(
 ) {
     let rip = unsafe { *saved_rip };
     let active = get_active_cpu_ptr();
-    if active != 0 && saved_rbx == active {
+    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active) {
         let r = unsafe { &mut *regs };
         let cid = crate::smp::current_cpu_id();
         let raw_rcx = r.rcx;
@@ -463,10 +515,10 @@ extern "C" fn isr_pf() {
         "movdqu [rsp + 208], xmm13",
         "movdqu [rsp + 224], xmm14",
         "movdqu [rsp + 240], xmm15",
-        // [rbp + 72] = saved RAX, [rbp + 80] = CPU error_code, [rbp + 88] = faulting RIP
+        // [rbp + 8] = SavedGpRegs, [rbp + 80] = CPU error_code, [rbp + 88] = faulting RIP
         "mov rdi, cr2",
         "mov rsi, [rbp + 80]",
-        "lea rdx, [rbp + 72]",
+        "lea rdx, [rbp + 8]",
         "lea rcx, [rbp + 88]",
         "mov r8, rbx",
         "call {pf_handler}",

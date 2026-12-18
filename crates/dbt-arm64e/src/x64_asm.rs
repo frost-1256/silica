@@ -496,7 +496,10 @@ impl<'a> X64Emitter<'a> {
         match size_bytes {
             1 => {
                 self.emit_u8(0xF0);
-                self.rex(0, src.hi(), 0, base.hi());
+                let rex = 0x40 | (src.hi() << 2) | base.hi();
+                if rex != 0x40 || (src as u8) >= 4 {
+                    self.emit_u8(rex);
+                }
                 self.emit_u8(0x0F);
                 self.emit_u8(0xB0);
                 self.emit_modrm_disp(src.low(), base, 0);

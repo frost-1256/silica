@@ -936,4 +936,33 @@ mod tests {
         assert_eq!(out.x[0], tagged + 16, "post-index writeback must preserve TBI0 tag 0xAB");
         assert_eq!(buf[2], 0x99AA_BBCC_DDEE_FF00, "STR via tagged pointer must succeed inline");
     }
+
+    #[test]
+    fn regression_audit_addv8b_clrex_and_casp128() {
+        // 1. ADDV B0, V1.8B (0x0E31_B820) must wrap to 8-bit (0x80 + 0x80 = 0x00, NOT 0x0100)
+        // 2. CLREX (0xD503_3F5F) must clear cpu.excl_addr
+        // 3. 128-bit CASP X0, X1, X2, X3, [X4] (0x48A0_7C82) must work without corrupting RBX/RSP
+        #[repr(align(16))]
+        struct AlignedPair([u64; 2]);
+        let mut pair = AlignedPair([0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+        let prog: [u32; 4] = [
+            0x0E31_B820, // ADDV B0, V1.8B
+            0xD503_3F5F, // CLREX
+            0x4820_7C82, // CASP X0, X1, X2, X3, [X4]
+            0xD440_0020, // HLT #1
+        ];
+        let mut init = CpuState::new();
+        init.v[1] = [0x0000_0000_0000_8080, 0]; // 0x80 + 0x80 = 0x100 -> 8-bit wrap = 0x00
+        init.excl_addr = 0x1234_5678;
+        init.x[0] = 0x1111_2222_3333_4444;
+        init.x[1] = 0x5555_6666_7777_8888;
+        init.x[2] = 0xAAAA_BBBB_CCCC_DDDD;
+        init.x[3] = 0xEEEE_FFFF_0000_1111;
+        init.x[4] = pair.0.as_mut_ptr() as u64;
+
+        let out = run_program_with_isa(&prog, &init, HostIsa::detect_hardware());
+        assert_eq!(out.v[0], [0, 0], "ADDV.8B must truncate carry bits above bit 7");
+        assert_eq!(out.excl_addr, 0, "CLREX must clear exclusive monitor address");
+        assert_eq!(pair.0, [0xAAAA_BBBB_CCCC_DDDD, 0xEEEE_FFFF_0000_1111], "CASP 128-bit must swap pair");
+    }
 }

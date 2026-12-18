@@ -423,18 +423,13 @@ fn valid_guest_range(addr: u64, len: u64) -> bool {
     crate::valid_guest_range(addr, len)
 }
 
-#[inline]
-fn valid_guest_pa(addr: u64) -> bool {
-    crate::valid_guest_phys(addr)
-}
-
 fn execute_request(desc_base: u64, qsize: usize, head: u16) -> u32 {
     let mut idx = head as usize;
     if idx >= qsize {
         return 0;
     }
     let hdr_desc = unsafe { read_volatile((desc_base + (idx as u64) * 16) as *const VirtqDesc) };
-    if hdr_desc.len < 16 || !valid_guest_pa(hdr_desc.addr) {
+    if hdr_desc.len < 16 || !valid_guest_range(hdr_desc.addr, 16) {
         return 0;
     }
     let req_type = unsafe { read_volatile(hdr_desc.addr as *const u32) };
@@ -444,9 +439,15 @@ fn execute_request(desc_base: u64, qsize: usize, head: u16) -> u32 {
     let mut chain = [VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; 65];
     let mut count = 0usize;
     let mut cur = hdr_desc;
-    while (cur.flags & VIRTQ_DESC_F_NEXT) != 0 && count < chain.len() {
+    let mut chain_ok = true;
+    while (cur.flags & VIRTQ_DESC_F_NEXT) != 0 {
+        if count >= chain.len() {
+            chain_ok = false;
+            break;
+        }
         idx = cur.next as usize;
         if idx >= qsize {
+            chain_ok = false;
             break;
         }
         cur = unsafe { read_volatile((desc_base + (idx as u64) * 16) as *const VirtqDesc) };
@@ -513,79 +514,99 @@ fn ram_disk_write_sg(lba_512: u64, segs: &[(u64, usize)]) -> bool {
     true
 }
 
-    let status_byte = match req_type {
-        VIRTIO_BLK_T_IN => {
-            let mut segs = [(0u64, 0usize); 64];
-            let mut n_segs = 0usize;
-            let mut ok = !data_descs.is_empty();
-            let mut total: u32 = 0;
-            for d in data_descs {
-                if (d.flags & VIRTQ_DESC_F_WRITE) == 0 || !valid_guest_range(d.addr, d.len as u64) {
-                    ok = false;
-                    break;
+    let status_byte = if !chain_ok {
+        VIRTIO_BLK_S_IOERR
+    } else {
+        match req_type {
+            VIRTIO_BLK_T_IN => {
+                let mut segs = [(0u64, 0usize); 64];
+                let mut n_segs = 0usize;
+                let mut ok = !data_descs.is_empty();
+                let mut total: u32 = 0;
+                for d in data_descs {
+                    if (d.flags & VIRTQ_DESC_F_WRITE) == 0 || !valid_guest_range(d.addr, d.len as u64) {
+                        ok = false;
+                        break;
+                    }
+                    if d.len > 0 {
+                        if n_segs >= segs.len() {
+                            ok = false;
+                            break;
+                        }
+                        segs[n_segs] = (d.addr, d.len as usize);
+                        n_segs += 1;
+                        total = total.saturating_add(d.len);
+                    }
                 }
-                if d.len > 0 {
-                    segs[n_segs] = (d.addr, d.len as usize);
-                    n_segs += 1;
-                    total = total.saturating_add(d.len);
+                if ok && n_segs > 0 {
+                    let io_ok = if has_ram_disk() {
+                        ram_disk_read_sg(sector, &segs[..n_segs])
+                    } else {
+                        nvme::read_sectors_sg(sector, &segs[..n_segs])
+                    };
+                    if io_ok {
+                        written += total;
+                        VIRTIO_BLK_S_OK
+                    } else {
+                        VIRTIO_BLK_S_IOERR
+                    }
+                } else {
+                    VIRTIO_BLK_S_IOERR
                 }
             }
-            let io_ok = if has_ram_disk() {
-                ram_disk_read_sg(sector, &segs[..n_segs])
-            } else {
-                nvme::read_sectors_sg(sector, &segs[..n_segs])
-            };
-            if ok && n_segs > 0 && io_ok {
-                written += total;
+            VIRTIO_BLK_T_OUT => {
+                let mut segs = [(0u64, 0usize); 64];
+                let mut n_segs = 0usize;
+                let mut ok = !data_descs.is_empty();
+                for d in data_descs {
+                    if !valid_guest_range(d.addr, d.len as u64) {
+                        ok = false;
+                        break;
+                    }
+                    if d.len > 0 {
+                        if n_segs >= segs.len() {
+                            ok = false;
+                            break;
+                        }
+                        segs[n_segs] = (d.addr, d.len as usize);
+                        n_segs += 1;
+                    }
+                }
+                if ok && n_segs > 0 {
+                    let io_ok = if has_ram_disk() {
+                        ram_disk_write_sg(sector, &segs[..n_segs])
+                    } else {
+                        nvme::write_sectors_sg(sector, &segs[..n_segs])
+                    };
+                    if io_ok {
+                        VIRTIO_BLK_S_OK
+                    } else {
+                        VIRTIO_BLK_S_IOERR
+                    }
+                } else {
+                    VIRTIO_BLK_S_IOERR
+                }
+            }
+            VIRTIO_BLK_T_FLUSH => {
+                if has_ram_disk() || nvme::flush() { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR }
+            }
+            VIRTIO_BLK_T_GET_ID => {
+                if let Some(d) = data_descs.first() {
+                    if d.len > 0 && valid_guest_range(d.addr, d.len as u64) {
+                        let id = b"SILICA01\0";
+                        let n = id.len().min(d.len as usize);
+                        let dst = unsafe { core::slice::from_raw_parts_mut(d.addr as *mut u8, n) };
+                        dst.copy_from_slice(&id[..n]);
+                        written += n as u32;
+                    }
+                }
                 VIRTIO_BLK_S_OK
-            } else {
-                VIRTIO_BLK_S_IOERR
             }
+            _ => VIRTIO_BLK_S_UNSUPP,
         }
-        VIRTIO_BLK_T_OUT => {
-            let mut segs = [(0u64, 0usize); 64];
-            let mut n_segs = 0usize;
-            let mut ok = !data_descs.is_empty();
-            for d in data_descs {
-                if !valid_guest_range(d.addr, d.len as u64) {
-                    ok = false;
-                    break;
-                }
-                if d.len > 0 {
-                    segs[n_segs] = (d.addr, d.len as usize);
-                    n_segs += 1;
-                }
-            }
-            let io_ok = if has_ram_disk() {
-                ram_disk_write_sg(sector, &segs[..n_segs])
-            } else {
-                nvme::write_sectors_sg(sector, &segs[..n_segs])
-            };
-            if ok && n_segs > 0 && io_ok {
-                VIRTIO_BLK_S_OK
-            } else {
-                VIRTIO_BLK_S_IOERR
-            }
-        }
-        VIRTIO_BLK_T_FLUSH => {
-            if has_ram_disk() || nvme::flush() { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR }
-        }
-        VIRTIO_BLK_T_GET_ID => {
-            if let Some(d) = data_descs.first() {
-                if valid_guest_pa(d.addr) && d.len > 0 {
-                    let id = b"SILICA01\0";
-                    let n = id.len().min(d.len as usize);
-                    let dst = unsafe { core::slice::from_raw_parts_mut(d.addr as *mut u8, n) };
-                    dst.copy_from_slice(&id[..n]);
-                    written += n as u32;
-                }
-            }
-            VIRTIO_BLK_S_OK
-        }
-        _ => VIRTIO_BLK_S_UNSUPP,
     };
 
-    if valid_guest_pa(status_desc.addr) && status_desc.len >= 1 {
+    if status_desc.len >= 1 && valid_guest_range(status_desc.addr, 1) {
         unsafe { write_volatile(status_desc.addr as *mut u8, status_byte) };
         written += 1;
     }

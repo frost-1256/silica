@@ -64,8 +64,7 @@ struct LiveMmuState {
     tlbi_count: u64,
     mmio_uart_ops: u64,
     uart_rx_buf: Option<u8>,
-    last_shootdown_gen: u64,
-    last_user_shootdown_gen: u64,
+    last_shootdown_packed: u64,
 }
 
 impl LiveMmuState {
@@ -90,16 +89,43 @@ impl LiveMmuState {
             tlbi_count: 0,
             mmio_uart_ops: 0,
             uart_rx_buf: None,
-            last_shootdown_gen: 0,
-            last_user_shootdown_gen: 0,
+            last_shootdown_packed: 0,
         }
     }
 }
 
 static UEFI_PML4_GLOBAL: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(0);
-static USER_TLB_SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Packed SMP shootdown generations: `[31:0]=tlb_gen`, `[47:32]=user_code_gen`, `[63:48]=all_code_gen`.
+static TLB_SHOOTDOWN_PACKED: AtomicU64 = AtomicU64::new(0);
 static mut LIVE_MMUS: [LiveMmuState; SMP_MMU_CPUS] = [const { LiveMmuState::new() }; SMP_MMU_CPUS];
+
+#[inline]
+fn bump_shootdown(bump_tlb: bool, bump_user: bool, bump_all: bool) -> u64 {
+    let mut cur = TLB_SHOOTDOWN_PACKED.load(Ordering::Relaxed);
+    loop {
+        let tlb = (cur as u32).wrapping_add(u32::from(bump_tlb));
+        let usr = (((cur >> 32) & 0xFFFF) as u16).wrapping_add(u16::from(bump_user));
+        let all = ((cur >> 48) as u16).wrapping_add(u16::from(bump_all));
+        let next = (tlb as u64) | ((usr as u64) << 32) | ((all as u64) << 48);
+        match TLB_SHOOTDOWN_PACKED.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Broadcast an `IC IVAU` / `IC IALLU` JIT code-cache invalidation to peer SMP cores.
+pub fn signal_icache_shootdown(all: bool) {
+    let packed = bump_shootdown(false, !all, all);
+    unsafe {
+        cur_mmu().last_shootdown_packed = packed;
+    }
+}
 
 /// Initialize the runtime-allocated shadow page-table pool (below 4 GiB) across all vCPUs and
 /// 64 per-ASID user slots. Must be called by the UEFI loader before entering the monitor.
@@ -578,13 +604,14 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                 va_low
             };
             let page_va = va & !(GUEST_PAGE_SIZE - 1);
+            let ignores_asid = matches!(op2, 3 | 7);
             let tlbi_asid = rt_val >> 48;
             let cur_asid = state.ttbr0_el1 >> 48;
-            if (page_va >> 63) == 0 && tlbi_asid != cur_asid {
+            if (page_va >> 63) == 0 && (ignores_asid || tlbi_asid != cur_asid) {
                 for s in 0..USER_SLOTS {
                     if s != state.cur_user_slot
                         && state.user_slots[s].ttbr0 != 0
-                        && (tlbi_asid == 0 || (state.user_slots[s].ttbr0 >> 48) == tlbi_asid)
+                        && (ignores_asid || tlbi_asid == 0 || (state.user_slots[s].ttbr0 >> 48) == tlbi_asid)
                     {
                         if state.pcid_enabled && state.invpcid_supported {
                             if unmap_16k_in_user_slot(&mut state.user_slots[s], page_va) {
@@ -599,7 +626,7 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                 }
             }
             if let Some(ref mut space) = state.space {
-                if (page_va >> 63) != 0 || (page_va >= 0x1_0000_0000 && tlbi_asid == cur_asid) {
+                if (page_va >> 63) != 0 || (page_va >= 0x1_0000_0000 && (ignores_asid || tlbi_asid == cur_asid)) {
                     space.unmap_16k_page(page_va);
                 }
             }
@@ -798,13 +825,9 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             }
         }
 
-        // Broadcast cross-core TLBI shootdown generation to peer SMP cores
-        let new_gen = TLB_SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        state.last_shootdown_gen = new_gen;
-        if flush_mode != 0 {
-            let new_ugen = USER_TLB_SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            state.last_user_shootdown_gen = new_ugen;
-        }
+        // Atomically broadcast cross-core TLBI + code-cache shootdown generations to peer SMP cores
+        let new_packed = bump_shootdown(true, flush_mode != 0 && flush_mode != 2, flush_mode == 2);
+        state.last_shootdown_packed = new_packed;
 
         if state.tlbi_count <= 2 || (state.tlbi_count % 20000) == 0 {
             let mut com = SerialPort;
@@ -831,54 +854,90 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
     }
 }
 
-/// Synchronize this CPU's Hardware Shadow CR3 with any cross-core `TLBI` executed by peer CPUs.
-/// Returns `true` if a peer CPU also invalidated user-space code/ASID mappings.
+/// Synchronize this CPU's Hardware Shadow CR3 with any cross-core `TLBI` / `IC` executed by peer CPUs.
+/// Returns `0` = no JIT flush, `1` = flush user JIT blocks, `2` = flush all JIT blocks.
 #[inline]
-pub fn check_tlb_shootdown() -> bool {
+pub fn check_tlb_shootdown() -> u8 {
     check_tlb_shootdown_cpu(mmu_cpu_idx())
 }
 
 #[inline]
-pub fn check_tlb_shootdown_cpu(cpu_idx: usize) -> bool {
-    let cur_gen = TLB_SHOOTDOWN_GEN.load(Ordering::Relaxed);
+pub fn check_tlb_shootdown_cpu(cpu_idx: usize) -> u8 {
+    let cur = TLB_SHOOTDOWN_PACKED.load(Ordering::Acquire);
     unsafe {
         let idx = cpu_idx.min(SMP_MMU_CPUS - 1);
         let state = &mut (*core::ptr::addr_of_mut!(LIVE_MMUS))[idx];
-        if !state.enabled || state.last_shootdown_gen == cur_gen {
-            return false;
+        if !state.enabled || state.last_shootdown_packed == cur {
+            return 0;
         }
-        core::sync::atomic::fence(Ordering::Acquire);
-        state.last_shootdown_gen = cur_gen;
-        let cur_ugen = USER_TLB_SHOOTDOWN_GEN.load(Ordering::Acquire);
-        let user_changed = state.last_user_shootdown_gen != cur_ugen;
-        state.last_user_shootdown_gen = cur_ugen;
-        if let Some(ref mut space) = state.space {
-            let space_pml4 = space.pml4;
-            flush_all_user_slots(state, space_pml4);
-            if !state.uefi_pml4.is_null() {
-                for i in 256..512 {
-                    (*space_pml4).entries[i] = (*state.uefi_pml4).entries[i];
+        let prev = state.last_shootdown_packed;
+        state.last_shootdown_packed = cur;
+        let tlb_changed = (prev as u32) != (cur as u32);
+        let user_changed = ((prev >> 32) & 0xFFFF) != ((cur >> 32) & 0xFFFF);
+        let all_changed = (prev >> 48) != (cur >> 48);
+        if tlb_changed {
+            if let Some(ref mut space) = state.space {
+                let space_pml4 = space.pml4;
+                flush_all_user_slots(state, space_pml4);
+                if !state.uefi_pml4.is_null() {
+                    for i in 256..512 {
+                        (*space_pml4).entries[i] = (*state.uefi_pml4).entries[i];
+                    }
+                    state.alloc.reset_keeping_root();
                 }
-                state.alloc.reset_keeping_root();
+            }
+            if state.pcid_enabled && state.invpcid_supported {
+                invpcid(2, 0, 0);
+            } else {
+                let cr3 = read_cr3() & !CR3_NOFLUSH;
+                write_cr3(cr3);
             }
         }
-        if state.pcid_enabled && state.invpcid_supported {
-            invpcid(2, 0, 0);
+        if all_changed {
+            2
+        } else if user_changed {
+            1
         } else {
-            let cr3 = read_cr3() & !CR3_NOFLUSH;
-            write_cr3(cr3);
+            0
         }
-        user_changed
     }
 }
 
-/// Decode the exact length of a JIT-emitted x86_64 `mov` instruction at `rip`.
-unsafe fn decode_jit_mov_len_and_size(rip: u64) -> Option<(usize, u8)> {
+#[derive(Clone, Copy)]
+struct JitMovInfo {
+    len: usize,
+    size: u8,
+    reg: u8,
+    sign_ext: bool,
+}
+
+#[inline]
+fn apply_mmio_read(dst: &mut u64, raw: u64, info: JitMovInfo) {
+    *dst = if info.sign_ext {
+        match info.size {
+            1 => (raw as i8) as i64 as u64,
+            2 => (raw as i16) as i64 as u64,
+            4 => (raw as i32) as i64 as u64,
+            _ => raw,
+        }
+    } else {
+        match info.size {
+            1 => raw & 0xFF,
+            2 => raw & 0xFFFF,
+            4 => raw & 0xFFFF_FFFF,
+            _ => raw,
+        }
+    };
+}
+
+/// Decode the exact length, width, ModRM target GPR, and sign-extension of a JIT-emitted x86_64 `mov` at `rip`.
+unsafe fn decode_jit_mov_info(rip: u64) -> Option<JitMovInfo> {
     let p = rip as *const u8;
     let mut i = 0usize;
     let mut b = unsafe { *p.add(i) };
     let mut has_66 = false;
     let mut rex_w = false;
+    let mut rex_r = false;
     if b == 0x66 {
         has_66 = true;
         i += 1;
@@ -886,34 +945,48 @@ unsafe fn decode_jit_mov_len_and_size(rip: u64) -> Option<(usize, u8)> {
     }
     if (0x40..=0x4F).contains(&b) {
         rex_w = (b & 0x08) != 0;
+        rex_r = (b & 0x04) != 0;
         i += 1;
         b = unsafe { *p.add(i) };
     }
-    let size: u8 = match b {
+    let (size, sign_ext): (u8, bool) = match b {
         0x88 => {
             i += 1;
-            1
+            (1, false)
         }
-        0x89 | 0x8B | 0x63 => {
+        0x63 => {
             i += 1;
-            if rex_w {
+            (4, true)
+        }
+        0x89 | 0x8B => {
+            i += 1;
+            let sz = if rex_w {
                 8
             } else if has_66 {
                 2
             } else {
                 4
-            }
+            };
+            (sz, false)
         }
         0x0F => {
             let b2 = unsafe { *p.add(i + 1) };
             match b2 {
-                0xB6 | 0xBE => {
+                0xB6 => {
                     i += 2;
-                    1
+                    (1, false)
                 }
-                0xB7 | 0xBF => {
+                0xBE => {
                     i += 2;
-                    2
+                    (1, true)
+                }
+                0xB7 => {
+                    i += 2;
+                    (2, false)
+                }
+                0xBF => {
+                    i += 2;
+                    (2, true)
                 }
                 _ => return None,
             }
@@ -923,6 +996,7 @@ unsafe fn decode_jit_mov_len_and_size(rip: u64) -> Option<(usize, u8)> {
     let modrm = unsafe { *p.add(i) };
     i += 1;
     let mode = (modrm >> 6) & 3;
+    let reg = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
     let rm = modrm & 7;
     if mode != 3 && rm == 4 {
         i += 1; // SIB
@@ -937,11 +1011,12 @@ unsafe fn decode_jit_mov_len_and_size(rip: u64) -> Option<(usize, u8)> {
         2 => i += 4,
         _ => {}
     }
-    Some((i, size))
-}
-
-unsafe fn decode_jit_mov_len(rip: u64) -> Option<usize> {
-    unsafe { decode_jit_mov_len_and_size(rip).map(|(len, _)| len) }
+    Some(JitMovInfo {
+        len: i,
+        size,
+        reg,
+        sign_ext,
+    })
 }
 
 /// Outcome of handling an x86_64 `#PF` in the Ring 0 shadow MMU.
@@ -962,7 +1037,7 @@ pub enum PfResult {
 pub fn handle_page_fault(
     cr2: u64,
     err_code: u64,
-    saved_rax: *mut u64,
+    regs: *mut crate::idt::SavedGpRegs,
     saved_rip: *mut u64,
 ) -> PfResult {
     unsafe {
@@ -1007,14 +1082,17 @@ pub fn handle_page_fault(
         // Intercept PL011 UART MMIO page -> bridge directly to PC COM1 (0x3F8)!
         if leaf.phys_addr == state.uart_phys_base {
             let rip = *saved_rip;
-            let Some(insn_len) = decode_jit_mov_len(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             let reg_off = cr2 & 0xFFF;
             if is_write {
                 if reg_off == 0x000 {
                     // PL011 UARTDR: transmit character to COM1
-                    let ch = (*saved_rax & 0xFF) as u8;
+                    let ch = (*reg_slot & 0xFF) as u8;
                     let com = SerialPort;
                     if ch == b'\n' {
                         com.write_byte(b'\r');
@@ -1025,7 +1103,7 @@ pub fn handle_page_fault(
                 if state.uart_rx_buf.is_none() {
                     state.uart_rx_buf = SerialPort.try_read_byte();
                 }
-                *saved_rax = match reg_off {
+                let raw = match reg_off {
                     0x000 => state.uart_rx_buf.take().unwrap_or(0) as u64, // UARTDR: received byte from COM1
                     0x018 => if state.uart_rx_buf.is_some() { 0x80 } else { 0x90 }, // UARTFR: TXFE=1, RXFE=(empty)
                     0xFE0 => 0x11, // UARTPeriphID0
@@ -1038,8 +1116,9 @@ pub fn handle_page_fault(
                     0xFFC => 0xB1, // UARTPCellID3
                     _ => 0,
                 };
+                apply_mmio_read(reg_slot, raw, info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             state.mmio_uart_ops += 1;
             return PfResult::Resolved;
         }
@@ -1048,14 +1127,17 @@ pub fn handle_page_fault(
         // Redistributor (GICR: 0x1001_0000..0x1041_0000) for AppleARMGICv3!
         if (0x1000_0000..0x1041_0000).contains(&full_phys) {
             let rip = *saved_rip;
-            let Some(insn_len) = decode_jit_mov_len(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             if is_write && full_phys < 0x1001_0000 {
                 let off = full_phys - 0x1000_0000;
                 if (0x0100..0x0120).contains(&off) {
                     let word_idx = ((off - 0x0100) / 4) as u32;
-                    let mask = *saved_rax as u32;
+                    let mask = *reg_slot as u32;
                     if word_idx >= 1 && mask != 0 {
                         let bit = mask.trailing_zeros();
                         let intid = word_idx * 32 + bit;
@@ -1093,16 +1175,16 @@ pub fn handle_page_fault(
                 }
             }
             if !is_write {
-                if full_phys < 0x1001_0000 {
+                let raw = if full_phys < 0x1001_0000 {
                     // GICD registers
                     let off = full_phys - 0x1000_0000;
-                    *saved_rax = match off {
+                    match off {
                         0x0000 => 0x0000_0037, // GICD_CTLR: ARE_NS | ARE_S | EnableGrp1NS/1S/0
                         0x0004 => 0x0000_000F, // GICD_TYPER: ITLinesNumber=15 (512 IRQs)
                         0x0008 => 0x0100_043B, // GICD_IIDR: ARM GICv3
                         0xFFE8 => 0x0000_0030, // GICD_PIDR2: ArchRev=3 (GICv3)
                         _ => 0,
-                    };
+                    }
                 } else {
                     // GICR registers (0x20000 stride per CPU starting at 0x1001_0000)
                     let rel = full_phys - 0x1001_0000;
@@ -1113,34 +1195,39 @@ pub fn handle_page_fault(
                     } else {
                         0u64
                     };
-                    *saved_rax = match off {
+                    match off {
                         0x0004 => 0x0100_043B, // GICR_IIDR
                         0x0008 => (gicr_cpu << 32) | (gicr_cpu << 8) | last_bit, // GICR_TYPER
                         0x0014 => 0x0000_0000, // GICR_WAKER: ChildrenAsleep=0
                         0xFFE8 => 0x0000_0030, // GICR_PIDR2: ArchRev=3
                         _ => 0,
-                    };
-                }
+                    }
+                };
+                apply_mmio_read(reg_slot, raw, info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             return PfResult::Resolved;
         }
 
         // Intercept ARM GICv2m MSI Frame (0x1fff_0000..0x2000_0000) for AppleVirtualPlatformPCIEMSIController
         if (0x1fff_0000..0x2000_0000).contains(&full_phys) {
             let rip = *saved_rip;
-            let Some(insn_len) = decode_jit_mov_len(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             if !is_write {
                 let off = full_phys - 0x1fff_0000;
-                *saved_rax = match off {
+                let raw = match off {
                     0x0008 => 0x8000_0000 | (0x40u64 << 16) | 0x40u64, // MSI_TYPER: valid(bit31), SPI_BASE=64, SPI_NUM=64
                     0x0FFC => 0x0000_043B,               // MSI_IIDR
                     _ => 0,
                 };
+                apply_mmio_read(reg_slot, raw, info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             return PfResult::Resolved;
         }
 
@@ -1148,22 +1235,19 @@ pub fn handle_page_fault(
         // bridge directly to bare-metal x86_64 PCI Configuration Space (NVMe / VirtIO)!
         if (0x4000_0000..0x4010_0000).contains(&full_phys) {
             let rip = *saved_rip;
-            let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             let off = full_phys - 0x4000_0000;
             if is_write {
-                crate::pci::ecam_write(off, *saved_rax);
+                crate::pci::ecam_write(off, *reg_slot);
             } else {
-                let mask = match size {
-                    1 => 0xFFu64,
-                    2 => 0xFFFFu64,
-                    4 => 0xFFFF_FFFFu64,
-                    _ => u64::MAX,
-                };
-                *saved_rax = crate::pci::ecam_read(off) & mask;
+                apply_mmio_read(reg_slot, crate::pci::ecam_read(off), info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             return PfResult::Resolved;
         }
 
@@ -1171,25 +1255,22 @@ pub fn handle_page_fault(
         if let Some((bar_start, bar_end)) = crate::virtio_blk::bar0_range() {
             if full_phys >= bar_start && full_phys < bar_end {
                 let rip = *saved_rip;
-                let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+                let Some(info) = decode_jit_mov_info(rip) else {
+                    return PfResult::Fatal;
+                };
+                let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                     return PfResult::Fatal;
                 };
                 let off = full_phys - bar_start;
                 if is_write {
-                    crate::virtio_blk::mmio_write(off, *saved_rax, size);
+                    crate::virtio_blk::mmio_write(off, *reg_slot, info.size);
                     if crate::virtio_blk::take_irq_pending() {
                         crate::idt::schedule_delayed_irq(crate::virtio_blk::gic_intid(), 500);
                     }
                 } else {
-                    let mask = match size {
-                        1 => 0xFFu64,
-                        2 => 0xFFFFu64,
-                        4 => 0xFFFF_FFFFu64,
-                        _ => u64::MAX,
-                    };
-                    *saved_rax = crate::virtio_blk::mmio_read(off, size) & mask;
+                    apply_mmio_read(reg_slot, crate::virtio_blk::mmio_read(off, info.size), info);
                 }
-                *saved_rip = rip + (insn_len as u64);
+                *saved_rip = rip + (info.len as u64);
                 return PfResult::Resolved;
             }
         }
@@ -1198,25 +1279,22 @@ pub fn handle_page_fault(
         if let Some((bar_start, bar_end)) = crate::virtio_net::bar0_range() {
             if full_phys >= bar_start && full_phys < bar_end {
                 let rip = *saved_rip;
-                let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+                let Some(info) = decode_jit_mov_info(rip) else {
+                    return PfResult::Fatal;
+                };
+                let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                     return PfResult::Fatal;
                 };
                 let off = full_phys - bar_start;
                 if is_write {
-                    crate::virtio_net::mmio_write(off, *saved_rax, size);
+                    crate::virtio_net::mmio_write(off, *reg_slot, info.size);
                     if crate::virtio_net::take_irq_pending() {
                         crate::idt::schedule_delayed_irq(crate::virtio_net::gic_intid(), 500);
                     }
                 } else {
-                    let mask = match size {
-                        1 => 0xFFu64,
-                        2 => 0xFFFFu64,
-                        4 => 0xFFFF_FFFFu64,
-                        _ => u64::MAX,
-                    };
-                    *saved_rax = crate::virtio_net::mmio_read(off, size) & mask;
+                    apply_mmio_read(reg_slot, crate::virtio_net::mmio_read(off, info.size), info);
                 }
-                *saved_rip = rip + (insn_len as u64);
+                *saved_rip = rip + (info.len as u64);
                 return PfResult::Resolved;
             }
         }
@@ -1225,25 +1303,22 @@ pub fn handle_page_fault(
         if let Some((bar_start, bar_end)) = crate::virtio_input::bar0_range() {
             if full_phys >= bar_start && full_phys < bar_end {
                 let rip = *saved_rip;
-                let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+                let Some(info) = decode_jit_mov_info(rip) else {
+                    return PfResult::Fatal;
+                };
+                let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                     return PfResult::Fatal;
                 };
                 let off = full_phys - bar_start;
                 if is_write {
-                    crate::virtio_input::mmio_write(off, *saved_rax, size);
+                    crate::virtio_input::mmio_write(off, *reg_slot, info.size);
                     if crate::virtio_input::take_irq_pending() {
                         crate::idt::schedule_delayed_irq(crate::virtio_input::gic_intid(), 500);
                     }
                 } else {
-                    let mask = match size {
-                        1 => 0xFFu64,
-                        2 => 0xFFFFu64,
-                        4 => 0xFFFF_FFFFu64,
-                        _ => u64::MAX,
-                    };
-                    *saved_rax = crate::virtio_input::mmio_read(off, size) & mask;
+                    apply_mmio_read(reg_slot, crate::virtio_input::mmio_read(off, info.size), info);
                 }
-                *saved_rip = rip + (insn_len as u64);
+                *saved_rip = rip + (info.len as u64);
                 return PfResult::Resolved;
             }
         }
@@ -1252,25 +1327,22 @@ pub fn handle_page_fault(
         if let Some((bar_start, bar_end)) = crate::virtio_input::mouse_bar0_range() {
             if full_phys >= bar_start && full_phys < bar_end {
                 let rip = *saved_rip;
-                let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+                let Some(info) = decode_jit_mov_info(rip) else {
+                    return PfResult::Fatal;
+                };
+                let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                     return PfResult::Fatal;
                 };
                 let off = full_phys - bar_start;
                 if is_write {
-                    crate::virtio_input::mouse_mmio_write(off, *saved_rax, size);
+                    crate::virtio_input::mouse_mmio_write(off, *reg_slot, info.size);
                     if crate::virtio_input::take_mouse_irq_pending() {
                         crate::idt::schedule_delayed_irq(crate::virtio_input::mouse_gic_intid(), 500);
                     }
                 } else {
-                    let mask = match size {
-                        1 => 0xFFu64,
-                        2 => 0xFFFFu64,
-                        4 => 0xFFFF_FFFFu64,
-                        _ => u64::MAX,
-                    };
-                    *saved_rax = crate::virtio_input::mouse_mmio_read(off, size) & mask;
+                    apply_mmio_read(reg_slot, crate::virtio_input::mouse_mmio_read(off, info.size), info);
                 }
-                *saved_rip = rip + (insn_len as u64);
+                *saved_rip = rip + (info.len as u64);
                 return PfResult::Resolved;
             }
         }
@@ -1279,15 +1351,18 @@ pub fn handle_page_fault(
         // (arm-io ranges translates ADT 0x2020_0000 -> phys 0x3020_0000!)
         if (0x3020_0000..0x3022_0000).contains(&full_phys) {
             let rip = *saved_rip;
-            let Some((insn_len, size)) = decode_jit_mov_len_and_size(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             if is_write {
-                crate::pv_gpu::mmio_write(full_phys, size, *saved_rax);
+                crate::pv_gpu::mmio_write(full_phys, info.size, *reg_slot);
             } else {
-                *saved_rax = crate::pv_gpu::mmio_read(full_phys, size);
+                apply_mmio_read(reg_slot, crate::pv_gpu::mmio_read(full_phys, info.size), info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             return PfResult::Resolved;
         }
 
@@ -1297,12 +1372,15 @@ pub fn handle_page_fault(
             static mut AES_INT_STATUS: u32 = 0;
             static mut AES_FLAG_CMD: u32 = 0;
             let rip = *saved_rip;
-            let Some(insn_len) = decode_jit_mov_len(rip) else {
+            let Some(info) = decode_jit_mov_info(rip) else {
+                return PfResult::Fatal;
+            };
+            let Some(reg_slot) = (*regs).reg_mut(info.reg) else {
                 return PfResult::Fatal;
             };
             let off = full_phys - 0x3022_0000;
             if is_write {
-                let val = *saved_rax as u32;
+                let val = *reg_slot as u32;
                 if off == 0x0018 {
                     AES_INT_STATUS &= !val;
                 } else if off == 0x0200 && (val >> 28) == 0x8 {
@@ -1314,15 +1392,16 @@ pub fn handle_page_fault(
                     }
                 }
             } else {
-                *saved_rax = match off {
+                let raw = match off {
                     0x000C => 0x0000_3F80, // DPA_SEEDED bits for aes-version 3
                     0x0018 => AES_INT_STATUS as u64,
                     0x0024 => 0x0000_0002, // rAES_QUEUE_STATUS: bit 1 = FIFO_EMPTY
                     0x0030 => AES_FLAG_CMD as u64, // rAES_BLK_FLAG_COMMAND
                     _ => 0,
                 };
+                apply_mmio_read(reg_slot, raw, info);
             }
-            *saved_rip = rip + (insn_len as u64);
+            *saved_rip = rip + (info.len as u64);
             return PfResult::Resolved;
         }
 

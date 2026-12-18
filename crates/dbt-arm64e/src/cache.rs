@@ -132,6 +132,9 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
     /// Shared ASID tag for immutable macOS ARM64 `dyld_shared_cache` (`0x1_8000_0000..0x2_8000_0000`),
     /// which is mapped read-only at the identical VA across every user process in a boot.
     const SHARED_DYLD_ASID: u16 = 0xFFFF;
+    /// Dedicated ASID tag for low-VA (`guest_pc < 2^63`) blocks translated while `asid == 0`
+    /// so `invalidate_user_blocks()` / `invalidate_asid(0)` invalidate them in O(1) without affecting EL1 (`tag == 0`).
+    const EL0_ASID0: u16 = 0xFFFE;
 
     /// Mark whether `asid` has been hardware-verified to share the primary immutable
     /// `dyld_shared_cache` physical mapping (`0x1_8000_0000..0x2_8000_0000`).
@@ -160,6 +163,8 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
             0
         } else if (0x1_8000_0000..0x2_8000_0000).contains(&guest_pc) && self.is_asid_shared_dyld(asid) {
             Self::SHARED_DYLD_ASID
+        } else if asid == 0 {
+            Self::EL0_ASID0
         } else {
             asid
         }
@@ -236,6 +241,8 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
     fn current_epoch(&self, tag: u16) -> u32 {
         if tag == 0 || tag == Self::SHARED_DYLD_ASID {
             0
+        } else if tag == Self::EL0_ASID0 {
+            self.asid_epoch[0].wrapping_add(self.user_epoch)
         } else {
             self.asid_epoch[(tag & 0x0FFF) as usize].wrapping_add(self.user_epoch)
         }
@@ -470,7 +477,7 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
     /// Immutable `dyld_shared_cache` (`SHARED_DYLD_ASID`) blocks are never invalidated by per-process unmaps.
     pub fn invalidate_user_page(&mut self, asid: u16, page_va: u64) {
         let page_base = page_va & !0x3FFF;
-        if (0x1_8000_0000..0x2_8000_0000).contains(&page_base) {
+        if (0x1_8000_0000..0x2_8000_0000).contains(&page_base) && asid != 0 && self.is_asid_shared_dyld(asid) {
             return;
         }
         if self.last_inv_page == Some((asid, page_base)) {
@@ -514,7 +521,7 @@ impl<'a, const SLOTS: usize> BlockCache<'a, SLOTS> {
     pub fn invalidate_user_range(&mut self, asid: u16, base_va: u64, num_16k: u64) {
         let start = base_va & !0x3FFF;
         let end = start.saturating_add(num_16k.saturating_mul(0x4000));
-        if start >= 0x1_8000_0000 && end <= 0x2_8000_0000 {
+        if start >= 0x1_8000_0000 && end <= 0x2_8000_0000 && asid != 0 && self.is_asid_shared_dyld(asid) {
             return;
         }
         let mut any_hit = false;

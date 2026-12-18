@@ -527,11 +527,17 @@ fn record_new_pso(sw: &mut SwState, pso_id: u32) -> bool {
 unsafe fn cache_tex_dims(res_id: u32, gva: u64, w: u32, h: u32, bpr: u32) {
     let sw = unsafe { &mut *core::ptr::addr_of_mut!(SW) };
     let slot = (res_id as usize) & 63;
-    sw.tex_cache_id[slot] = res_id;
-    sw.tex_cache_gva[slot] = gva;
-    sw.tex_cache_w[slot] = w;
-    sw.tex_cache_h[slot] = h;
-    sw.tex_cache_bpr[slot] = bpr;
+    if sw.tex_cache_id[slot] == res_id && sw.tex_cache_gva[slot] == gva {
+        sw.tex_cache_w[slot] = sw.tex_cache_w[slot].max(w);
+        sw.tex_cache_h[slot] = sw.tex_cache_h[slot].max(h);
+        sw.tex_cache_bpr[slot] = sw.tex_cache_bpr[slot].max(bpr);
+    } else {
+        sw.tex_cache_id[slot] = res_id;
+        sw.tex_cache_gva[slot] = gva;
+        sw.tex_cache_w[slot] = w;
+        sw.tex_cache_h[slot] = h;
+        sw.tex_cache_bpr[slot] = bpr;
+    }
 }
 
 unsafe fn lookup_cached_dims(res_id: u32, gva: u64) -> Option<(usize, usize, usize)> {
@@ -849,7 +855,12 @@ impl PageCache {
 #[inline]
 fn unpack_pixel(raw: u32, is_bgr10: bool) -> (u8, u8, u8, u8) {
     if is_bgr10 {
-        (((raw >> 2) & 0xff) as u8, ((raw >> 12) & 0xff) as u8, ((raw >> 22) & 0xff) as u8, 255)
+        (
+            ((raw >> 2) & 0xff) as u8,
+            ((raw >> 12) & 0xff) as u8,
+            ((raw >> 22) & 0xff) as u8,
+            (((raw >> 30) & 3) * 85) as u8,
+        )
     } else {
         ((raw & 0xff) as u8, ((raw >> 8) & 0xff) as u8, ((raw >> 16) & 0xff) as u8, ((raw >> 24) & 0xff) as u8)
     }
@@ -858,7 +869,11 @@ fn unpack_pixel(raw: u32, is_bgr10: bool) -> (u8, u8, u8, u8) {
 #[inline]
 fn pack_pixel(b: u8, g: u8, r: u8, a: u8, is_bgr10: bool) -> u32 {
     if is_bgr10 {
-        ((r as u32) << 22) | ((g as u32) << 12) | ((b as u32) << 2) | (0x3 << 30)
+        let r10 = ((r as u32) << 2) | ((r as u32) >> 6);
+        let g10 = ((g as u32) << 2) | ((g as u32) >> 6);
+        let b10 = ((b as u32) << 2) | ((b as u32) >> 6);
+        let a2 = ((a as u32 + 42) / 85).min(3);
+        (a2 << 30) | (r10 << 20) | (g10 << 10) | b10
     } else {
         ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
     }
@@ -904,23 +919,24 @@ unsafe fn write_pixel_cached(
     }
     let is_bgr10 = tex.is_bgr10();
     let is_rgba8 = tex.is_rgba8();
-    let (fb, fg, fr) = if blend && sa < 255 {
+    let (fb, fg, fr, fa) = if blend && sa < 255 {
         let cur = unsafe { *(dst_pa as *const u32) };
-        let (c0, dg, c2, _) = unpack_pixel(cur, is_bgr10);
+        let (c0, dg, c2, da) = unpack_pixel(cur, is_bgr10);
         let (db, dr) = if is_rgba8 { (c2, c0) } else { (c0, c2) };
         let inv = (255 - sa) as u32;
         (
             ((sb as u32) + ((db as u32 * inv) >> 8)).min(255) as u8,
             ((sg as u32) + ((dg as u32 * inv) >> 8)).min(255) as u8,
             ((sr as u32) + ((dr as u32 * inv) >> 8)).min(255) as u8,
+            ((sa as u32) + ((da as u32 * inv) >> 8)).min(255) as u8,
         )
     } else {
-        (sb, sg, sr)
+        (sb, sg, sr, sa)
     };
     let out_px = if is_rgba8 {
-        pack_pixel(fr, fg, fb, sa, false)
+        pack_pixel(fr, fg, fb, fa, false)
     } else {
-        pack_pixel(fb, fg, fr, sa, is_bgr10)
+        pack_pixel(fb, fg, fr, fa, is_bgr10)
     };
     unsafe { *(dst_pa as *mut u32) = out_px };
 }
@@ -929,11 +945,11 @@ unsafe fn write_pixel_cached(
 unsafe fn tex_clear(root: u64, depth: u32, tex: &TexInfo, b: u8, g: u8, r: u8, a: u8) {
     let bpp = tex.bpp();
     let packed = if tex.is_bgr10() {
-        ((r as u32) << 22) | ((g as u32) << 12) | ((b as u32) << 2) | (0x3 << 30)
+        pack_pixel(b, g, r, a, true)
     } else if tex.is_rgba8() {
-        ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+        pack_pixel(r, g, b, a, false)
     } else {
-        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        pack_pixel(b, g, r, a, false)
     };
     if unsafe { gpu_fill(root, depth, tex, [0, 0, tex.width, tex.height], packed) } {
         return;
@@ -1056,14 +1072,28 @@ unsafe fn fill_solid_rect(
             let mut x = x0;
             while x < x1 {
                 let byte_off = row_off + x * 4;
-                let span = ((0x4000 - (byte_off & 0x3fff)) >> 2).min(x1 - x).max(1);
+                let adj_off = match target.backing {
+                    Backing::GpuVa { gva } => ((gva & 0x3fff) as usize) + byte_off,
+                    _ => byte_off,
+                };
                 if let Some(pa) = unsafe { dst_cache.resolve_addr(root, depth, target, byte_off) } {
-                    let dst = pa as *mut u32;
-                    for i in 0..span {
-                        unsafe { *dst.add(i) = packed };
+                    let span = ((0x4000 - ((pa as usize) & 0x3fff)) >> 2).min(x1 - x);
+                    if span > 0 && (pa & 3) == 0 && valid_guest_range(pa, (span * 4) as u64) {
+                        let dst = pa as *mut u32;
+                        for i in 0..span {
+                            unsafe { *dst.add(i) = packed };
+                        }
+                        x += span;
+                    } else {
+                        if valid_guest_range(pa, 4) {
+                            unsafe { core::ptr::write_unaligned(pa as *mut u32, packed) };
+                        }
+                        x += 1;
                     }
+                } else {
+                    let skip = ((0x4000 - (adj_off & 0x3fff)) >> 2).min(x1 - x).max(1);
+                    x += skip;
                 }
-                x += span;
             }
         } else {
             for x in x0..x1 {
@@ -1128,16 +1158,38 @@ unsafe fn blit_textured_rect(
             while dx < copy_w {
                 let s_off = s_row + (sx_base + dx) * 4;
                 let d_off = d_row + (x0 + dx) * 4;
-                let s_span = (0x4000 - (s_off & 0x3fff)) >> 2;
-                let d_span = (0x4000 - (d_off & 0x3fff)) >> 2;
-                let span = s_span.min(d_span).min(copy_w - dx).max(1);
+                let s_adj = match src_tex.backing {
+                    Backing::GpuVa { gva } => ((gva & 0x3fff) as usize) + s_off,
+                    _ => s_off,
+                };
+                let d_adj = match target.backing {
+                    Backing::GpuVa { gva } => ((gva & 0x3fff) as usize) + d_off,
+                    _ => d_off,
+                };
                 if let (Some(spa), Some(dpa)) = (
                     unsafe { src_cache.resolve_addr(root, depth, src_tex, s_off) },
                     unsafe { dst_cache.resolve_addr(root, depth, target, d_off) },
                 ) {
-                    unsafe { core::ptr::copy(spa as *const u32, dpa as *mut u32, span) };
+                    let s_span = (0x4000 - ((spa as usize) & 0x3fff)) >> 2;
+                    let d_span = (0x4000 - ((dpa as usize) & 0x3fff)) >> 2;
+                    let span = s_span.min(d_span).min(copy_w - dx);
+                    if span > 0
+                        && valid_guest_range(spa, (span * 4) as u64)
+                        && valid_guest_range(dpa, (span * 4) as u64)
+                    {
+                        unsafe { core::ptr::copy(spa as *const u8, dpa as *mut u8, span * 4) };
+                        dx += span;
+                    } else {
+                        if valid_guest_range(spa, 4) && valid_guest_range(dpa, 4) {
+                            unsafe { core::ptr::copy(spa as *const u8, dpa as *mut u8, 4) };
+                        }
+                        dx += 1;
+                    }
+                } else {
+                    let s_skip = (0x4000 - (s_adj & 0x3fff)) >> 2;
+                    let d_skip = (0x4000 - (d_adj & 0x3fff)) >> 2;
+                    dx += s_skip.min(d_skip).min(copy_w - dx).max(1);
                 }
-                dx += span;
             }
         }
         return;
@@ -1363,6 +1415,10 @@ unsafe fn emit_clipped_textured_quad(
     if max_x <= min_x || max_y <= min_y {
         return;
     }
+    let sc_x0 = sc_x0.min(target.width);
+    let sc_y0 = sc_y0.min(target.height);
+    let sc_x1 = sc_x1.min(target.width);
+    let sc_y1 = sc_y1.min(target.height);
     let x0 = (min_x.max(0.0) as usize).max(sc_x0);
     let y0 = (min_y.max(0.0) as usize).max(sc_y0);
     let x1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
@@ -1570,32 +1626,19 @@ unsafe fn exec_draw(
         return;
     }
 
-    // Build flat vertex index list for triangles (handles both prim=3 Triangles and prim=4 TriangleStrip)
-    let mut raw_idx = [0u32; 768];
-    let raw_n = count.min(raw_idx.len());
+    // On-the-fly vertex index accessors (supports arbitrarily large glyph/UI batches without a 768-index cap)
     let mut use_vb1_48 = false;
-    if let Some((ib_id, ib_off, ib_ty)) = indexed {
+    let ib_info = if let Some((ib_id, ib_off, ib_ty)) = indexed {
         let Some((ib_gva, _)) = (unsafe { resolve_buffer(root, depth, res_table, ib_id) }) else {
             return;
         };
         if vert_buf[1].0 != 0 && (vert_buf[1].0 == ib_id || vert_buf[0].0 == 0) {
             use_vb1_48 = true;
         }
-        for k in 0..raw_n {
-            raw_idx[k] = if ib_ty == 0 {
-                let addr = ib_gva + ib_off + (k as u64) * 2;
-                let aligned = addr & !3;
-                let w = unsafe { read_gpu_u32(root, depth, aligned) };
-                if (addr & 2) == 0 { w & 0xffff } else { w >> 16 }
-            } else {
-                unsafe { read_gpu_u32(root, depth, ib_gva + ib_off + (k as u64) * 4) }
-            };
-        }
+        Some((ib_gva, ib_off, ib_ty))
     } else {
-        for k in 0..raw_n {
-            raw_idx[k] = (vstart + k) as u32;
-        }
-    }
+        None
+    };
 
     let (vb_slot_id, vb_slot_off) = if use_vb1_48 { vert_buf[1] } else { vert_buf[0] };
     let Some((b0, _)) = (unsafe { resolve_buffer(root, depth, res_table, vb_slot_id) }) else {
@@ -1603,24 +1646,31 @@ unsafe fn exec_draw(
     };
     let vb_base = b0 + vb_slot_off;
 
-    // Expand triangle strip (prim == 4) into triangle list
-    let mut tri_idx = [0u32; 768];
-    let tri_count = if prim == 4 {
-        let mut t = 0usize;
-        for k in 0..raw_n.saturating_sub(2) {
-            if t * 3 + 3 > tri_idx.len() {
-                break;
+    let read_raw_idx = |k: usize| -> u32 {
+        if let Some((ib_gva, ib_off, ib_ty)) = ib_info {
+            if ib_ty == 0 {
+                let addr = ib_gva + ib_off + (k as u64) * 2;
+                let aligned = addr & !3;
+                let w = unsafe { read_gpu_u32(root, depth, aligned) };
+                if (addr & 2) == 0 { w & 0xffff } else { w >> 16 }
+            } else {
+                unsafe { read_gpu_u32(root, depth, ib_gva + ib_off + (k as u64) * 4) }
             }
-            tri_idx[t * 3] = raw_idx[k];
-            tri_idx[t * 3 + 1] = raw_idx[k + 1];
-            tri_idx[t * 3 + 2] = raw_idx[k + 2];
-            t += 1;
+        } else {
+            (vstart + k) as u32
         }
-        t
+    };
+    let tri_count = if prim == 4 {
+        count.saturating_sub(2).min(16384)
     } else {
-        let t = (raw_n / 3).min(tri_idx.len() / 3);
-        tri_idx[..t * 3].copy_from_slice(&raw_idx[..t * 3]);
-        t
+        (count / 3).min(16384)
+    };
+    let tri_vert = |t: usize, corner: usize| -> u32 {
+        if prim == 4 {
+            read_raw_idx(t + corner)
+        } else {
+            read_raw_idx(t * 3 + corner)
+        }
     };
     if tri_count == 0 {
         return;
@@ -1661,7 +1711,12 @@ unsafe fn exec_draw(
         let mut uv_off: Option<usize> = None;
         let tw_f = target.width as f32;
         let th_f = target.height as f32;
-        let probe_verts = [tri_idx[0], tri_idx[1], tri_idx[2], tri_idx[(tri_count.min(2) * 3).saturating_sub(1)]];
+        let probe_verts = [
+            tri_vert(0, 0),
+            tri_vert(0, 1),
+            tri_vert(0, 2),
+            tri_vert(tri_count.min(2) - 1, 2),
+        ];
         for cand in [0usize, 2, 4, 6, 8, 10] {
             let mut min_x = f32::MAX;
             let mut max_x = f32::MIN;
@@ -1792,13 +1847,13 @@ unsafe fn exec_draw(
             let alpha_blend = src_tex.is_a8() || target.width != src_tex.width || target.height != src_tex.height;
             let mut t = 0usize;
             while t < tri_count {
-                let (x0, y0, u0, v0) = read_v48(tri_idx[t * 3]);
-                let (x1, y1, u1, v1) = read_v48(tri_idx[t * 3 + 1]);
-                let (x2, y2, u2, v2) = read_v48(tri_idx[t * 3 + 2]);
+                let (x0, y0, u0, v0) = read_v48(tri_vert(t, 0));
+                let (x1, y1, u1, v1) = read_v48(tri_vert(t, 1));
+                let (x2, y2, u2, v2) = read_v48(tri_vert(t, 2));
                 if t + 1 < tri_count {
-                    let (ax0, ay0, au0, av0) = read_v48(tri_idx[(t + 1) * 3]);
-                    let (ax1, ay1, au1, av1) = read_v48(tri_idx[(t + 1) * 3 + 1]);
-                    let (ax2, ay2, au2, av2) = read_v48(tri_idx[(t + 1) * 3 + 2]);
+                    let (ax0, ay0, au0, av0) = read_v48(tri_vert(t + 1, 0));
+                    let (ax1, ay1, au1, av1) = read_v48(tri_vert(t + 1, 1));
+                    let (ax2, ay2, au2, av2) = read_v48(tri_vert(t + 1, 2));
                     let xs = [x0, x1, x2, ax0, ax1, ax2];
                     let ys = [y0, y1, y2, ay0, ay1, ay2];
                     let min_x = xs.iter().copied().fold(f32::MAX, f32::min);
@@ -1830,7 +1885,14 @@ unsafe fn exec_draw(
                                 let p = vb_base + idx as u64 * 48 + 16;
                                 [0,4,8,12].map(|off|unsafe {read_gpu_f32(root,depth,p+off)})
                             };
-                            let ids = &tri_idx[t*3..t*3+6];
+                            let ids = [
+                                tri_vert(t, 0),
+                                tri_vert(t, 1),
+                                tri_vert(t, 2),
+                                tri_vert(t + 1, 0),
+                                tri_vert(t + 1, 1),
+                                tri_vert(t + 1, 2),
+                            ];
                             let c = color(ids[0]);
                             if c[3] > 0. && c[3] <= 1. && c[..3].iter().all(|v|(0.0..=c[3]).contains(v))
                                 && ids.iter().all(|&idx|color(idx)==c) { tint=c; }
@@ -1873,9 +1935,9 @@ unsafe fn exec_draw(
             }
         } else if vibrancy_backdrop {
             for t in 0..tri_count {
-                let (x0, y0, _, _) = read_v48(tri_idx[t * 3]);
-                let (x1, y1, _, _) = read_v48(tri_idx[t * 3 + 1]);
-                let (x2, y2, _, _) = read_v48(tri_idx[t * 3 + 2]);
+                let (x0, y0, _, _) = read_v48(tri_vert(t, 0));
+                let (x1, y1, _, _) = read_v48(tri_vert(t, 1));
+                let (x2, y2, _, _) = read_v48(tri_vert(t, 2));
                 unsafe {
                     rasterize_solid_tri(
                         root, depth, target,
@@ -1893,9 +1955,9 @@ unsafe fn exec_draw(
         // Format A: Solid-Color — 32 bytes/vertex: (r, g, b, a, x, y, _, _)
         let mut t = 0usize;
         while t < tri_count {
-            let i0 = tri_idx[t * 3] as u64;
-            let i1 = tri_idx[t * 3 + 1] as u64;
-            let i2 = tri_idx[t * 3 + 2] as u64;
+            let i0 = tri_vert(t, 0) as u64;
+            let i1 = tri_vert(t, 1) as u64;
+            let i2 = tri_vert(t, 2) as u64;
             let r = unsafe { read_gpu_f32(root, depth, vb_base + i0 * 32) };
             let g = unsafe { read_gpu_f32(root, depth, vb_base + i0 * 32 + 4) };
             let b = unsafe { read_gpu_f32(root, depth, vb_base + i0 * 32 + 8) };
@@ -1911,9 +1973,9 @@ unsafe fn exec_draw(
             if ok {
                 // Check if consecutive pair (t, t+1) forms an axis-aligned rectangle
                 if t + 1 < tri_count {
-                    let j0 = tri_idx[(t + 1) * 3] as u64;
-                    let j1 = tri_idx[(t + 1) * 3 + 1] as u64;
-                    let j2 = tri_idx[(t + 1) * 3 + 2] as u64;
+                    let j0 = tri_vert(t + 1, 0) as u64;
+                    let j1 = tri_vert(t + 1, 1) as u64;
+                    let j2 = tri_vert(t + 1, 2) as u64;
                     let ax0 = unsafe { read_gpu_f32(root, depth, vb_base + j0 * 32 + 16) };
                     let ay0 = unsafe { read_gpu_f32(root, depth, vb_base + j0 * 32 + 20) };
                     let ax1 = unsafe { read_gpu_f32(root, depth, vb_base + j1 * 32 + 16) };
@@ -1968,7 +2030,7 @@ unsafe fn exec_draw(
     // Detect vertex layout strictly from vertex data (never assume frag_buf[0] != 0 implies stride 24!):
     // Format B (24B/vert): (x, y, u_norm, v_norm, alpha, 0.0), repeated every 6 floats (f5 == 0.0 && f11 == 0.0)
     // Format C (16B/vert): (x, y, u, v), repeated every 4 floats
-    let probe_base = vb_base + (tri_idx[0] as u64) * 16;
+    let probe_base = vb_base + (tri_vert(0, 0) as u64) * 24;
     let f2 = unsafe { read_gpu_f32(root, depth, probe_base + 8) };
     let f3 = unsafe { read_gpu_f32(root, depth, probe_base + 12) };
     let f4 = unsafe { read_gpu_f32(root, depth, probe_base + 16) };
@@ -2002,18 +2064,18 @@ unsafe fn exec_draw(
 
     let mut t = 0usize;
     while t < tri_count {
-        let (x0, y0, u0, v0, a0) = read_v(tri_idx[t * 3]);
-        let (x1, y1, u1, v1, _) = read_v(tri_idx[t * 3 + 1]);
-        let (x2, y2, u2, v2, _) = read_v(tri_idx[t * 3 + 2]);
+        let (x0, y0, u0, v0, a0) = read_v(tri_vert(t, 0));
+        let (x1, y1, u1, v1, _) = read_v(tri_vert(t, 1));
+        let (x2, y2, u2, v2, _) = read_v(tri_vert(t, 2));
         let ok = x0.is_finite() && y0.is_finite() && u0.is_finite() && v0.is_finite()
             && x1.is_finite() && y1.is_finite() && u1.is_finite() && v1.is_finite()
             && x2.is_finite() && y2.is_finite() && u2.is_finite() && v2.is_finite();
         if ok {
             // Fast path: consecutive triangles (t, t+1) forming an axis-aligned rectangle
             if t + 1 < tri_count {
-                let (ax0, ay0, au0, av0, _) = read_v(tri_idx[(t + 1) * 3]);
-                let (ax1, ay1, au1, av1, _) = read_v(tri_idx[(t + 1) * 3 + 1]);
-                let (ax2, ay2, au2, av2, _) = read_v(tri_idx[(t + 1) * 3 + 2]);
+                let (ax0, ay0, au0, av0, _) = read_v(tri_vert(t + 1, 0));
+                let (ax1, ay1, au1, av1, _) = read_v(tri_vert(t + 1, 1));
+                let (ax2, ay2, au2, av2, _) = read_v(tri_vert(t + 1, 2));
                 if ax0.is_finite() && ay0.is_finite() && au0.is_finite() && av0.is_finite()
                     && ax1.is_finite() && ay1.is_finite() && au1.is_finite() && av1.is_finite()
                     && ax2.is_finite() && ay2.is_finite() && au2.is_finite() && av2.is_finite()
@@ -2123,10 +2185,24 @@ pub unsafe fn exec_indirect(
                     0
                 };
                 if w > 0 && h > 0 {
-                    if let Some(dst_tex) = unsafe { resolve_texture(root, depth, res_table, desc_pt, dst_id) } {
-                        if let Backing::GpuVa { gva } = dst_tex.backing {
-                            if dst_ox == 0 && dst_oy == 0 {
-                                unsafe { cache_tex_dims(dst_id, gva, w as u32, h as u32, src_bpr as u32) };
+                    if res_table != 0 && dst_id != 0 {
+                        let ev = res_table.wrapping_add((dst_id as u64) * 12);
+                        let rtype = unsafe { read_gpu_u32(root, depth, ev) } & 0xff;
+                        if rtype == 2 || rtype == 12 {
+                            let dva = unsafe { read_gpu_u64(root, depth, ev + 4) };
+                            let pfn = unsafe { read_gpu_u32(root, depth, dva + 8) } as u64;
+                            let desc_w = unsafe { read_gpu_u32(root, depth, dva + 0x3c) } as usize;
+                            let desc_h = unsafe { read_gpu_u32(root, depth, dva + 0x40) } as usize;
+                            if pfn != 0 && !(desc_w > 0 && desc_w <= 4096 && desc_h > 0 && desc_h <= 4096) {
+                                unsafe {
+                                    cache_tex_dims(
+                                        dst_id,
+                                        pfn << 14,
+                                        (dst_ox + w) as u32,
+                                        (dst_oy + h) as u32,
+                                        src_bpr as u32,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2174,9 +2250,17 @@ pub unsafe fn exec_indirect(
                                     } else {
                                         let px = unsafe { read_gpu_u32(root, depth, saddr) };
                                         if px != 0 { nz += 1; }
-                                        let (b, g, r, a) = unpack_pixel(px, dst_tex.is_bgr10());
-                                        let (b, r) = if dst_tex.is_rgba8() { (r, b) } else { (b, r) };
-                                        unsafe { write_pixel_cached(root, depth, &dst_tex, &mut dst_cache, dst_ox + x, dst_oy + y, b, g, r, a, false) };
+                                        let dx = dst_ox + x;
+                                        let dy = dst_oy + y;
+                                        if dx < dst_tex.width && dy < dst_tex.height {
+                                            if let Some(dst_pa) = unsafe {
+                                                dst_cache.resolve_addr(root, depth, &dst_tex, dy * dst_tex.bpr + dx * 4)
+                                            } {
+                                                if valid_guest_range(dst_pa, 4) {
+                                                    unsafe { core::ptr::write_unaligned(dst_pa as *mut u32, px) };
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2298,12 +2382,10 @@ pub unsafe fn exec_indirect(
                     let sy = unsafe { read_gpu_u64(root, depth, base + 0x10) } as usize;
                     let sw_r = unsafe { read_gpu_u64(root, depth, base + 0x18) } as usize;
                     let sh_r = unsafe { read_gpu_u64(root, depth, base + 0x20) } as usize;
-                    if sw_r > 0 && sh_r > 0 {
-                        sc_x0 = sx;
-                        sc_y0 = sy;
-                        sc_x1 = sx.saturating_add(sw_r);
-                        sc_y1 = sy.saturating_add(sh_r);
-                    }
+                    sc_x0 = sx.min(target.width);
+                    sc_y0 = sy.min(target.height);
+                    sc_x1 = sx.saturating_add(sw_r).min(target.width);
+                    sc_y1 = sy.saturating_add(sh_r).min(target.height);
                 }
             }
             0x74 => {
@@ -2520,5 +2602,12 @@ mod compositor_tests {
         assert!(q.blend == Blend::Premultiplied);
         assert_eq!(q.rgba, [0.5; 4]);
         assert_eq!(pack_pixel(1, 2, 3, 4, false), 0x04030201);
+        // Verify BGR10A2 preserves 2-bit alpha (critical for transparent clears & window compositing)
+        assert_eq!(pack_pixel(0, 0, 0, 0, true), 0x0000_0000);
+        assert_eq!(unpack_pixel(0x0000_0000, true), (0, 0, 0, 0));
+        assert_eq!(pack_pixel(255, 255, 255, 255, true), 0xFFFF_FFFF);
+        assert_eq!(unpack_pixel(0xFFFF_FFFF, true), (255, 255, 255, 255));
+        assert_eq!(unpack_pixel(pack_pixel(0x10, 0x20, 0x30, 85, true), true).3, 85);
+        assert_eq!(unpack_pixel(pack_pixel(0x10, 0x20, 0x30, 170, true), true).3, 170);
     }
 }

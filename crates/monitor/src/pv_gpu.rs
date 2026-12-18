@@ -4,6 +4,8 @@
 use crate::serial::SerialPort;
 use core::fmt::Write;
 
+const MAX_TASKS: usize = 256;
+
 struct PvGpuState {
     version: u32,
     fifo_enable: u32,
@@ -32,10 +34,10 @@ struct PvGpuState {
     gui_windows_seen: bool,
     iosurf_log_count: u32,
     iosurf_regs: [u64; 16],
-    task_pt_root: [u64; 16],
-    task_pt_depth: [u32; 16],
-    task_res_table: [u64; 16],
-    task_res_heap: [u64; 16],
+    task_pt_root: [u64; MAX_TASKS],
+    task_pt_depth: [u32; MAX_TASKS],
+    task_res_table: [u64; MAX_TASKS],
+    task_res_heap: [u64; MAX_TASKS],
 }
 
 static mut STATE: PvGpuState = PvGpuState {
@@ -66,10 +68,10 @@ static mut STATE: PvGpuState = PvGpuState {
     gui_windows_seen: false,
     iosurf_log_count: 0,
     iosurf_regs: [0; 16],
-    task_pt_root: [0; 16],
-    task_pt_depth: [0; 16],
-    task_res_table: [0; 16],
-    task_res_heap: [0; 16],
+    task_pt_root: [0; MAX_TASKS],
+    task_pt_depth: [0; MAX_TASKS],
+    task_res_table: [0; MAX_TASKS],
+    task_res_heap: [0; MAX_TASKS],
 };
 
 const VSYNC_BOOT_TICKS: u64 = 700_000_000; // ~5 Hz while only boot beachball spins (frees CPU for app launch)
@@ -336,8 +338,9 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                 if st.fifo_page != 0 && wr != rd {
                     let fifo_ring_phys = ((st.fifo_page as u64) << 14) + 0x4000;
                     if valid_guest_phys(fifo_ring_phys) {
+                        let max_cmds = (ring_size / 12).max(512);
                         let mut count = 0u32;
-                        while rd != wr && count < 512 {
+                        while rd != wr && count < max_cmds {
                             count += 1;
                             let avail = if wr >= rd { wr - rd } else { ring_size - rd + wr };
                             if avail < 12 || avail > ring_size {
@@ -475,8 +478,9 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                 num_pages += 1;
                             }
                             let ring_size = if num_pages > 0 { num_pages << 14 } else { 0x40000 };
+                            let max_cmds = (ring_size / 12).max(512);
                             let mut count = 0u32;
-                            while rd != wr && count < 512 {
+                            while rd != wr && count < max_cmds {
                                 count += 1;
                                 let avail = wr.wrapping_sub(rd);
                                 if avail < 12 || avail > ring_size {
@@ -508,7 +512,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                 if ch == 3 && opid == 0x38 && cmd_len >= payload_off + 16 {
                                     let tid = (read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off)) >> 1) as usize;
                                     let root_pfn = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off + 12));
-                                    if tid < 16 {
+                                    if tid < MAX_TASKS {
                                         st.task_pt_root[tid] = (root_pfn as u64) << 14;
                                         st.task_pt_depth[tid] = 3; // AppleParavirtPageTable uses 3-level 12+12+12 PT (r0 -> lvl1 -> lvl2 -> leaf)
                                     }
@@ -520,7 +524,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                     let tbl_hi = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off + 8)) as u64;
                                     let heap_lo = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off + 12)) as u64;
                                     let heap_hi = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off + 16)) as u64;
-                                    if tid < 16 {
+                                    if tid < MAX_TASKS {
                                         st.task_res_table[tid] = tbl_lo | (tbl_hi << 32);
                                         st.task_res_heap[tid] = heap_lo | (heap_hi << 32);
                                     }
@@ -530,7 +534,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                     let tid = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off)) as usize;
                                     let num_res = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(payload_off + 4));
                                     let cmd_off = payload_off.saturating_add(12).saturating_add(num_res.saturating_mul(8));
-                                    if tid < 16 && cmd_len >= cmd_off + 16 {
+                                    if tid < MAX_TASKS && cmd_len >= cmd_off + 16 {
                                         let gpu_va = (read_vch_u32(pt_phys, ring_size, rd.wrapping_add(cmd_off)) as u64)
                                             | ((read_vch_u32(pt_phys, ring_size, rd.wrapping_add(cmd_off + 4)) as u64) << 32);
                                         let csz = read_vch_u32(pt_phys, ring_size, rd.wrapping_add(cmd_off + 8));
