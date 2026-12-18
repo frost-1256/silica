@@ -213,6 +213,13 @@ unsafe fn draw_frame(
     set_attr(out, ATTR_NORMAL);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPage {
+    Main,
+    BootManager,
+    Setup,
+}
+
 unsafe fn draw_main_menu(
     out: *mut SimpleTextOutputProtocol,
     selected: usize,
@@ -223,23 +230,81 @@ unsafe fn draw_main_menu(
 ) {
     draw_frame(
         out,
-        "SILICA UEFI BOOT MANAGER v0.2  (ARM64 Linux / macOS 15.5)",
-        " [Up/Down] Move  [Enter] Boot  [L] Linux  [M] macOS  [G] GPU Test  [S] Setup ",
+        "SILICA UEFI FIRMWARE v0.2  (Multi-ISA Ring 0 Platform)",
+        " [Up/Down] Move    [Enter] Open    [B] Boot Manager    [S] Setup    [R] Reboot ",
         gop_w,
         gop_h,
     );
 
-    let items: [&str; 5] = [
-        "  1. ARM64 Linux (Alpine 6.12 aarch64 + fastfetch + shell)                  ",
-        "  2. macOS 15.5  (ARM64e Apple Silicon VirtualMac + Xe2 GPU)                ",
-        "  3. Intel Arc 130V GPU & TrackPoint 3-Second Fast-Test                     ",
-        "  4. Silica Setup Utility (BIOS / Hardware / Boot Settings)                 ",
-        "  5. Reboot System (Hardware Reset)                                         ",
+    let items: [&str; 3] = [
+        "  > Boot Manager          (Select OS: ARM64 Linux / macOS / GPU Test)       ",
+        "  > Silica Setup Utility  (RAM / Console / KPTI / Default Boot Settings)    ",
+        "  > Reboot System         (Hardware Reset)                                  ",
     ];
 
     set_pos(out, 4, 6);
     set_attr(out, ATTR_TITLE);
-    print_ascii(out, "Select Operating System or Utility:");
+    print_ascii(out, "Main Menu:");
+
+    for (idx, label) in items.iter().enumerate() {
+        set_pos(out, 3, 8 + idx * 2);
+        if idx == selected {
+            set_attr(out, ATTR_SEL);
+        } else {
+            set_attr(out, ATTR_NORMAL);
+        }
+        print_ascii(out, label);
+    }
+
+    set_pos(out, 4, 15);
+    set_attr(out, ATTR_DIM);
+    print_ascii(out, "Default: ");
+    print_ascii(out, if settings.default_linux { "ARM64 Linux" } else { "macOS 15.5" });
+    print_ascii(out, "  |  RAM=");
+    print_u32(out, settings.linux_ram_mb as u32);
+    print_ascii(out, "MiB  KPTI=");
+    print_ascii(out, if settings.linux_kpti_off { "OFF" } else { "ON" });
+    print_ascii(out, "  Console=");
+    print_ascii(out, if settings.linux_fb_console { "GOP+UART" } else { "UART" });
+
+    set_pos(out, 4, 16);
+    if let Some(secs) = countdown {
+        set_attr(out, ATTR_VALUE);
+        print_ascii(out, "Auto-booting default OS in ");
+        print_u32(out, secs);
+        print_ascii(out, "s... (press any key for UEFI menu)      ");
+    } else {
+        set_attr(out, ATTR_DIM);
+        print_ascii(out, "Auto-boot paused. Open Boot Manager or Setup Utility.            ");
+    }
+    set_attr(out, ATTR_NORMAL);
+}
+
+unsafe fn draw_boot_manager(
+    out: *mut SimpleTextOutputProtocol,
+    selected: usize,
+    settings: &BootSettings,
+    gop_w: u32,
+    gop_h: u32,
+) {
+    draw_frame(
+        out,
+        "SILICA BOOT MANAGER  (Select Bootable OS or Diagnostic)",
+        " [Up/Down] Select      [Enter] Boot Entry      [ESC] Back to Main Menu        ",
+        gop_w,
+        gop_h,
+    );
+
+    let items: [&str; 4] = [
+        "  1. ARM64 Linux (Alpine 6.12 aarch64 + fastfetch + bash)                   ",
+        "  2. macOS 15.5  (ARM64e Apple Silicon VirtualMac + Xe2 GPU)                ",
+        "  3. Intel Arc 130V GPU & TrackPoint 3-Second Fast-Test                     ",
+        "  <  Back to Main Menu                                                      ",
+    ];
+
+    set_pos(out, 4, 6);
+    set_attr(out, ATTR_TITLE);
+    print_ascii(out, "Boot Entries:");
 
     for (idx, label) in items.iter().enumerate() {
         set_pos(out, 3, 8 + idx);
@@ -253,23 +318,12 @@ unsafe fn draw_main_menu(
 
     set_pos(out, 4, 15);
     set_attr(out, ATTR_DIM);
-    print_ascii(out, "Active Config: RAM=");
+    print_ascii(out, "Linux RAM=");
     print_u32(out, settings.linux_ram_mb as u32);
-    print_ascii(out, "MiB  KPTI=");
-    print_ascii(out, if settings.linux_kpti_off { "OFF(Fast)" } else { "ON" });
-    print_ascii(out, "  Console=");
-    print_ascii(out, if settings.linux_fb_console { "GOP+Serial" } else { "Serial" });
-
-    set_pos(out, 4, 16);
-    if let Some(secs) = countdown {
-        set_attr(out, ATTR_VALUE);
-        print_ascii(out, "Auto-booting selected entry in ");
-        print_u32(out, secs);
-        print_ascii(out, "s... (press any key to pause)       ");
-    } else {
-        set_attr(out, ATTR_DIM);
-        print_ascii(out, "Auto-boot paused. Choose an option and press [ENTER].            ");
-    }
+    print_ascii(out, "MiB  Console=");
+    print_ascii(out, if settings.linux_fb_console { "GOP+UART" } else { "UART" });
+    print_ascii(out, "  Init=");
+    print_ascii(out, if settings.linux_direct_sh { "/bin/sh" } else { "/init" });
     set_attr(out, ATTR_NORMAL);
 }
 
@@ -365,13 +419,14 @@ pub unsafe fn run_boot_menu(
         "[Silica] [L]=ARM64 Linux | [SPACE]/[G]=GPU Fast-Test | [ENTER]=macOS (2s)...\n",
     );
 
-    let mut selected: usize = if settings.default_linux { 0 } else { 1 };
-    let mut in_setup = false;
+    let mut page = MenuPage::Main;
+    let mut main_sel: usize = 0;
+    let mut boot_sel: usize = if settings.default_linux { 0 } else { 1 };
     let mut setup_sel: usize = 0;
     let mut countdown_ticks: Option<u32> = Some(60); // 60 * 50ms = 3.0 seconds
     let mut last_secs: u32 = 3;
 
-    draw_main_menu(con_out, selected, Some(3), &settings, gop_w, gop_h);
+    draw_main_menu(con_out, main_sel, Some(3), &settings, gop_w, gop_h);
 
     loop {
         let mut key = EfiInputKey {
@@ -383,110 +438,138 @@ pub unsafe fn run_boot_menu(
             let sc = key.scan_code;
             let ch = key.unicode_char;
 
-            if !in_setup {
-                // Global hotkeys on main menu
-                if ch == b'l' as u16 || ch == b'L' as u16 {
-                    set_attr(con_out, ATTR_NORMAL);
-                    let _ = ((*con_out).clear_screen)(con_out);
-                    return (BootAction::Linux, settings);
-                }
-                if ch == b'm' as u16 || ch == b'M' as u16 {
-                    set_attr(con_out, ATTR_NORMAL);
-                    let _ = ((*con_out).clear_screen)(con_out);
-                    return (BootAction::MacOs, settings);
-                }
-                if ch == b'g' as u16 || ch == b'G' as u16 || ch == b' ' as u16 {
-                    set_attr(con_out, ATTR_NORMAL);
-                    let _ = ((*con_out).clear_screen)(con_out);
-                    return (BootAction::GpuFastTest, settings);
-                }
-                if ch == b's' as u16 || ch == b'S' as u16 {
-                    in_setup = true;
-                    setup_sel = 0;
-                    draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
-                    continue;
-                }
-                if ch == b'r' as u16 || ch == b'R' as u16 {
-                    return (BootAction::Reboot, settings);
-                }
-                if sc == 0x01 {
-                    // Up arrow
-                    selected = if selected == 0 { 4 } else { selected - 1 };
-                    draw_main_menu(con_out, selected, None, &settings, gop_w, gop_h);
-                } else if sc == 0x02 {
-                    // Down arrow
-                    selected = (selected + 1) % 5;
-                    draw_main_menu(con_out, selected, None, &settings, gop_w, gop_h);
-                } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
-                    match selected {
-                        0 => {
-                            set_attr(con_out, ATTR_NORMAL);
-                            let _ = ((*con_out).clear_screen)(con_out);
-                            return (BootAction::Linux, settings);
+            match page {
+                MenuPage::Main => {
+                    // Direct hidden hotkeys (still convenient for automated tests)
+                    if ch == b'l' as u16 || ch == b'L' as u16 {
+                        set_attr(con_out, ATTR_NORMAL);
+                        let _ = ((*con_out).clear_screen)(con_out);
+                        return (BootAction::Linux, settings);
+                    }
+                    if ch == b'm' as u16 || ch == b'M' as u16 {
+                        set_attr(con_out, ATTR_NORMAL);
+                        let _ = ((*con_out).clear_screen)(con_out);
+                        return (BootAction::MacOs, settings);
+                    }
+                    if ch == b'g' as u16 || ch == b'G' as u16 {
+                        set_attr(con_out, ATTR_NORMAL);
+                        let _ = ((*con_out).clear_screen)(con_out);
+                        return (BootAction::GpuFastTest, settings);
+                    }
+                    if ch == b'b' as u16 || ch == b'B' as u16 {
+                        page = MenuPage::BootManager;
+                        boot_sel = if settings.default_linux { 0 } else { 1 };
+                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                        continue;
+                    }
+                    if ch == b's' as u16 || ch == b'S' as u16 {
+                        page = MenuPage::Setup;
+                        setup_sel = 0;
+                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                        continue;
+                    }
+                    if ch == b'r' as u16 || ch == b'R' as u16 {
+                        return (BootAction::Reboot, settings);
+                    }
+                    if sc == 0x01 {
+                        main_sel = if main_sel == 0 { 2 } else { main_sel - 1 };
+                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                    } else if sc == 0x02 {
+                        main_sel = (main_sel + 1) % 3;
+                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                    } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
+                        match main_sel {
+                            0 => {
+                                page = MenuPage::BootManager;
+                                boot_sel = if settings.default_linux { 0 } else { 1 };
+                                draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                            }
+                            1 => {
+                                page = MenuPage::Setup;
+                                setup_sel = 0;
+                                draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                            }
+                            _ => return (BootAction::Reboot, settings),
                         }
-                        1 => {
-                            set_attr(con_out, ATTR_NORMAL);
-                            let _ = ((*con_out).clear_screen)(con_out);
-                            return (BootAction::MacOs, settings);
-                        }
-                        2 => {
-                            set_attr(con_out, ATTR_NORMAL);
-                            let _ = ((*con_out).clear_screen)(con_out);
-                            return (BootAction::GpuFastTest, settings);
-                        }
-                        3 => {
-                            in_setup = true;
-                            setup_sel = 0;
-                            draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
-                        }
-                        _ => return (BootAction::Reboot, settings),
                     }
                 }
-            } else {
-                // Inside Silica Setup Utility
-                if sc == 0x17 {
-                    // ESC -> save & back to main menu
-                    in_setup = false;
-                    selected = if settings.default_linux { 0 } else { 1 };
-                    draw_main_menu(con_out, selected, None, &settings, gop_w, gop_h);
-                } else if sc == 0x01 {
-                    setup_sel = if setup_sel == 0 { 5 } else { setup_sel - 1 };
-                    draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
-                } else if sc == 0x02 {
-                    setup_sel = (setup_sel + 1) % 6;
-                    draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
-                } else if sc == 0x03 || sc == 0x04 || ch == b' ' as u16 || ch == b'\r' as u16 || ch == b'\n' as u16 {
-                    match setup_sel {
-                        0 => settings.default_linux = !settings.default_linux,
-                        1 => {
-                            settings.linux_ram_mb = match settings.linux_ram_mb {
-                                512 => 1024,
-                                1024 => 2048,
-                                _ => 512,
-                            };
-                        }
-                        2 => settings.linux_fb_console = !settings.linux_fb_console,
-                        3 => settings.linux_kpti_off = !settings.linux_kpti_off,
-                        4 => settings.linux_direct_sh = !settings.linux_direct_sh,
-                        _ => {
-                            in_setup = false;
-                            selected = if settings.default_linux { 0 } else { 1 };
-                            draw_main_menu(con_out, selected, None, &settings, gop_w, gop_h);
-                            continue;
+                MenuPage::BootManager => {
+                    if sc == 0x17 {
+                        // ESC -> back to Main Menu
+                        page = MenuPage::Main;
+                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                    } else if sc == 0x01 {
+                        boot_sel = if boot_sel == 0 { 3 } else { boot_sel - 1 };
+                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                    } else if sc == 0x02 {
+                        boot_sel = (boot_sel + 1) % 4;
+                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                    } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
+                        match boot_sel {
+                            0 => {
+                                set_attr(con_out, ATTR_NORMAL);
+                                let _ = ((*con_out).clear_screen)(con_out);
+                                return (BootAction::Linux, settings);
+                            }
+                            1 => {
+                                set_attr(con_out, ATTR_NORMAL);
+                                let _ = ((*con_out).clear_screen)(con_out);
+                                return (BootAction::MacOs, settings);
+                            }
+                            2 => {
+                                set_attr(con_out, ATTR_NORMAL);
+                                let _ = ((*con_out).clear_screen)(con_out);
+                                return (BootAction::GpuFastTest, settings);
+                            }
+                            _ => {
+                                page = MenuPage::Main;
+                                draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                            }
                         }
                     }
-                    draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                }
+                MenuPage::Setup => {
+                    if sc == 0x17 {
+                        // ESC -> save & back to Main Menu
+                        page = MenuPage::Main;
+                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                    } else if sc == 0x01 {
+                        setup_sel = if setup_sel == 0 { 5 } else { setup_sel - 1 };
+                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                    } else if sc == 0x02 {
+                        setup_sel = (setup_sel + 1) % 6;
+                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                    } else if sc == 0x03 || sc == 0x04 || ch == b' ' as u16 || ch == b'\r' as u16 || ch == b'\n' as u16 {
+                        match setup_sel {
+                            0 => settings.default_linux = !settings.default_linux,
+                            1 => {
+                                settings.linux_ram_mb = match settings.linux_ram_mb {
+                                    512 => 1024,
+                                    1024 => 2048,
+                                    _ => 512,
+                                };
+                            }
+                            2 => settings.linux_fb_console = !settings.linux_fb_console,
+                            3 => settings.linux_kpti_off = !settings.linux_kpti_off,
+                            4 => settings.linux_direct_sh = !settings.linux_direct_sh,
+                            _ => {
+                                page = MenuPage::Main;
+                                draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                                continue;
+                            }
+                        }
+                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                    }
                 }
             }
         } else if let Some(ticks) = countdown_ticks {
             if ticks == 0 {
                 set_attr(con_out, ATTR_NORMAL);
                 let _ = ((*con_out).clear_screen)(con_out);
-                let act = match selected {
-                    0 => BootAction::Linux,
-                    1 => BootAction::MacOs,
-                    2 => BootAction::GpuFastTest,
-                    _ => BootAction::MacOs,
+                let act = if settings.default_linux {
+                    BootAction::Linux
+                } else {
+                    BootAction::MacOs
                 };
                 return (act, settings);
             }
@@ -495,7 +578,7 @@ pub unsafe fn run_boot_menu(
             let secs = (next_ticks + 19) / 20;
             if secs != last_secs {
                 last_secs = secs;
-                draw_main_menu(con_out, selected, Some(secs), &settings, gop_w, gop_h);
+                draw_main_menu(con_out, main_sel, Some(secs), &settings, gop_w, gop_h);
             }
         }
         let _ = stall(50_000); // 50ms
