@@ -917,8 +917,8 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
                     if (flags & 0xC0) == 0 {
                         let dx = if (flags & 0x10) != 0 { (b1 as i32) - 256 } else { b1 as i32 };
                         let dy_ps2 = if (flags & 0x20) != 0 { (b2 as i32) - 256 } else { b2 as i32 };
-                        mouse_dx = mouse_dx.saturating_add(dx);
-                        mouse_dy = mouse_dy.saturating_add(-dy_ps2);
+                        mouse_dx = mouse_dx.saturating_add(dx.saturating_mul(2));
+                        mouse_dy = mouse_dy.saturating_add((-dy_ps2).saturating_mul(2));
                     }
                     let btns = flags & 0x07;
                     if btns != mouse.queued_buttons {

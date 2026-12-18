@@ -173,6 +173,34 @@ extern "sysv64" fn rust_exception_handler(vector: u64, err_code: u64, rip: u64, 
         let _ = writeln!(com);
     }
     let active = get_active_cpu_ptr();
+    let guest_pc = if active != 0 {
+        unsafe { (*(active as *const dbt_arm64e::cpu::CpuState)).pc }
+    } else {
+        0
+    };
+    {
+        struct ExcBuf {
+            buf: [u8; 160],
+            len: usize,
+        }
+        impl Write for ExcBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let n = s.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut eb = ExcBuf { buf: [0; 160], len: 0 };
+        let _ = write!(
+            eb,
+            "[Silica EXC] vec={:#x} err={:#x} rip={:#x} cr2={:#x} gpc={:#x}",
+            vector, err_code, rip, cr2, guest_pc
+        );
+        if let Ok(s) = core::str::from_utf8(&eb.buf[..eb.len]) {
+            crate::fb::draw_hud_line(s, true);
+        }
+    }
     if active != 0 {
         let cpu = unsafe { &*(active as *const dbt_arm64e::cpu::CpuState) };
         let _ = writeln!(

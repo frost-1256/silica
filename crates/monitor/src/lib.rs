@@ -544,7 +544,9 @@ impl core::fmt::Write for HudBuf {
     }
 }
 
-fn draw_live_hud(el0_eret: u64, _pc: u64) {
+fn draw_live_hud(el0_eret: u64, pc: u64) {
+    static HUD_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let tick = HUD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     let io = virtio_blk::io_count();
     let (swaps, fmt) = pv_gpu::swap_stats();
     let [bf, bc, rs, rt, ra, sw] = metal_sw::gpu_stats();
@@ -559,10 +561,13 @@ fn draw_live_hud(el0_eret: u64, _pc: u64) {
     let b10 = u8::from(intel_xe::xe2_3d::bgr10_ready());
     let rej = metal_sw::last_reject_code();
     let (m_sent, m_avail) = virtio_input::mouse_stats();
+    let cpus = smp::online_cpu_count();
     let mut hud = HudBuf::new();
     let _ = write!(
         hud,
-        "[Silica] io={} swp={}({}) gpu=({},{},{},{},{},{}) hw={}{}{} r={:x} m={}/{} el0={}k",
+        "[Silica] t={} c={} io={} swp={}({}) gpu=({},{},{},{},{},{}) hw={}{}{} r={:x} m={}/{} el0={}k pc={:08x}",
+        tick,
+        cpus,
         io,
         swaps,
         fmt_tag,
@@ -578,7 +583,8 @@ fn draw_live_hud(el0_eret: u64, _pc: u64) {
         rej,
         m_sent,
         m_avail,
-        el0_eret / 1000
+        el0_eret / 1000,
+        pc as u32
     );
     if let Some((fv, sq, hd, tl, el, csb)) = intel_xe::bcs_timeout_diag() {
         let _ = write!(hud, " B({}/{} H={:x}/{:x} E={:x} C={:x})", fv, sq, hd, tl, el, csb);

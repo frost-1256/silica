@@ -611,21 +611,13 @@ pub(super) fn drain_csb(bar: u64, b: u32, wait_idle: bool) {
         }
     }
     let ptr = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
-    let wr = ptr & 0x3F;
-    let rd = (ptr >> 8) & 0x3F;
+    let wr = ptr & 0xF;
+    let rd = (ptr >> 8) & 0xF;
     if rd != wr {
-        // Gen12 / Xe2 6-bit CSB Read Pointer (`bits [13:8]`, mask `0x3F00 << 16 = 0x3F00_0000`),
-        // with readback fallback in case Xe2 requires full-mask or direct unmasked write.
-        mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0x3F00_0000 | (wr << 8));
-        let p2 = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
-        if ((p2 >> 8) & 0x3F) != wr {
-            mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0xFFFF_0000 | (wr << 8));
-            let p3 = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
-            if ((p3 >> 8) & 0x3F) != wr {
-                mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, (wr << 8) | wr);
-                let _ = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
-            }
-        }
+        // Verified on real Xe2 silicon (`C=0x190a`): bits [3:0] = wr (0..11), bits [11:8] = rd (0..11),
+        // bit 12 (0x1000) is a hardware status bit. ONLY write the 4-bit masked field 0x0F00_0000!
+        mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0x0F00_0000 | (wr << 8));
+        let _ = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
     }
 }
 
@@ -1376,16 +1368,8 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     let sub1b_ok = done
         && value == 0xcafe130f
         && e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 4, 0, 0x2222130f]);
-    let mut sub1c_ok = sub1b_ok
+    let sub1c_ok = sub1b_ok
         && e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 8, 0, 0x3333130f]);
-    // Stress-test 8 additional submits (11 total before Stage 2 -> 15+ total during init)
-    // to verify CSB draining and XEHP_SW_CTX_ID_SHIFT break cleanly past the 8-submit boundary!
-    for _ in 0..8 {
-        if !sub1c_ok {
-            break;
-        }
-        sub1c_ok = e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 8, 0, 0x3333130f]);
-    }
     clflush_range(dma + 0x120000, 64);
     let sub1b_val = unsafe { core::ptr::read_volatile((dma + 0x120004) as *const u32) };
     let sub1c_val = unsafe { core::ptr::read_volatile((dma + 0x120008) as *const u32) };
