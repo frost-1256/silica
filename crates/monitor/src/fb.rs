@@ -22,6 +22,9 @@ struct FbConsole {
     enabled: bool,
     gui_active: bool,
     cleared_for_gui: bool,
+    hud_dirty: bool,
+    hud_dirty_y0: usize,
+    hud_dirty_y1: usize,
     row_dirty_cols: [u16; 256],
 }
 
@@ -45,6 +48,9 @@ static mut FB: FbConsole = FbConsole {
     enabled: false,
     gui_active: false,
     cleared_for_gui: false,
+    hud_dirty: false,
+    hud_dirty_y0: 0,
+    hud_dirty_y1: 0,
     row_dirty_cols: [0; 256],
 };
 
@@ -165,6 +171,11 @@ pub fn set_gui_active() {
     unsafe {
         (*core::ptr::addr_of_mut!(FB)).gui_active = true;
     }
+}
+
+#[inline]
+pub fn is_gui_active() -> bool {
+    unsafe { (*core::ptr::addr_of!(FB)).gui_active }
 }
 
 /// Write a single ASCII byte to the UEFI GOP framebuffer console.
@@ -420,9 +431,26 @@ pub fn blit_bgra_paged(
             }
         }
         let force_full = !fb.shadow_valid;
+        let (hud_r0, hud_r1) = if !force_full && fb.hud_dirty && scale > 0 {
+            let guest_y0 = off_y;
+            let guest_y1 = off_y + copy_h * scale;
+            let ov_y0 = fb.hud_dirty_y0.max(guest_y0);
+            let ov_y1 = fb.hud_dirty_y1.min(guest_y1);
+            if ov_y1 > ov_y0 {
+                (
+                    (ov_y0 - guest_y0) / scale,
+                    (ov_y1 - guest_y0).div_ceil(scale).min(copy_h),
+                )
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
         let mut non_zero = 0usize;
         let mut center_px = 0u32;
         for y in 0..copy_h {
+            let row_force = force_full || (y >= hud_r0 && y < hud_r1);
             let dst_row = fb.base.add((off_y + y * scale) * fb.stride_px + off_x);
             let dst_row2 = if scale == 2 { dst_row.add(fb.stride_px) } else { dst_row };
             let sh_row = if use_shadow { fb.shadow.add(y * copy_w) } else { core::ptr::null_mut() };
@@ -448,7 +476,7 @@ pub fn blit_bgra_paged(
                             let raw = *src_ptr.add(dx);
                             let dirty = if use_shadow {
                                 let sh = sh_ptr.add(dx);
-                                if force_full || *sh != raw {
+                                if row_force || *sh != raw {
                                     *sh = raw;
                                     true
                                 } else {
@@ -484,7 +512,7 @@ pub fn blit_bgra_paged(
                         if use_shadow {
                             let sh_ptr = sh_row.add(x);
                             let mut dx = 0usize;
-                            if !force_full && (((src_ptr as usize) | (sh_ptr as usize)) & 7) == 0 {
+                            if !row_force && (((src_ptr as usize) | (sh_ptr as usize)) & 7) == 0 {
                                 let src64 = src_ptr as *const u64;
                                 let sh64 = sh_ptr as *mut u64;
                                 while dx + 2 <= span_px {
@@ -514,7 +542,7 @@ pub fn blit_bgra_paged(
                             while dx < span_px {
                                 let px = *src_ptr.add(dx);
                                 let sh = sh_ptr.add(dx);
-                                if force_full || *sh != px {
+                                if row_force || *sh != px {
                                     *sh = px;
                                     *dst_ptr.add(dx) = px;
                                 }
@@ -571,7 +599,7 @@ pub fn blit_bgra_paged(
                         while dx < span_px {
                             let raw = *src_ptr.add(dx);
                             let sh = sh_ptr.add(dx);
-                            if force_full || *sh != raw {
+                            if row_force || *sh != raw {
                                 *sh = raw;
                                 let px = (((raw >> 22) & 0xFF) << 16) | (((raw >> 12) & 0xFF) << 8) | ((raw >> 2) & 0xFF);
                                 *dst_ptr.add(dx) = px;
@@ -612,6 +640,7 @@ pub fn blit_bgra_paged(
             fb.shadow_scale = scale;
             fb.shadow_off_y = off_y;
             fb.shadow_fmt = pixel_format;
+            fb.hud_dirty = false;
         }
         (non_zero, center_px)
     }
@@ -632,10 +661,20 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
         let max_chars = (fb.width / 8).min(text.len() + 2);
         let bar_w = (max_chars * 8).min(fb.width);
         let y_off = bar_y0 + if fatal { 3usize } else { 1usize };
+        let bg64 = ((bg as u64) << 32) | (bg as u64);
         for y in bar_y0..(bar_y0 + bar_h) {
             let row = fb.base.add(y * fb.stride_px);
-            for x in 0..bar_w {
+            let mut x = 0usize;
+            if ((row as usize) & 7) == 0 {
+                let row64 = row as *mut u64;
+                while x + 2 <= bar_w {
+                    core::ptr::write_volatile(row64.add(x >> 1), bg64);
+                    x += 2;
+                }
+            }
+            while x < bar_w {
                 core::ptr::write_volatile(row.add(x), bg);
+                x += 1;
             }
         }
         for (idx, b) in text.bytes().take(fb.width / 8).enumerate() {
@@ -655,23 +694,15 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
                 }
             }
         }
-        // Invalidate only the shadow-FB rows overlapped by the HUD bar so the next GUI SWAP
-        // cleanly refreshes the overlapped strip without triggering a full-screen redraw.
-        if fb.shadow_valid && !fb.shadow.is_null() && fb.shadow_scale > 0 && fb.shadow_h > 0 {
-            let guest_y0 = fb.shadow_off_y;
-            let guest_y1 = guest_y0 + fb.shadow_h * fb.shadow_scale;
-            let ov_y0 = bar_y0.max(guest_y0);
-            let ov_y1 = (bar_y0 + bar_h).min(guest_y1);
-            if ov_y1 > ov_y0 {
-                let r0 = (ov_y0 - guest_y0) / fb.shadow_scale;
-                let r1 = (ov_y1 - guest_y0).div_ceil(fb.shadow_scale).min(fb.shadow_h);
-                let start = r0.saturating_mul(fb.shadow_w);
-                let end = r1.saturating_mul(fb.shadow_w).min(fb.shadow_pixels);
-                for i in start..end {
-                    let p = fb.shadow.add(i);
-                    *p ^= 0xFFFF_FFFF;
-                }
-            }
+        // Mark the overlapped scanout strip sticky-dirty (idempotent across any number of HUD draws
+        // between SWAPs, unlike XOR which cancels out on even redraw counts!).
+        if fb.hud_dirty {
+            fb.hud_dirty_y0 = fb.hud_dirty_y0.min(bar_y0);
+            fb.hud_dirty_y1 = fb.hud_dirty_y1.max(bar_y0 + bar_h);
+        } else {
+            fb.hud_dirty = true;
+            fb.hud_dirty_y0 = bar_y0;
+            fb.hud_dirty_y1 = bar_y0 + bar_h;
         }
     }
 }

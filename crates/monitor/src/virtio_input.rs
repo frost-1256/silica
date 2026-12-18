@@ -92,8 +92,10 @@ struct VirtioInputState {
     pending_key_tail: usize,
     pending_dx: i32,
     pending_dy: i32,
-    pending_btn: u8,
-    pending_btn_dirty: bool,
+    queued_buttons: u8,
+    pending_btns: [u8; 16],
+    pending_btn_head: usize,
+    pending_btn_tail: usize,
     events_sent: u64,
 }
 
@@ -125,8 +127,10 @@ impl VirtioInputState {
             pending_key_tail: 0,
             pending_dx: 0,
             pending_dy: 0,
-            pending_btn: 0,
-            pending_btn_dirty: false,
+            queued_buttons: 0,
+            pending_btns: [0; 16],
+            pending_btn_head: 0,
+            pending_btn_tail: 0,
             events_sent: 0,
         }
     }
@@ -868,8 +872,6 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
         let mut mouse_irq: Option<u32> = None;
         let mut mouse_dx: i32 = 0;
         let mut mouse_dy: i32 = 0;
-        let mut mouse_btn_dirty = false;
-        let mut mouse_btn_new = mouse.mouse_buttons;
 
         // When macOS `AppleVirtIOInputMouse` first reaches DRIVER_OK, flush any stale boot bytes
         // and re-arm AUX data reporting (0xF4) so ThinkPad TrackPoint streaming is guaranteed live.
@@ -911,10 +913,13 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
                         mouse_dy = mouse_dy.saturating_add(-dy_ps2);
                     }
                     let btns = flags & 0x07;
-                    if btns != mouse_btn_new {
-                        mouse_btn_new = btns;
-                        mouse_btn_dirty = true;
-                        break; // flush button edge immediately
+                    if btns != mouse.queued_buttons {
+                        let next_tail = (mouse.pending_btn_tail + 1) & 15;
+                        if next_tail != mouse.pending_btn_head {
+                            mouse.pending_btns[mouse.pending_btn_tail] = btns;
+                            mouse.pending_btn_tail = next_tail;
+                            mouse.queued_buttons = btns;
+                        }
                     }
                 }
             } else {
@@ -956,47 +961,49 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
         if mouse_ready {
             mouse.pending_dx = mouse.pending_dx.saturating_add(mouse_dx);
             mouse.pending_dy = mouse.pending_dy.saturating_add(mouse_dy);
-            if mouse_btn_dirty {
-                mouse.pending_btn = mouse_btn_new;
-                mouse.pending_btn_dirty = true;
-            }
-            if mouse.pending_dx != 0 || mouse.pending_dy != 0 || mouse.pending_btn_dirty {
+            loop {
+                let has_btn = mouse.pending_btn_head != mouse.pending_btn_tail;
+                let has_rel = mouse.pending_dx != 0 || mouse.pending_dy != 0;
+                if !has_btn && !has_rel {
+                    break;
+                }
                 let needed = u16::from(mouse.pending_dx != 0)
                     + u16::from(mouse.pending_dy != 0)
-                    + if mouse.pending_btn_dirty { 3 } else { 0 }
+                    + if has_btn { 3 } else { 0 }
                     + 1;
-                if avail_eventq_slots(mouse) >= needed {
-                    let mut sent = false;
-                    if mouse.pending_dx != 0 {
-                        let dx = mouse.pending_dx.clamp(-127, 127);
-                        mouse.pending_dx -= dx;
-                        sent |= push_event(mouse, EV_REL, REL_X, dx as u32);
+                if avail_eventq_slots(mouse) < needed {
+                    break;
+                }
+                let mut sent = false;
+                if mouse.pending_dx != 0 {
+                    let dx = mouse.pending_dx.clamp(-127, 127);
+                    mouse.pending_dx -= dx;
+                    sent |= push_event(mouse, EV_REL, REL_X, dx as u32);
+                }
+                if mouse.pending_dy != 0 {
+                    let dy = mouse.pending_dy.clamp(-127, 127);
+                    mouse.pending_dy -= dy;
+                    sent |= push_event(mouse, EV_REL, REL_Y, dy as u32);
+                }
+                if has_btn {
+                    let new_btn = mouse.pending_btns[mouse.pending_btn_head];
+                    mouse.pending_btn_head = (mouse.pending_btn_head + 1) & 15;
+                    let diff = new_btn ^ mouse.mouse_buttons;
+                    mouse.mouse_buttons = new_btn;
+                    if (diff & 1) != 0 {
+                        sent |= push_event(mouse, EV_KEY, BTN_LEFT, u32::from((new_btn & 1) != 0));
                     }
-                    if mouse.pending_dy != 0 {
-                        let dy = mouse.pending_dy.clamp(-127, 127);
-                        mouse.pending_dy -= dy;
-                        sent |= push_event(mouse, EV_REL, REL_Y, dy as u32);
+                    if (diff & 2) != 0 {
+                        sent |= push_event(mouse, EV_KEY, BTN_RIGHT, u32::from((new_btn & 2) != 0));
                     }
-                    if mouse.pending_btn_dirty {
-                        let new_btn = mouse.pending_btn;
-                        let diff = new_btn ^ mouse.mouse_buttons;
-                        mouse.mouse_buttons = new_btn;
-                        mouse.pending_btn_dirty = false;
-                        if (diff & 1) != 0 {
-                            sent |= push_event(mouse, EV_KEY, BTN_LEFT, u32::from((new_btn & 1) != 0));
-                        }
-                        if (diff & 2) != 0 {
-                            sent |= push_event(mouse, EV_KEY, BTN_RIGHT, u32::from((new_btn & 2) != 0));
-                        }
-                        if (diff & 4) != 0 {
-                            sent |= push_event(mouse, EV_KEY, BTN_MIDDLE, u32::from((new_btn & 4) != 0));
-                        }
+                    if (diff & 4) != 0 {
+                        sent |= push_event(mouse, EV_KEY, BTN_MIDDLE, u32::from((new_btn & 4) != 0));
                     }
-                    if sent {
-                        let _ = push_event(mouse, EV_SYN, SYN_REPORT, 0);
-                        mouse.isr_status |= 1;
-                        mouse_irq = Some(mouse.gic_intid);
-                    }
+                }
+                if sent {
+                    let _ = push_event(mouse, EV_SYN, SYN_REPORT, 0);
+                    mouse.isr_status |= 1;
+                    mouse_irq = Some(mouse.gic_intid);
                 }
             }
         }

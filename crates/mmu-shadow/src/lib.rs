@@ -210,6 +210,9 @@ pub const fn x64_va_indices(va: u64) -> (usize, usize, usize, usize) {
 /// Frame allocator interface for shadow page table pages.
 pub trait FrameAllocator {
     fn alloc_table(&mut self) -> Option<*mut PageTable>;
+    fn owns_table(&self, _ptr: *const PageTable) -> bool {
+        true
+    }
 }
 
 /// Fixed-capacity `no_std` bump allocator for Ring 0 shadow page tables.
@@ -241,6 +244,14 @@ impl<const N: usize> StaticFrameAlloc<N> {
     pub fn reset_all(&mut self) {
         self.next = 0;
     }
+
+    #[inline]
+    pub fn owns_table(&self, ptr: *const PageTable) -> bool {
+        let start = self.pool.as_ptr() as usize;
+        let end = unsafe { self.pool.as_ptr().add(N) } as usize;
+        let p = ptr as usize;
+        p >= start && p < end && ((p - start) % core::mem::size_of::<PageTable>()) == 0
+    }
 }
 
 impl<const N: usize> FrameAllocator for StaticFrameAlloc<N> {
@@ -252,6 +263,11 @@ impl<const N: usize> FrameAllocator for StaticFrameAlloc<N> {
         self.next += 1;
         self.pool[idx] = PageTable::empty();
         Some(&mut self.pool[idx] as *mut PageTable)
+    }
+
+    #[inline]
+    fn owns_table(&self, ptr: *const PageTable) -> bool {
+        StaticFrameAlloc::owns_table(self, ptr)
     }
 }
 
@@ -299,6 +315,17 @@ impl DynFrameAlloc {
     pub fn reset_all(&mut self) {
         self.next = 0;
     }
+
+    #[inline]
+    pub fn owns_table(&self, ptr: *const PageTable) -> bool {
+        if self.base.is_null() || self.cap == 0 {
+            return false;
+        }
+        let start = self.base as usize;
+        let end = unsafe { self.base.add(self.cap) } as usize;
+        let p = ptr as usize;
+        p >= start && p < end && ((p - start) % core::mem::size_of::<PageTable>()) == 0
+    }
 }
 
 impl FrameAllocator for DynFrameAlloc {
@@ -313,6 +340,11 @@ impl FrameAllocator for DynFrameAlloc {
             core::ptr::write_bytes(p as *mut u8, 0, core::mem::size_of::<PageTable>());
             Some(p)
         }
+    }
+
+    #[inline]
+    fn owns_table(&self, ptr: *const PageTable) -> bool {
+        DynFrameAlloc::owns_table(self, ptr)
     }
 }
 
@@ -358,9 +390,9 @@ impl ShadowSpace {
         let global_bit = if (guest_va >> 63) != 0 { 1u64 << 8 } else { 0 };
         let intermediate_flags = X64_PTE_PRESENT | X64_PTE_WRITABLE | X64_PTE_USER;
         let (i4, i3, i2, i1) = x64_va_indices(guest_va);
-        let pdpt = unsafe { Self::get_or_alloc(self.pml4, i4, intermediate_flags, alloc)? };
-        let pd = unsafe { Self::get_or_alloc(pdpt, i3, intermediate_flags, alloc)? };
-        let pt = unsafe { Self::get_or_alloc(pd, i2, intermediate_flags, alloc)? };
+        let pdpt = unsafe { Self::get_or_alloc(self.pml4, i4, intermediate_flags, alloc, i4 != 0)? };
+        let pd = unsafe { Self::get_or_alloc(pdpt, i3, intermediate_flags, alloc, true)? };
+        let pt = unsafe { Self::get_or_alloc(pd, i2, intermediate_flags, alloc, true)? };
         unsafe {
             (*pt).entries[i1] = x64_ptes[0] | global_bit;
             (*pt).entries[i1 + 1] = x64_ptes[1] | global_bit;
@@ -370,12 +402,17 @@ impl ShadowSpace {
         Ok(())
     }
 
-    /// Unmap the 4 contiguous 4KB x86_64 shadow PTEs backing a 16KB guest page at `guest_va`.
-    /// Returns `true` if any shadow PTE was present and cleared.
+    /// Unmap the 4 contiguous 4KB x86_64 shadow PTEs backing a 16KB guest page at `guest_va`,
+    /// refusing to modify any leaf `PT` table that is not owned by the shadow allocator
+    /// (e.g. shared UEFI identity page tables).
     ///
     /// # Safety
     /// Assumes `pml4` and its child tables are valid and writable.
-    pub unsafe fn unmap_16k_page(&mut self, guest_va: u64) -> bool {
+    pub unsafe fn unmap_16k_page_owned<F: Fn(*const PageTable) -> bool>(
+        &mut self,
+        guest_va: u64,
+        owns_pt: F,
+    ) -> bool {
         let page_va = guest_va & !(GUEST_PAGE_SIZE - 1);
         let (i4, i3, i2, i1) = x64_va_indices(page_va);
         let e4 = unsafe { (*self.pml4).entries[i4] };
@@ -393,6 +430,9 @@ impl ShadowSpace {
             return false;
         }
         let pt = (e2 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        if !owns_pt(pt) {
+            return false;
+        }
         let mut cleared = false;
         for d in 0..4 {
             if (unsafe { (*pt).entries[i1 + d] } & X64_PTE_PRESENT) != 0 {
@@ -403,6 +443,15 @@ impl ShadowSpace {
             }
         }
         cleared
+    }
+
+    /// Unmap the 4 contiguous 4KB x86_64 shadow PTEs backing a 16KB guest page at `guest_va`.
+    /// Returns `true` if any shadow PTE was present and cleared.
+    ///
+    /// # Safety
+    /// Assumes `pml4` and its child tables are valid and writable.
+    pub unsafe fn unmap_16k_page(&mut self, guest_va: u64) -> bool {
+        unsafe { self.unmap_16k_page_owned(guest_va, |_| true) }
     }
 
     /// Look up the 4KB x86_64 PTE for a given virtual address.
@@ -438,6 +487,7 @@ impl ShadowSpace {
         index: usize,
         flags: u64,
         alloc: &mut A,
+        cow_unowned: bool,
     ) -> Result<*mut PageTable, ()> {
         let entry = unsafe { (*table).entries[index] };
         if (entry & X64_PTE_PRESENT) != 0 {
@@ -445,7 +495,17 @@ impl ShadowSpace {
             if (entry & X64_PTE_PS) != 0 {
                 return Err(());
             }
-            return Ok((entry & X64_PTE_ADDR_MASK) as *mut PageTable);
+            let existing = (entry & X64_PTE_ADDR_MASK) as *mut PageTable;
+            if cow_unowned && !alloc.owns_table(existing) {
+                let cloned = alloc.alloc_table().ok_or(())?;
+                unsafe {
+                    (*cloned).entries.copy_from_slice(&(*existing).entries);
+                    let keep_flags = (entry & !X64_PTE_ADDR_MASK) | flags;
+                    (*table).entries[index] = ((cloned as u64) & X64_PTE_ADDR_MASK) | keep_flags;
+                }
+                return Ok(cloned);
+            }
+            return Ok(existing);
         }
         let child = alloc.alloc_table().ok_or(())?;
         unsafe {
@@ -509,6 +569,53 @@ mod tests {
             for i in 0..4u64 {
                 assert!(space.lookup_4k_pte(guest_va + i * 0x1000).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn cow_clones_unowned_uefi_tables_and_protects_unowned_leaves_on_unmap() {
+        // Simulate shared UEFI 4 KiB identity page tables outside our shadow FrameAllocator pool
+        let mut uefi_pdpt = PageTable::empty();
+        let mut uefi_pd = PageTable::empty();
+        let mut uefi_pt = PageTable::empty();
+        let va: u64 = 0x0000_0002_0000_4000;
+        let (_, i3, i2, i1) = x64_va_indices(va);
+        for d in 0..4 {
+            uefi_pt.entries[i1 + d] = (va + (d as u64) * 0x1000) | X64_PTE_PRESENT | X64_PTE_WRITABLE;
+        }
+        uefi_pd.entries[i2] = (&mut uefi_pt as *mut PageTable as u64) | X64_PTE_PRESENT | X64_PTE_WRITABLE;
+        uefi_pdpt.entries[i3] = (&mut uefi_pd as *mut PageTable as u64) | X64_PTE_PRESENT | X64_PTE_WRITABLE;
+
+        let mut alloc: StaticFrameAlloc<8> = StaticFrameAlloc::new();
+        let pml4 = alloc.alloc_table().unwrap();
+        unsafe {
+            (*pml4).entries[0] = (&mut uefi_pdpt as *mut PageTable as u64) | X64_PTE_PRESENT | X64_PTE_WRITABLE;
+        }
+        let mut space = ShadowSpace::new(pml4, 1);
+
+        unsafe {
+            // 1) User TLBI before any shadow map must NOT clear UEFI's unowned 4 KiB identity PTEs!
+            assert!(!space.unmap_16k_page_owned(va, |pt| alloc.owns_table(pt)));
+            assert_ne!(uefi_pt.entries[i1] & X64_PTE_PRESENT, 0);
+
+            // 2) Mapping a shadow page must COW-clone PD and PT into `alloc` without mutating `uefi_pt`!
+            let leaf = Arm64LeafPte {
+                phys_addr: 0x0000_0003_5555_4000,
+                writable: false,
+                user_accessible: true,
+                exec_el1: false,
+                exec_el0: true,
+                device_memory: false,
+                attr_index: 0,
+            };
+            space.map_16k_page(va, leaf, &mut alloc).unwrap();
+            assert_eq!(uefi_pt.entries[i1] & X64_PTE_ADDR_MASK, va);
+            assert_eq!(space.lookup_4k_pte(va).unwrap() & X64_PTE_ADDR_MASK, 0x0000_0003_5555_4000);
+
+            // 3) Now `unmap_16k_page_owned` succeeds on the shadow-owned PT while `uefi_pt` stays intact!
+            assert!(space.unmap_16k_page_owned(va, |pt| alloc.owns_table(pt)));
+            assert!(space.lookup_4k_pte(va).is_none());
+            assert_eq!(uefi_pt.entries[i1] & X64_PTE_ADDR_MASK, va);
         }
     }
 }

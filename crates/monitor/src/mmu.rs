@@ -551,7 +551,11 @@ unsafe fn unmap_16k_in_user_slot(slot: &mut UserAsidSlot, va: u64) -> bool {
         if (e & 1) == 0 {
             return false;
         }
-        (e & 0x000F_FFFF_FFFF_F000) as *mut PageTable
+        let p = (e & 0x000F_FFFF_FFFF_F000) as *mut PageTable;
+        if !slot.user_alloc.owns_table(p) {
+            return false;
+        }
+        p
     };
     let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
     let pdpt_e = unsafe { (*pdpt).entries[pdpt_idx] };
@@ -559,12 +563,18 @@ unsafe fn unmap_16k_in_user_slot(slot: &mut UserAsidSlot, va: u64) -> bool {
         return false;
     }
     let pd = (pdpt_e & 0x000F_FFFF_FFFF_F000) as *mut PageTable;
+    if !slot.user_alloc.owns_table(pd) {
+        return false;
+    }
     let pd_idx = ((va >> 21) & 0x1FF) as usize;
     let pd_e = unsafe { (*pd).entries[pd_idx] };
     if (pd_e & 1) == 0 || (pd_e & (1 << 7)) != 0 {
         return false;
     }
     let pt = (pd_e & 0x000F_FFFF_FFFF_F000) as *mut PageTable;
+    if !slot.user_alloc.owns_table(pt) {
+        return false;
+    }
     let pt_idx = (((va >> 12) & 0x1FF) & !3) as usize;
     let mut cleared = false;
     for i in 0..4usize {
@@ -625,9 +635,14 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                     }
                 }
             }
+            let cur_s = state.cur_user_slot;
+            let kern_alloc = &state.alloc;
+            let usr_alloc = &state.user_slots[cur_s].user_alloc;
             if let Some(ref mut space) = state.space {
                 if (page_va >> 63) != 0 || (page_va >= 0x1_0000_0000 && (ignores_asid || tlbi_asid == cur_asid)) {
-                    space.unmap_16k_page(page_va);
+                    space.unmap_16k_page_owned(page_va, |pt| {
+                        kern_alloc.owns_table(pt) || usr_alloc.owns_table(pt)
+                    });
                 }
             }
             for i in 0..4u64 {
@@ -721,10 +736,14 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                 }
             } else if !ignores_asid && tlbi_asid == cur_asid && num_16k <= 1024 {
                 let base_va = ((rt_val & 0x1F_FFFF_FFFF) << shift) & !(GUEST_PAGE_SIZE - 1);
+                let cur_s = state.cur_user_slot;
+                let usr_alloc = &state.user_slots[cur_s].user_alloc;
                 if let Some(ref mut space) = state.space {
                     for p in 0..num_16k {
                         let va = base_va.wrapping_add(p * GUEST_PAGE_SIZE);
-                        if va >= 0x1_0000_0000 && space.unmap_16k_page(va) {
+                        if va >= 0x1_0000_0000
+                            && space.unmap_16k_page_owned(va, |pt| usr_alloc.owns_table(pt))
+                        {
                             for i in 0..4u64 {
                                 invlpg(va + i * HOST_PAGE_SIZE);
                             }

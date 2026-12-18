@@ -600,6 +600,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
     let mut el0_svc_count: u64 = 0;
     let mut pending_spi_hi: u64 = 0; // GIC SPIs 64..127
     let mut last_ps2_tsc: u64 = 0;
+    let mut last_hud_tsc: u64 = 0;
     loop {
         loop_iters += 1;
         cpu.pending_sgi |= smp::take_pending_sgi(0);
@@ -617,10 +618,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 pending_spi_hi |= 1u64 << (intid - 64);
             }
         }
-        if (loop_iters & 0x1FFFF) == 0 {
-            draw_live_hud(el0_eret_count, cpu.pc);
-        }
-        if (loop_iters & 0xFF) == 0 {
+        if (loop_iters & 0x3F) == 0 {
             if virtio_blk::is_irq_asserted() {
                 let id = virtio_blk::gic_intid();
                 if id >= 64 && id < 128 {
@@ -654,8 +652,6 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                     }
                 }
             }
-            // Gate i8042 PIO `inb(0x64)` by host TSC (~3ms ≈ 333 Hz) to eliminate KVM PIO VMEXIT
-            // storms during boot while keeping mouse & keyboard input silky smooth in GUI!
             let tsc_lo: u32;
             let tsc_hi: u32;
             unsafe {
@@ -667,7 +663,18 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 );
             }
             let now_tsc = ((tsc_hi as u64) << 32) | (tsc_lo as u64);
-            if now_tsc.wrapping_sub(last_ps2_tsc) >= 8_000_000 {
+            let hz = cpuid::tsc_hz();
+            if now_tsc.wrapping_sub(last_hud_tsc) >= (hz / 4).max(100_000_000) {
+                last_hud_tsc = now_tsc;
+                draw_live_hud(el0_eret_count, cpu.pc);
+            }
+            // Poll i8042 PS/2 at ~1000 Hz in GUI mode (~250 Hz during boot) for low-latency TrackPoint input
+            let ps2_interval = if fb::is_gui_active() {
+                (hz / 1000).max(1_000_000)
+            } else {
+                (hz / 250).max(4_000_000)
+            };
+            if now_tsc.wrapping_sub(last_ps2_tsc) >= ps2_interval {
                 last_ps2_tsc = now_tsc;
                 let (kbd_irq, mouse_irq) = virtio_input::poll_ps2();
                 if let Some(intid) = kbd_irq {

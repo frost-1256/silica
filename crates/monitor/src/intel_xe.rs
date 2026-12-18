@@ -133,6 +133,7 @@ const GGTT_BCS_LRC: u32 = 0x1020_0000;  // 0x1020_0000=PPHWSP, 0x1020_1000=LRC r
 const GGTT_BCS_RING: u32 = 0x1021_0000; // 4 KiB BCS0 command ring
 const GGTT_TEST_OUT: u32 = 0x1022_0000; // 4 KiB output page for MI_STORE_DATA_IMM test
 const GGTT_BCS_HWS: u32 = 0x1022_1000;  // Dedicated 4 KiB BCS0 Engine Hardware Status Page (never wiped on LRC reuse)
+const GGTT_RCS_HWS: u32 = 0x1022_2000;  // Dedicated 4 KiB RCS0 Engine Hardware Status Page (never wiped on LRC reuse)
 
 // ---- Global State ----
 
@@ -437,6 +438,7 @@ const DST: u64 = 3 << 30;
 const ROOT: u64 = 0x200000;
 const SCRATCH: u64 = 0x140000;
 const BCS_HWS_DMA: u64 = 0x121000;
+const RCS_HWS_DMA: u64 = 0x122000;
 const DUMMY_ZERO: u64 = 0x3e0000; // Read-only zeroed 4 KiB PPGTT scratch page (prevents sampler/BLT overfetch faults)
 const DUMMY_SINK: u64 = 0x3e1000; // Write-sink 4 KiB PPGTT scratch page (prevents RT/BLT overfetch faults)
 const RCS_LRC: u32 = 0x10240000;
@@ -476,6 +478,8 @@ struct BcsEngine {
     gop: u64,
     stride: usize,
     height: usize,
+    src_pt_used: usize,
+    dst_pt_used: usize,
 }
 static mut ENGINE: BcsEngine = BcsEngine {
     bar: 0,
@@ -488,6 +492,8 @@ static mut ENGINE: BcsEngine = BcsEngine {
     gop: 0,
     stride: 0,
     height: 0,
+    src_pt_used: 0,
+    dst_pt_used: 0,
 };
 
 // Never spin on another CPU or reenter from an interrupt.
@@ -595,7 +601,7 @@ fn ensure_forcewake(bar: u64) {
 fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
     ensure_forcewake(bar);
     if first_init {
-        let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { lrc };
+        let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { GGTT_RCS_HWS };
         mmio_w32(bar, b + RING_HWS_PGA_OFF, hws);
         mmio_w32(bar, b + RING_MODE_OFF, 0x80008);
         let _ = mmio_r32(bar, b + RING_MODE_OFF);
@@ -625,6 +631,13 @@ fn extent(p: usize, x: usize, y: usize, w: usize, h: usize) -> Option<usize> {
     }
     let bytes = (bottom - 1) * p + right * 4;
     (bytes <= 64 << 20).then_some(bytes)
+}
+
+#[inline]
+fn touched_bcs_pages(p: usize, y: usize, h: usize) -> core::ops::Range<usize> {
+    let start = y.saturating_mul(p) / 16384;
+    let end = y.saturating_add(h).saturating_mul(p).div_ceil(16384);
+    start..end
 }
 
 #[derive(Clone, Copy, Default)]
@@ -914,44 +927,74 @@ impl BcsEngine {
         info
     }
 
-    fn map(&self, window: u64, len: usize, mut page: impl FnMut(usize) -> Option<u64>) -> bool {
+    fn map(
+        &mut self,
+        window: u64,
+        len: usize,
+        flush: core::ops::Range<usize>,
+        mut page: impl FnMut(usize) -> Option<u64>,
+    ) -> bool {
         let count = len.div_ceil(16384);
-        if count > 4096 {
+        if count == 0 || count > 4096 {
             return false;
         }
+        let dma = self.dma;
         let pt = self.pt(window) as *mut u64;
         let dummy = if window == SRC {
-            (self.dma + DUMMY_ZERO) | 1
+            (dma + DUMMY_ZERO) | 1
         } else {
-            (self.dma + DUMMY_SINK) | 3
+            (dma + DUMMY_SINK) | 3
+        };
+        let prev_used = if window == SRC {
+            &mut self.src_pt_used
+        } else {
+            &mut self.dst_pt_used
         };
         for i in 0..count {
-            let Some(pa) = page(i) else { return false };
-            if pa & 16383 != 0 || !crate::valid_guest_range(pa, 16384) {
+            let valid_pa = page(i).filter(|&pa| {
+                pa & 16383 == 0
+                    && crate::valid_guest_range(pa, 16384)
+                    && !(pa < dma + 0x400000 && pa + 16384 > dma)
+            });
+            let Some(pa) = valid_pa else {
+                let clear_end = (i * 4 + 16).max(*prev_used).min(16384);
+                for k in 0..clear_end {
+                    unsafe {
+                        *pt.add(k) = dummy;
+                    }
+                }
+                clflush_range(pt as u64, clear_end.max(4) * 8);
+                *prev_used = 0;
                 return false;
+            };
+            // Flush only the 16 KiB guest pages touched by `[y .. y + h)` before device access.
+            if flush.contains(&i) {
+                clflush_range(pa, 16384);
             }
-            // PAT0, uncompressed system memory. Flush CPU dirt before device access.
-            clflush_range(pa, 16384);
             for j in 0..4 {
                 unsafe {
                     *pt.add(i * 4 + j) = (pa + j as u64 * 4096) | 3;
                 }
             }
         }
-        // Pad up to 16 trailing 4 KiB PTEs (64 KiB) with safe dummy scratch so BLT prefetch never hits stale or not-present PTEs.
-        let pte_end = (count * 4 + 16).min(16384);
-        for k in (count * 4)..pte_end {
+        // Replace all retired trailing PTEs (plus 64 KiB prefetch guard) with safe dummy scratch
+        // so shrinking surfaces never retain stale guest PTEs in BCS0 PPGTT.
+        let new_ptes = count * 4;
+        let pte_end = (new_ptes + 16).max(*prev_used).min(16384);
+        for k in new_ptes..pte_end {
             unsafe {
                 *pt.add(k) = dummy;
             }
         }
-        clflush_range(pt as u64, pte_end * 8);
+        *prev_used = new_ptes;
+        clflush_range(pt as u64, pte_end.max(4) * 8);
         true
     }
 
-    // Invalidate speculative CPU refills after the device has retired its fence.
-    fn finish_dst(&self, bytes: usize) -> bool {
-        for i in 0..bytes.div_ceil(16384) {
+    // Invalidate speculative CPU refills on touched destination pages after the fence retires.
+    fn finish_dst(&self, bytes: usize, flush: core::ops::Range<usize>) -> bool {
+        let max_pages = bytes.div_ceil(16384);
+        for i in flush.start.min(max_pages)..flush.end.min(max_pages) {
             let pte = unsafe { *((self.pt(DST) + i as u64 * 32) as *const u64) };
             clflush_range(pte & !4095, 16384);
         }
@@ -1122,7 +1165,13 @@ pub(crate) fn bcs_fill_phys_rect(
     let Some(n) = extent(p, x, y, w, h) else {
         return false;
     };
-    with_engine(|e| bcs_fill_ready() && e.map(DST, n, pages) && e.bcs_fill_rect_ppgtt(DST, p, x, y, w, h, color, false) && e.finish_dst(n))
+    let touched = touched_bcs_pages(p, y, h);
+    with_engine(|e| {
+        bcs_fill_ready()
+            && e.map(DST, n, touched.clone(), pages)
+            && e.bcs_fill_rect_ppgtt(DST, p, x, y, w, h, color, false)
+            && e.finish_dst(n, touched)
+    })
 }
 
 pub(crate) fn bcs_copy_phys_rect(
@@ -1140,8 +1189,10 @@ pub(crate) fn bcs_copy_phys_rect(
     let (Some(sn), Some(dn)) = (extent(sp, sx, sy, w, h), extent(dp, x, y, w, h)) else {
         return false;
     };
+    let s_touched = touched_bcs_pages(sp, sy, h);
+    let d_touched = touched_bcs_pages(dp, y, h);
     with_engine(|e| {
-        if !bcs_copy_ready() || !e.map(SRC, sn, src) || !e.map(DST, dn, dst) {
+        if !bcs_copy_ready() || !e.map(SRC, sn, s_touched, src) || !e.map(DST, dn, d_touched.clone(), dst) {
             return false;
         }
         // Reject aliasing even through distinct guest VAs. Sort a snapshot of source PFNs.
@@ -1160,7 +1211,7 @@ pub(crate) fn bcs_copy_phys_rect(
                 return false;
             }
         }
-        e.bcs_copy_rect_ppgtt(SRC, sp, sx, sy, DST, dp, x, y, w, h) && e.finish_dst(dn)
+        e.bcs_copy_rect_ppgtt(SRC, sp, sx, sy, DST, dp, x, y, w, h) && e.finish_dst(dn, d_touched)
     })
 }
 
@@ -1181,13 +1232,14 @@ pub fn bcs_copy_surface_16k_to_gop(
     if pt & 3 != 0 || !crate::valid_guest_range(pt, 16384) || start > 4096 - n.div_ceil(16384) {
         return false;
     }
+    let s_touched = touched_bcs_pages(p, 0, h);
     with_engine(|e| {
         bcs_copy_ready() && base != 0
             && base == e.gop
             && stride == e.stride
             && y.saturating_add(h) <= e.height
             && extent(stride, x, y, w, h).is_some()
-            && e.map(SRC, n, |i| {
+            && e.map(SRC, n, s_touched, |i| {
                 Some(
                     ((unsafe { core::ptr::read_volatile((pt as *const u32).add(start + i)) } >> 2)
                         as u64)
@@ -1221,6 +1273,7 @@ fn test_rcs(bar: u64, dma: u64) -> bool {
     clflush_range(ring, 4096);
     ggtt_map_range(bar, RCS_LRC, lrc, 0x40000);
     ggtt_map_range(bar, RCS_RING, ring, 4096);
+    ggtt_map_range(bar, GGTT_RCS_HWS, dma + RCS_HWS_DMA, 4096);
     write_context(lrc, dma + ROOT, b, RCS_RING, 0, 40);
     launch_ctx(bar, b, RCS_LRC, 1, true);
     let mut value = 0;

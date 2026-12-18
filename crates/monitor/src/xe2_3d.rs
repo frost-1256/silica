@@ -227,6 +227,7 @@ struct Rcs3dEngine {
     seq: u64,
     tail: u32,
     timed_out: bool,
+    initialized: bool,
     rt_pt_used: usize,
     tex_pt_used: usize,
 }
@@ -236,6 +237,7 @@ static mut RCS: Rcs3dEngine = Rcs3dEngine {
     seq: 1,
     tail: 0,
     timed_out: false,
+    initialized: false,
     rt_pt_used: 0,
     tex_pt_used: 0,
 };
@@ -524,6 +526,7 @@ impl Rcs3dEngine {
         }
         clflush_range(root, 0x5000);
         clflush_range(self.dma + RING, 8192);
+        ggtt_map_range(self.bar, GGTT_RCS_HWS, self.dma + RCS_HWS_DMA, 4096);
         ggtt_map_range(self.bar, GGTT, self.dma + A, 0x82000);
     }
     fn shader(&self, off: u64, k: &KernelBlob) -> bool {
@@ -602,12 +605,14 @@ impl Rcs3dEngine {
         );
         clflush_range(lrc, SLOT);
         clflush_range(ring, 4096);
+        let first_init = !self.initialized;
+        self.initialized = true;
         launch_ctx(
             self.bar,
             REG_RCS0_BASE,
             GGTT + slot as u32,
             context_id(self.seq),
-            false,
+            first_init,
         );
         for _ in 0..2_000_000 {
             clflush_range(self.dma + FENCE, 64);
@@ -1125,6 +1130,7 @@ mod tests {
                 (0x110000, 4096),
                 (0x120000, 4096),
                 (BCS_HWS_DMA, 4096),
+                (RCS_HWS_DMA, 4096),
                 (SCRATCH, 32768),
                 (0x150000, 32768),
                 (0x180000, 0x40000),
@@ -1169,6 +1175,7 @@ mod tests {
                 (GGTT_BCS_RING as u64, 4096),
                 (GGTT_TEST_OUT as u64, 4096),
                 (GGTT_BCS_HWS as u64, 4096),
+                (GGTT_RCS_HWS as u64, 4096),
                 (RCS_LRC as u64, 0x40000),
                 (RCS_RING as u64, 4096),
                 (GGTT as u64, 0x82000),

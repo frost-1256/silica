@@ -74,15 +74,15 @@ static mut STATE: PvGpuState = PvGpuState {
     task_res_heap: [0; MAX_TASKS],
 };
 
-const VSYNC_BOOT_TICKS: u64 = 700_000_000; // ~5 Hz while only boot beachball spins (frees CPU for app launch)
-const VSYNC_GUI_TICKS: u64 = 200_000_000; // ~17 Hz once desktop windows are visible (responsive UI)
-
 #[inline]
 fn vsync_interval(st: &PvGpuState) -> u64 {
-    if st.gui_windows_seen || st.last_swap_nz >= 2000 {
-        VSYNC_GUI_TICKS
+    let hz = crate::cpuid::tsc_hz();
+    if st.gui_windows_seen || st.last_swap_nz >= 1000 || st.swap_count >= 12 {
+        // True 60.0 FPS VSync interval (~16.67 ms) calibrated to host TSC
+        (hz / 60).max(5_000_000)
     } else {
-        VSYNC_BOOT_TICKS
+        // ~15 Hz during initial boot cursor bringup so CPU focuses on launching GUI daemons
+        (hz / 15).max(20_000_000)
     }
 }
 
@@ -584,7 +584,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                             "[pv-gpu] Display[0] mode={}x{} (GOP scale={}x)",
                                             disp_w, disp_h, disp_scale
                                         );
-                                        core::ptr::write_volatile((shared_phys + 0x214) as *mut u32, 30 << 16); // refresh rate = 30.0 Hz in 16.16 fixed-point
+                                        core::ptr::write_volatile((shared_phys + 0x214) as *mut u32, 60 << 16); // refresh rate = 60.0 Hz in 16.16 fixed-point
                                         core::ptr::write_volatile((shared_phys + 0x218) as *mut u8, 0x1); // valid SDR (8-bit sRGB)
                                         // sRGB CIE xy chromaticities (red, green, blue, white)
                                         let primaries: [f32; 8] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290];

@@ -2,6 +2,54 @@
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Calibrated host invariant TSC frequency in Hz (default 2.8 GHz until `detect()` runs).
+static HOST_TSC_HZ: AtomicU64 = AtomicU64::new(2_800_000_000);
+
+#[inline]
+pub fn tsc_hz() -> u64 {
+    HOST_TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// Calibrate host TSC frequency in Hz using `CPUID` Leaf `0x15` (TSC / Core Crystal Clock)
+/// and Leaf `0x16` (Processor Base Frequency MHz), storing the result in `HOST_TSC_HZ`.
+pub fn detect_tsc_hz() -> u64 {
+    let leaf0 = __cpuid_count(0, 0);
+    if leaf0.eax >= 0x15 {
+        let l15 = __cpuid_count(0x15, 0);
+        if l15.eax != 0 && l15.ebx != 0 {
+            let mut crystal = l15.ecx as u64;
+            if crystal == 0 && leaf0.eax >= 0x16 {
+                let l16 = __cpuid_count(0x16, 0);
+                let base_mhz = (l16.eax & 0xFFFF) as u64;
+                if (400..=8000).contains(&base_mhz) {
+                    let hz = base_mhz * 1_000_000;
+                    HOST_TSC_HZ.store(hz, Ordering::Relaxed);
+                    return hz;
+                }
+            }
+            if crystal == 0 {
+                crystal = 38_400_000; // Lunar Lake / modern Intel mobile crystal fallback
+            }
+            let hz = crystal.saturating_mul(l15.ebx as u64) / (l15.eax as u64);
+            if (400_000_000..=8_000_000_000).contains(&hz) {
+                HOST_TSC_HZ.store(hz, Ordering::Relaxed);
+                return hz;
+            }
+        }
+    }
+    if leaf0.eax >= 0x16 {
+        let l16 = __cpuid_count(0x16, 0);
+        let base_mhz = (l16.eax & 0xFFFF) as u64;
+        if (400..=8000).contains(&base_mhz) {
+            let hz = base_mhz * 1_000_000;
+            HOST_TSC_HZ.store(hz, Ordering::Relaxed);
+            return hz;
+        }
+    }
+    HOST_TSC_HZ.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct HostCpuFeatures {
@@ -64,6 +112,7 @@ pub fn enable_host_simd() {
 
 impl HostCpuFeatures {
     pub fn detect() -> Self {
+        let _ = detect_tsc_hz();
         let leaf1 = __cpuid_count(1, 0);
         let leaf7 = __cpuid_count(7, 0);
 

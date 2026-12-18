@@ -322,7 +322,11 @@ unsafe fn load_esp_disk_img(
     }
 
     let pages = ((file_size + 4095) / 4096) as usize;
-    let Some(mut disk_addr) = (unsafe { find_free_high_ram(bs, 0x2_0000_0000, 0x0020_0000, pages) }) else {
+    let Some(mut disk_addr) = (unsafe {
+        find_free_high_ram(bs, 0x3_0000_0000, 0x0020_0000, pages)
+            .or_else(|| find_free_high_ram(bs, 0x2_8000_0000, 0x0020_0000, pages))
+            .or_else(|| find_free_high_ram(bs, 0x2_0000_0000, 0x0020_0000, pages))
+    }) else {
         let _ = writeln!(
             com,
             "[uefi] Found disk.img ({} MiB) but insufficient high RAM >= 8 GiB; falling back to NVMe",
@@ -742,38 +746,33 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             core::slice::from_raw_parts_mut(kernel_buf_addr as *mut u8, kernel_pages * 4096);
 
         // 2b. Allocate guest RAM cleanly clear of PCIe ECAM (0x4000_0000..0x4010_0000),
-        // 32-bit PCIe MMIO BARs (0x7800_0000..0x7A00_0000), and EL0 user VA 4..8 GiB (PDPT[4..8]).
-        // 1) Prefer 2 GiB at 0x2_0000_0000 (8 GiB, PDPT[8..10]).
-        // 2) On real x86_64 PCs where 0x2_0000_0000 is reserved/MMIO, scan UEFI GetMemoryMap
-        //    for any contiguous 2 GiB (or 1 GiB) free region >= 8 GiB (1 GiB or 32 MiB aligned).
-        // 3) Fall back to 800 MiB below 4 GiB (0x4200_0000 or ANY_PAGES).
+        // 32-bit PCIe MMIO BARs (0x7800_0000..0x7A00_0000), AND EL0 user VA 4..12 GiB (PDPT[4..12],
+        // including macOS 15.5 dyld_shared_cache at 0x1_8000_0000..0x2_8000_0000!).
+        // 1) Prefer >= 12 GiB (0x3_0000_0000+), then >= 10 GiB (0x2_8000_0000+) on 16/32 GiB PCs.
+        // 2) Fall back to >= 8 GiB (0x2_0000_0000) on 8 GiB VMs, or 800 MiB below 4 GiB.
         let arena_pad_pages: usize = 8192; // 32MB alignment padding (fallback)
         let mut arena_pages: usize = 524_288; // 2 GiB usable guest RAM
-        let mut arena_raw_addr: EfiPhysicalAddress = 0x2_0000_0000;
-        let mut st_high = ((*bs).allocate_pages)(
-            EFI_ALLOCATE_ADDRESS,
-            EFI_LOADER_DATA,
-            arena_pages,
-            &mut arena_raw_addr,
-        );
-        if st_high != EFI_SUCCESS {
-            for &(cand_pages, cand_align) in &[
-                (524_288usize, 0x4000_0000u64), // 2 GiB, 1 GiB-aligned >= 8 GiB
-                (524_288usize, 0x0200_0000u64), // 2 GiB, 32 MiB-aligned >= 8 GiB
-                (262_144usize, 0x0200_0000u64), // 1 GiB, 32 MiB-aligned >= 8 GiB
-            ] {
-                if let Some(cand_addr) = find_free_high_ram(bs, 0x2_0000_0000, cand_align, cand_pages) {
-                    arena_raw_addr = cand_addr;
-                    st_high = ((*bs).allocate_pages)(
-                        EFI_ALLOCATE_ADDRESS,
-                        EFI_LOADER_DATA,
-                        cand_pages,
-                        &mut arena_raw_addr,
-                    );
-                    if st_high == EFI_SUCCESS {
-                        arena_pages = cand_pages;
-                        break;
-                    }
+        let mut arena_raw_addr: EfiPhysicalAddress = 0;
+        let mut st_high: EfiStatus = EFI_INVALID_PARAMETER;
+        for &(min_base, cand_pages, cand_align) in &[
+            (0x3_0000_0000u64, 524_288usize, 0x4000_0000u64), // 2 GiB, 1 GiB-aligned >= 12 GiB (clean of dyld!)
+            (0x3_0000_0000u64, 524_288usize, 0x0200_0000u64), // 2 GiB, 32 MiB-aligned >= 12 GiB
+            (0x2_8000_0000u64, 524_288usize, 0x0200_0000u64), // 2 GiB, 32 MiB-aligned >= 10 GiB (above dyld!)
+            (0x2_0000_0000u64, 524_288usize, 0x4000_0000u64), // 2 GiB >= 8 GiB (8 GiB QEMU fallback)
+            (0x2_0000_0000u64, 524_288usize, 0x0200_0000u64),
+            (0x2_0000_0000u64, 262_144usize, 0x0200_0000u64),
+        ] {
+            if let Some(cand_addr) = find_free_high_ram(bs, min_base, cand_align, cand_pages) {
+                arena_raw_addr = cand_addr;
+                st_high = ((*bs).allocate_pages)(
+                    EFI_ALLOCATE_ADDRESS,
+                    EFI_LOADER_DATA,
+                    cand_pages,
+                    &mut arena_raw_addr,
+                );
+                if st_high == EFI_SUCCESS {
+                    arena_pages = cand_pages;
+                    break;
                 }
             }
         }

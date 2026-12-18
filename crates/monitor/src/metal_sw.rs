@@ -1249,6 +1249,58 @@ fn f32_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// Returns `true` iff two consecutive triangles `((xs[0..3], ys[0..3]), (xs[3..6], ys[3..6]))`
+/// form a complementary axis-aligned rectangle `[min_x..max_x, min_y..max_y]` sharing a diagonal.
+/// Rejects duplicate copies of the same right triangle (which have equal cross-product sum
+/// `2 * rect_area`, but cover only 3 corners and shift the 6-vertex centroid to `(1/3, 1/3)`).
+#[inline]
+fn is_complementary_quad(
+    xs: &[f32; 6],
+    ys: &[f32; 6],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    area1: f32,
+    area2: f32,
+) -> bool {
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let rect_area = w * h;
+    if !(rect_area > 0.1)
+        || (area1 - rect_area).abs() > rect_area * 0.02 + 1.5
+        || (area2 - rect_area).abs() > rect_area * 0.02 + 1.5
+    {
+        return false;
+    }
+    let tol_x = w * 0.03 + 0.5;
+    let tol_y = h * 0.03 + 0.5;
+    let mut corners = 0u8;
+    let mut sum_x = 0.0f32;
+    let mut sum_y = 0.0f32;
+    for i in 0..6 {
+        let x = xs[i];
+        let y = ys[i];
+        let near_l = (x - min_x).abs() <= tol_x;
+        let near_r = (x - max_x).abs() <= tol_x;
+        let near_t = (y - min_y).abs() <= tol_y;
+        let near_b = (y - max_y).abs() <= tol_y;
+        if !(near_l || near_r) || !(near_t || near_b) {
+            return false;
+        }
+        let cx = u8::from(near_r && !near_l);
+        let cy = u8::from(near_b && !near_t);
+        corners |= 1u8 << ((cy << 1) | cx);
+        sum_x += x;
+        sum_y += y;
+    }
+    let mid_x = (min_x + max_x) * 0.5;
+    let mid_y = (min_y + max_y) * 0.5;
+    (corners == 0xF || w <= tol_x || h <= tol_y)
+        && ((sum_x / 6.0) - mid_x).abs() <= tol_x
+        && ((sum_y / 6.0) - mid_y).abs() <= tol_y
+}
+
 /// Rasterize one 2D textured triangle `(x0,y0,u0,v0) .. (x2,y2,u2,v2)` in pixel space.
 #[allow(clippy::too_many_arguments)]
 unsafe fn rasterize_textured_tri(
@@ -1676,29 +1728,40 @@ unsafe fn exec_draw(
         return;
     }
 
-    // Resolve active fragment texture: CoreAnimation (`use_vb1_48`) always binds its primary
-    // layer texture in slot 3 (slot 0 may still hold a stale texture from an earlier non-indexed
-    // draw in the same command encoder, e.g. a 249x249 drop-shadow masking the 1236x24 menu bar!).
+    // Resolve active fragment texture: CoreAnimation (`use_vb1_48`) ALWAYS binds its primary
+    // layer texture in slot 3. Never fall back to slot 0..2 when `use_vb1_48` is active, because
+    // slot 0 frequently retains a stale texture from an earlier non-indexed draw in the same
+    // encoder (e.g. a 249x249 drop-shadow or 64x64 rainbow beachball cursor, which would
+    // otherwise clobber `1x1` + slot 9 `NSVisualEffectView` vibrancy backdrops in Language Chooser & menu bar!).
     let mut active_tex: Option<TexInfo> = None;
     let mut vibrancy_backdrop = false;
-    let slot_order: [usize; 4] = if use_vb1_48 { [3, 0, 1, 2] } else { [0, 1, 2, 3] };
-    for s in slot_order {
-        if frag_tex[s] != 0 {
-            if let Some(t) = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[s]) } {
-                if t.width > 1 || t.height > 1 {
-                    active_tex = Some(t);
-                    break;
-                } else if active_tex.is_none() {
-                    active_tex = Some(t);
+    if use_vb1_48 {
+        if frag_tex[3] != 0 {
+            active_tex = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[3]) };
+        }
+        if frag_tex[9] != 0 && active_tex.is_none_or(|t| t.width <= 1 && t.height <= 1) {
+            active_tex = None;
+            vibrancy_backdrop = true;
+        }
+    } else {
+        for s in [0usize, 1, 2, 3] {
+            if frag_tex[s] != 0 {
+                if let Some(t) = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[s]) } {
+                    if t.width > 1 || t.height > 1 {
+                        active_tex = Some(t);
+                        break;
+                    } else if active_tex.is_none() {
+                        active_tex = Some(t);
+                    }
                 }
             }
         }
-    }
-    if let Some(t) = active_tex {
-        if t.width == 1 && t.height == 1 && frag_tex[9] != 0 {
-            // CoreAnimation dark-mode vibrancy backdrop pass (1x1 dummy + slot 9 color-cube LUT)
-            active_tex = None;
-            vibrancy_backdrop = true;
+        if let Some(t) = active_tex {
+            if t.width == 1 && t.height == 1 && frag_tex[9] != 0 {
+                // CoreAnimation dark-mode vibrancy backdrop pass (1x1 dummy + slot 9 color-cube LUT)
+                active_tex = None;
+                vibrancy_backdrop = true;
+            }
         }
     }
 
@@ -1711,12 +1774,20 @@ unsafe fn exec_draw(
         let mut uv_off: Option<usize> = None;
         let tw_f = target.width as f32;
         let th_f = target.height as f32;
-        let probe_verts = [
-            tri_vert(0, 0),
-            tri_vert(0, 1),
-            tri_vert(0, 2),
-            tri_vert(tri_count.min(2) - 1, 2),
-        ];
+        let v0_i = tri_vert(0, 0);
+        let v1_i = tri_vert(0, 1);
+        let v2_i = tri_vert(0, 2);
+        let mut v3_i = v2_i;
+        if tri_count >= 2 {
+            for c in 0..3 {
+                let cand_v = tri_vert(1, c);
+                if cand_v != v0_i && cand_v != v1_i && cand_v != v2_i {
+                    v3_i = cand_v;
+                    break;
+                }
+            }
+        }
+        let probe_verts = [v0_i, v1_i, v2_i, v3_i];
         for cand in [0usize, 2, 4, 6, 8, 10] {
             let mut min_x = f32::MAX;
             let mut max_x = f32::MIN;
@@ -1788,16 +1859,35 @@ unsafe fn exec_draw(
                     if m[0].abs() < sx_lo || m[0].abs() > sx_hi || m[5].abs() < sy_lo || m[5].abs() > sy_hi {
                         continue;
                     }
-                    if m[1].abs() > 1e-3 || m[4].abs() > 1e-3 || (m[15] - 1.0).abs() > 0.05 {
+                    if m[1].abs() > 1e-3
+                        || m[2].abs() > 1e-3
+                        || m[4].abs() > 1e-3
+                        || m[6].abs() > 1e-3
+                        || m[8].abs() > 1e-3
+                        || m[9].abs() > 1e-3
+                        || !m[10].is_finite()
+                        || m[10].abs() > 2.0
+                        || (m[15] - 1.0).abs() > 0.05
+                    {
                         continue;
                     }
-                    if m[12].is_finite() && m[13].is_finite() && m[12].abs() <= 4.0 && m[13].abs() <= 4.0
-                        && (m[12].abs() > 1e-3 || m[13].abs() > 1e-3)
-                    {
+                    let col_major = m[3].abs() <= 1e-3
+                        && m[7].abs() <= 1e-3
+                        && m[11].abs() <= 1e-3
+                        && m[12].is_finite()
+                        && m[13].is_finite()
+                        && m[12].abs() <= 4.0
+                        && m[13].abs() <= 4.0;
+                    let row_major = m[12].abs() <= 1e-3
+                        && m[13].abs() <= 1e-3
+                        && m[14].abs() <= 1e-3
+                        && m[3].is_finite()
+                        && m[7].is_finite()
+                        && m[3].abs() <= 4.0
+                        && m[7].abs() <= 4.0;
+                    if col_major {
                         mvp = Some((m[0], m[4], m[12], m[1], m[5], m[13]));
-                    } else if m[3].is_finite() && m[7].is_finite() && m[3].abs() <= 4.0 && m[7].abs() <= 4.0
-                        && (m[3].abs() > 1e-3 || m[7].abs() > 1e-3)
-                    {
+                    } else if row_major {
                         mvp = Some((m[0], m[1], m[3], m[4], m[5], m[7]));
                     }
                     if let Some((ax, _, tx, _, by, ty)) = mvp {
@@ -1844,7 +1934,10 @@ unsafe fn exec_draw(
             if src_tex.is_a8() && src_tex.width == 27 && src_tex.height == 27 && frag_tex[4] != 0 {
                 return;
             }
-            let alpha_blend = src_tex.is_a8() || target.width != src_tex.width || target.height != src_tex.height;
+            let alpha_blend = src_tex.is_a8()
+                || src_tex.is_rg8()
+                || target.width != src_tex.width
+                || target.height != src_tex.height;
             let mut t = 0usize;
             while t < tri_count {
                 let (x0, y0, u0, v0) = read_v48(tri_vert(t, 0));
@@ -1862,8 +1955,7 @@ unsafe fn exec_draw(
                     let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
                     let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                     let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
-                    let rect_area = (max_x - min_x) * (max_y - min_y);
-                    if rect_area > 0.1 && (area1 + area2 - rect_area * 2.0).abs() < rect_area * 0.02 + 2.0 {
+                    if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
                         let (min_u, max_u, min_v, max_v) = if uv_off.is_some() {
                             let us = [u0, u1, u2, au0, au1, au2];
                             let vs = [v0, v1, v2, av0, av1, av2];
@@ -1934,12 +2026,37 @@ unsafe fn exec_draw(
                 t += 1;
             }
         } else if vibrancy_backdrop {
-            // CoreAnimation vibrancy backdrop overwrites the target region with transformed desktop backdrop
+            // CoreAnimation vibrancy backdrop overwrites the target region with transformed dark-mode backdrop
             // (must NOT alpha-blend onto stale frontbuffer cursor pixels!).
-            for t in 0..tri_count {
+            let mut t = 0usize;
+            while t < tri_count {
                 let (x0, y0, _, _) = read_v48(tri_vert(t, 0));
                 let (x1, y1, _, _) = read_v48(tri_vert(t, 1));
                 let (x2, y2, _, _) = read_v48(tri_vert(t, 2));
+                if t + 1 < tri_count {
+                    let (ax0, ay0, _, _) = read_v48(tri_vert(t + 1, 0));
+                    let (ax1, ay1, _, _) = read_v48(tri_vert(t + 1, 1));
+                    let (ax2, ay2, _, _) = read_v48(tri_vert(t + 1, 2));
+                    let xs = [x0, x1, x2, ax0, ax1, ax2];
+                    let ys = [y0, y1, y2, ay0, ay1, ay2];
+                    let min_x = xs.iter().copied().fold(f32::MAX, f32::min);
+                    let max_x = xs.iter().copied().fold(f32::MIN, f32::max);
+                    let min_y = ys.iter().copied().fold(f32::MAX, f32::min);
+                    let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
+                    let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
+                    let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
+                    if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
+                        let rx0 = (min_x.max(0.0) as usize).max(sc_x0);
+                        let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
+                        let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
+                        let ry1 = ((max_y + 0.5).max(0.0) as usize).min(sc_y1);
+                        unsafe {
+                            fill_solid_rect(root, depth, target, rx0, ry0, rx1, ry1, 0x28, 0x28, 0x28, 0xff, false);
+                        }
+                        t += 2;
+                        continue;
+                    }
+                }
                 unsafe {
                     rasterize_solid_tri(
                         root, depth, target,
@@ -1948,6 +2065,7 @@ unsafe fn exec_draw(
                         0x28, 0x28, 0x28, 0xff, false,
                     );
                 }
+                t += 1;
             }
         } else if pos_off == 0 && frag_tex[..16].iter().all(|&id| id == 0) {
             // CoreAnimation untextured solid-color indexed CALayer (`XYZW` at +0, premultiplied `RGBA` at +16)
@@ -1989,8 +2107,7 @@ unsafe fn exec_draw(
                             let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
                             let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                             let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
-                            let rect_area = (max_x - min_x) * (max_y - min_y);
-                            if rect_area > 0.1 && (area1 + area2 - rect_area * 2.0).abs() < rect_area * 0.02 + 2.0 {
+                            if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
                                 let rx0 = (min_x.max(0.0) as usize).max(sc_x0);
                                 let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
                                 let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
@@ -2055,8 +2172,7 @@ unsafe fn exec_draw(
                     let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
                     let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                     let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
-                    let rect_area = (max_x - min_x) * (max_y - min_y);
-                    if rect_area > 0.1 && (area1 + area2 - rect_area * 2.0).abs() < rect_area * 0.02 + 2.0 {
+                    if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
                         let rx0 = (min_x.max(0.0) as usize).max(sc_x0);
                         let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
                         let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
@@ -2110,7 +2226,11 @@ unsafe fn exec_draw(
         && f5.abs() < 0.01
         && f11.abs() < 0.01;
     let stride: u64 = if is_stride24 { 24 } else { 16 };
-    let alpha_blend = src_tex.is_a8() || is_stride24 || target.width != src_tex.width || target.height != src_tex.height;
+    let alpha_blend = src_tex.is_a8()
+        || src_tex.is_rg8()
+        || is_stride24
+        || target.width != src_tex.width
+        || target.height != src_tex.height;
 
     let read_v = |idx: u32| -> (f32, f32, f32, f32, f32) {
         let p = vb_base + (idx as u64) * stride;
@@ -2155,8 +2275,7 @@ unsafe fn exec_draw(
                     let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
                     let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                     let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
-                    let rect_area = (max_x - min_x) * (max_y - min_y);
-                    if rect_area > 0.1 && (area1 + area2 - rect_area * 2.0).abs() < rect_area * 0.02 + 2.0 {
+                    if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
                         let min_u = us.iter().copied().fold(f32::MAX, f32::min);
                         let max_u = us.iter().copied().fold(f32::MIN, f32::max);
                         let min_v = vs.iter().copied().fold(f32::MAX, f32::min);
@@ -2674,5 +2793,13 @@ mod compositor_tests {
         assert_eq!(unpack_pixel(0xFFFF_FFFF, true), (255, 255, 255, 255));
         assert_eq!(unpack_pixel(pack_pixel(0x10, 0x20, 0x30, 85, true), true).3, 85);
         assert_eq!(unpack_pixel(pack_pixel(0x10, 0x20, 0x30, 170, true), true).3, 170);
+
+        // Complementary right triangles (both diagonal splits) merge; duplicate right triangles do not.
+        let xs_ok = [10.0, 110.0, 110.0, 110.0, 10.0, 10.0];
+        let ys_ok = [20.0, 20.0, 70.0, 70.0, 70.0, 20.0];
+        assert!(is_complementary_quad(&xs_ok, &ys_ok, 10.0, 110.0, 20.0, 70.0, 5000.0, 5000.0));
+        let xs_dup = [10.0, 110.0, 10.0, 10.0, 110.0, 10.0];
+        let ys_dup = [20.0, 20.0, 70.0, 20.0, 20.0, 70.0];
+        assert!(!is_complementary_quad(&xs_dup, &ys_dup, 10.0, 110.0, 20.0, 70.0, 5000.0, 5000.0));
     }
 }

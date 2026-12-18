@@ -454,11 +454,14 @@ fn execute_request(desc_base: u64, qsize: usize, head: u16) -> u32 {
         chain[count] = cur;
         count += 1;
     }
-    if count == 0 {
+    if count == 0 || !chain_ok {
         return 0;
     }
 
     let status_desc = chain[count - 1];
+    if (status_desc.flags & VIRTQ_DESC_F_WRITE) == 0 {
+        return 0;
+    }
     let data_descs = &chain[..count - 1];
     let mut written: u32 = 0;
 
@@ -606,7 +609,10 @@ fn ram_disk_write_sg(lba_512: u64, segs: &[(u64, usize)]) -> bool {
         }
     };
 
-    if status_desc.len >= 1 && valid_guest_range(status_desc.addr, 1) {
+    if (status_desc.flags & VIRTQ_DESC_F_WRITE) != 0
+        && status_desc.len >= 1
+        && valid_guest_range(status_desc.addr, 1)
+    {
         unsafe { write_volatile(status_desc.addr as *mut u8, status_byte) };
         written += 1;
     }
