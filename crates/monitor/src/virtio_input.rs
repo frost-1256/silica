@@ -22,6 +22,7 @@ const VIRTIO_INPUT_CFG_UNSET: u8 = 0x00;
 const VIRTIO_INPUT_CFG_ID_NAME: u8 = 0x01;
 const VIRTIO_INPUT_CFG_ID_SERIAL: u8 = 0x02;
 const VIRTIO_INPUT_CFG_ID_DEVIDS: u8 = 0x03;
+const VIRTIO_INPUT_CFG_PROP_BITS: u8 = 0x10;
 const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
 
 const EV_SYN: u16 = 0x00;
@@ -518,6 +519,13 @@ fn build_input_config(kind: InputKind, select: u8, subsel: u8) -> (u8, [u8; 128]
             u[6..8].copy_from_slice(&0x0001u16.to_le_bytes()); // Version 1
             (8, u)
         }
+        VIRTIO_INPUT_CFG_PROP_BITS => match kind {
+            InputKind::Mouse if subsel == 0 => {
+                u[0] = 0x01; // INPUT_PROP_POINTER
+                (1, u)
+            }
+            _ => (0, u),
+        },
         VIRTIO_INPUT_CFG_EV_BITS => match kind {
             InputKind::Keyboard => match subsel {
                 // EV_KEY: advertise standard keyboard keycodes 1..=127 (16 bytes)

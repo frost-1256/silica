@@ -95,6 +95,151 @@ impl LiveMmuState {
 }
 
 static UEFI_PML4_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static SAVED_LOW_TABLES_BASE: AtomicU64 = AtomicU64::new(0);
+static MONITOR_IMG_BASE: AtomicU64 = AtomicU64::new(0);
+static MONITOR_BSP_STACK: AtomicU64 = AtomicU64::new(0);
+static mut SAVED_UEFI_PML4: PageTable = PageTable::empty();
+static mut SAVED_UEFI_PDPT0: PageTable = PageTable::empty();
+static mut SAVED_UEFI_PD_LOW4: [PageTable; 4] = [const { PageTable::empty() }; 4];
+static mut SAVED_UEFI_HIGH_PDPT: [PageTable; 4] = [const { PageTable::empty() }; 4];
+
+/// Snapshot UEFI's identity-map hierarchy into self-contained `< 2 GiB` tables before SMP/MMU
+/// transitions. Eliminates all pointers into UEFI's top-of-RAM page tables (`>= 15 GiB` / `>= 31 GiB`)
+/// and guarantees `uefi_cr3()` fits in 32 bits for the real-mode AP SIPI trampoline even when UEFI
+/// loads `BOOTX64.EFI` above 4 GiB.
+pub fn snapshot_uefi_tables() {
+    unsafe {
+        if UEFI_PML4_GLOBAL.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let cur_rsp: u64;
+        asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+        let fn_addr = snapshot_uefi_tables as *const () as u64;
+        let bss_addr = core::ptr::addr_of!(LIVE_MMUS) as u64;
+        let img_lo = fn_addr.min(bss_addr).saturating_sub(0x0100_0000);
+        MONITOR_IMG_BASE.store(img_lo, Ordering::Release);
+        MONITOR_BSP_STACK.store(cur_rsp.saturating_sub(0x0080_0000), Ordering::Release);
+
+        let raw_cr3 = read_cr3() & !0xFFF;
+        if raw_cr3 == 0 {
+            return;
+        }
+        let src_pml4 = raw_cr3 as *const PageTable;
+        let low_base = SAVED_LOW_TABLES_BASE.load(Ordering::Acquire);
+        let (dst_pml4, dst_pdpt0, dst_pd_low, dst_hi_pdpt): (
+            &mut PageTable,
+            &mut PageTable,
+            &mut [PageTable; 4],
+            &mut [PageTable],
+        ) = if low_base != 0 {
+            let p = low_base as *mut PageTable;
+            (
+                &mut *p,
+                &mut *p.add(1),
+                &mut *(p.add(2) as *mut [PageTable; 4]),
+                core::slice::from_raw_parts_mut(p.add(6), 256),
+            )
+        } else {
+            (
+                &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PML4),
+                &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PDPT0),
+                &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PD_LOW4),
+                core::slice::from_raw_parts_mut(
+                    core::ptr::addr_of_mut!(SAVED_UEFI_HIGH_PDPT) as *mut PageTable,
+                    4,
+                ),
+            )
+        };
+
+        *dst_pml4 = PageTable::empty();
+        *dst_pdpt0 = PageTable::empty();
+
+        // 1. Snapshot 0..4 GiB using self-contained 2 MiB PS=1 leaves (preserving UEFI cache flags)
+        let p0 = (*src_pml4).entries[0];
+        let src_pdpt0 = if (p0 & 1) != 0 {
+            (p0 & 0x000F_FFFF_FFFF_F000) as *const PageTable
+        } else {
+            core::ptr::null()
+        };
+
+        for g in 0..4usize {
+            dst_pd_low[g] = PageTable::empty();
+            let pdpte = if !src_pdpt0.is_null() { (*src_pdpt0).entries[g] } else { 0 };
+            if (pdpte & 1) != 0 && (pdpte & 0x80) == 0 {
+                let src_pd = (pdpte & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                for j in 0..512usize {
+                    let pde = (*src_pd).entries[j];
+                    let phys_2m = ((g as u64) << 30) | ((j as u64) << 21);
+                    if (pde & 1) != 0 {
+                        let cache_bits = if (pde & 0x80) != 0 {
+                            pde & 0x18
+                        } else {
+                            let src_pt = (pde & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                            (*src_pt).entries[0] & 0x18
+                        };
+                        dst_pd_low[g].entries[j] = phys_2m | cache_bits | 0x83;
+                    } else {
+                        let def_bits = if phys_2m >= 0xC000_0000 { 0x10 } else { 0 };
+                        dst_pd_low[g].entries[j] = phys_2m | def_bits | 0x83;
+                    }
+                }
+            } else {
+                let cache_bits = if (pdpte & 1) != 0 { pdpte & 0x18 } else { 0 };
+                for j in 0..512usize {
+                    let phys_2m = ((g as u64) << 30) | ((j as u64) << 21);
+                    dst_pd_low[g].entries[j] = phys_2m | cache_bits | 0x83;
+                }
+            }
+            let pd_addr = &dst_pd_low[g] as *const PageTable as u64;
+            dst_pdpt0.entries[g] = (pd_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
+        }
+
+        // 2. Snapshot 4..512 GiB using self-contained 1 GiB PS=1 leaves (zero pointers to top-of-RAM!)
+        for i in 4..512usize {
+            let phys_1g = (i as u64) << 30;
+            let mut cache_bits = 0u64;
+            if !src_pdpt0.is_null() {
+                let e = (*src_pdpt0).entries[i];
+                if (e & 1) != 0 {
+                    cache_bits = if (e & 0x80) != 0 {
+                        e & 0x18
+                    } else {
+                        let pd = (e & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                        (*pd).entries[0] & 0x18
+                    };
+                }
+            }
+            dst_pdpt0.entries[i] = phys_1g | cache_bits | 0x83;
+        }
+        let pdpt0_addr = dst_pdpt0 as *const PageTable as u64;
+        dst_pml4.entries[0] = (pdpt0_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
+
+        // 3. Snapshot up to 4 high 64-bit MMIO/RAM PML4 slots (e.g. PCIe 64-bit BARs >= 512 GiB)
+        let mut hi_used = 0usize;
+        for i in 1..256usize {
+            let pml4e = (*src_pml4).entries[i];
+            if (pml4e & 1) != 0 && hi_used < dst_hi_pdpt.len() {
+                let src_pdpt = (pml4e & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                dst_hi_pdpt[hi_used] = PageTable::empty();
+                for g in 0..512usize {
+                    let e = (*src_pdpt).entries[g];
+                    if (e & 1) != 0 {
+                        let phys_1g = ((i as u64) << 39) | ((g as u64) << 30);
+                        let cache_bits = if (e & 0x80) != 0 { e & 0x18 } else { 0x10 };
+                        dst_hi_pdpt[hi_used].entries[g] = phys_1g | cache_bits | 0x83;
+                    }
+                }
+                let hi_addr = &dst_hi_pdpt[hi_used] as *const PageTable as u64;
+                dst_pml4.entries[i] = (hi_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
+                hi_used += 1;
+            }
+        }
+
+        let saved_phys = dst_pml4 as *const PageTable as u64;
+        UEFI_PML4_GLOBAL.store(saved_phys, Ordering::Release);
+        write_cr3(saved_phys);
+    }
+}
 /// Packed SMP shootdown generations: `[31:0]=tlb_gen`, `[47:32]=user_code_gen`, `[63:48]=all_code_gen`.
 static TLB_SHOOTDOWN_PACKED: AtomicU64 = AtomicU64::new(0);
 static mut LIVE_MMUS: [LiveMmuState; SMP_MMU_CPUS] = [const { LiveMmuState::new() }; SMP_MMU_CPUS];
@@ -134,6 +279,13 @@ pub fn init_shadow_pool(base_phys: u64, total_pages: usize) {
         let mmus = &mut *core::ptr::addr_of_mut!(LIVE_MMUS);
         let mut cursor = base_phys as *mut PageTable;
         let mut rem = total_pages;
+        // Reserve 262 `< 2 GiB` pages (~1 MiB) at the front of the pool for `snapshot_uefi_tables()`
+        // so `uefi_cr3()` is 32-bit addressable and can hold all active high 64-bit PCIe PML4 slots.
+        if rem > 512 && base_phys != 0 && base_phys < 0xF000_0000 {
+            SAVED_LOW_TABLES_BASE.store(cursor as u64, Ordering::Release);
+            cursor = cursor.add(262);
+            rem -= 262;
+        }
 
         let bsp_kern = 4096.min(rem / 4);
         mmus[0].alloc.init(cursor, bsp_kern);
@@ -327,6 +479,8 @@ fn clear_user_pdpt(user_pdpt: &mut PageTable) {
     let (xe_bar0, xe_bar0_sz) = crate::intel_xe::bar0_range();
     let (xe_bar2, xe_bar2_sz) = crate::intel_xe::bar2_range();
     let (xe_dma, xe_dma_sz) = crate::intel_xe::dma_arena_range();
+    let mon_img = MONITOR_IMG_BASE.load(Ordering::Relaxed);
+    let mon_stk = MONITOR_BSP_STACK.load(Ordering::Relaxed);
 
     for i in 4..512 {
         let keep = range_hits_pdpt(ram_base, ram_size, i)
@@ -336,7 +490,9 @@ fn clear_user_pdpt(user_pdpt: &mut PageTable) {
             || range_hits_pdpt(fb_base, fb_size, i)
             || range_hits_pdpt(xe_bar0, xe_bar0_sz, i)
             || range_hits_pdpt(xe_bar2, xe_bar2_sz, i)
-            || range_hits_pdpt(xe_dma, xe_dma_sz, i);
+            || range_hits_pdpt(xe_dma, xe_dma_sz, i)
+            || range_hits_pdpt(mon_img, 0x0600_0000, i)
+            || range_hits_pdpt(mon_stk, 0x0100_0000, i);
         if !keep {
             user_pdpt.entries[i] = 0;
         }
@@ -354,6 +510,8 @@ unsafe fn clear_user_pml4(pml4: *mut PageTable, uefi_pml4: *const PageTable) {
     let (xe_bar0, xe_bar0_sz) = crate::intel_xe::bar0_range();
     let (xe_bar2, xe_bar2_sz) = crate::intel_xe::bar2_range();
     let (xe_dma, xe_dma_sz) = crate::intel_xe::dma_arena_range();
+    let mon_img = MONITOR_IMG_BASE.load(Ordering::Relaxed);
+    let mon_stk = MONITOR_BSP_STACK.load(Ordering::Relaxed);
 
     for i in 1..256 {
         let keep = !uefi_pml4.is_null()
@@ -364,7 +522,9 @@ unsafe fn clear_user_pml4(pml4: *mut PageTable, uefi_pml4: *const PageTable) {
                 || range_hits_pml4(fb_base, fb_size, i)
                 || range_hits_pml4(xe_bar0, xe_bar0_sz, i)
                 || range_hits_pml4(xe_bar2, xe_bar2_sz, i)
-                || range_hits_pml4(xe_dma, xe_dma_sz, i));
+                || range_hits_pml4(xe_dma, xe_dma_sz, i)
+                || range_hits_pml4(mon_img, 0x0600_0000, i)
+                || range_hits_pml4(mon_stk, 0x0100_0000, i));
         if keep {
             unsafe { (*pml4).entries[i] = (*uefi_pml4).entries[i]; }
         } else {

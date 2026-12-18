@@ -207,8 +207,10 @@ pub fn boot_macho_kernel(
         );
     }
 
-    // Install Ring 0 bare-metal IDT (#UD, #DF, #GP, #PF) & enable host SIMD/XSAVE (XCR0 AVX)
+    // Install Ring 0 bare-metal IDT (#UD, #DF, #GP, #PF), snapshot UEFI tables into < 2 GiB .bss,
+    // and enable host SIMD/XSAVE (XCR0 AVX) before waking AP cores!
     idt::init();
+    mmu::snapshot_uefi_tables();
     cpuid::enable_host_simd();
     let host_isa = dbt_arm64e::host_isa::detect_and_init();
     smp::init_bsp();

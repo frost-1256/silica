@@ -60,6 +60,17 @@ const AP_GDT: [u64; 3] = [
     0x00CF_9200_0000_FFFF, // Ring 0 DS (P=1, DPL=0, Read/Write)
 ];
 
+#[repr(C, align(16))]
+struct RuntimeApGdt([u64; 16]);
+
+#[repr(C, packed)]
+struct GdtrDesc {
+    limit: u16,
+    base: u64,
+}
+
+static mut RUNTIME_AP_GDT: RuntimeApGdt = RuntimeApGdt([0; 16]);
+
 #[inline]
 pub fn current_apic_id() -> u32 {
     let base = LAPIC_BASE.load(Ordering::Relaxed);
@@ -228,10 +239,12 @@ fn boot_ap_early(cpu_id: usize) -> bool {
         }
         for (i, &desc) in AP_GDT.iter().enumerate() {
             write_volatile(gdt_ptr.add(i), desc);
+            (*core::ptr::addr_of_mut!(RUNTIME_AP_GDT)).0[i] = desc;
         }
         let bsp_cs_idx = ((bsp_cs & !7) / 8) as usize;
         if bsp_cs_idx >= 3 && bsp_cs_idx < 16 {
             write_volatile(gdt_ptr.add(bsp_cs_idx), AP_GDT[1]);
+            (*core::ptr::addr_of_mut!(RUNTIME_AP_GDT)).0[bsp_cs_idx] = AP_GDT[1];
         }
         write_volatile((AP_TRAMPOLINE_ADDR + 0x0F40) as *mut u16, 127u16);
         write_volatile((AP_TRAMPOLINE_ADDR + 0x0F42) as *mut u32, (AP_TRAMPOLINE_ADDR + 0x0F80) as u32);
@@ -296,6 +309,15 @@ pub fn psci_cpu_on(target_mpidr: u64, entry_phys: u64, context_id: u64) -> i64 {
 /// Ring 0 Long Mode entry point for bare-metal Application Processors (APs).
 extern "sysv64" fn ap_rust_entry(cpu_id: u64) -> ! {
     let id = (cpu_id as usize).min(MAX_CPUS - 1);
+    // Immediately switch GDTR off the low-RAM trampoline page (0x8F80) onto `.bss` RUNTIME_AP_GDT
+    // so EL0/TTBR0 low-VA page mappings at 0x0..0x10000 never corrupt or unmap AP's live GDT!
+    unsafe {
+        let gdtr = GdtrDesc {
+            limit: 127,
+            base: core::ptr::addr_of!(RUNTIME_AP_GDT) as u64,
+        };
+        asm!("lgdt [{}]", in(reg) &gdtr, options(readonly, nostack, preserves_flags));
+    }
     // Enable SSE + XSAVE/AVX (`CR4.OSXSAVE` + `XCR0[2:0]`) and IA32_EFER.NXE (bit 11)
     // so Shadow PTE bit 63 (NX) never triggers #PF RSVD (err=0x9) and VEX/FMA/VNNI never #UD!
     crate::cpuid::enable_host_simd();

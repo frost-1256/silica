@@ -475,6 +475,7 @@ struct BcsEngine {
     fence_seq: u64,
     timed_out: bool,
     initialized: bool,
+    slot: u8,
     gop: u64,
     stride: usize,
     height: usize,
@@ -488,6 +489,7 @@ static mut ENGINE: BcsEngine = BcsEngine {
     fence_seq: 0,
     timed_out: false,
     initialized: false,
+    slot: 0,
     gop: 0,
     stride: 0,
     height: 0,
@@ -597,22 +599,39 @@ fn ensure_forcewake(bar: u64) {
     }
 }
 
-fn drain_csb(bar: u64, b: u32) {
+pub(super) fn drain_csb(bar: u64, b: u32, wait_idle: bool) {
+    if wait_idle {
+        // Wait for the engine command streamer to finish context-end -> IDLE transition
+        // (bit 0 = 1, e.g. 0x18001 on BCS0 / 0x8001 on RCS0) so the final CSB entry lands first.
+        for _ in 0..50_000 {
+            if (mmio_r32(bar, b + RING_EXECLIST_STATUS_LO) & 1) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
     let ptr = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
-    let wr = ptr & 0xF;
-    let rd = (ptr >> 8) & 0xF;
+    let wr = ptr & 0x3F;
+    let rd = (ptr >> 8) & 0x3F;
     if rd != wr {
-        // Masked write: bits [27:24] = 0xF enable writing bits [11:8] (GEN11+/Xe2 CSB Read Pointer).
-        // Without advancing CSB_READ_PTR, the 12-entry hardware CSB FIFO fills after 8 execlist
-        // submits and stalls ELSQ indefinitely (`RING_HEAD` frozen, `ELST=0x40003018`).
-        mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0x0F00_0000 | (wr << 8));
-        let _ = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+        // Gen12 / Xe2 6-bit CSB Read Pointer (`bits [13:8]`, mask `0x3F00 << 16 = 0x3F00_0000`),
+        // with readback fallback in case Xe2 requires full-mask or direct unmasked write.
+        mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0x3F00_0000 | (wr << 8));
+        let p2 = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+        if ((p2 >> 8) & 0x3F) != wr {
+            mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0xFFFF_0000 | (wr << 8));
+            let p3 = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+            if ((p3 >> 8) & 0x3F) != wr {
+                mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, (wr << 8) | wr);
+                let _ = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+            }
+        }
     }
 }
 
 fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
     ensure_forcewake(bar);
-    drain_csb(bar, b);
+    drain_csb(bar, b, false);
     if first_init {
         let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { GGTT_RCS_HWS };
         mmio_w32(bar, b + RING_HWS_PGA_OFF, hws);
@@ -620,8 +639,9 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
         let _ = mmio_r32(bar, b + RING_MODE_OFF);
     }
     // 0x319 = Valid(1) | Legacy64(3<<3) | LLC(1<<8) | ForcePDRestore(1<<9)
+    // On Xe-HP / Xe2 (GRAPHICS_VER >= 12.50, Xe2 = 20.04), XEHP_SW_CTX_ID_SHIFT = bit 39 (HI << 7)!
     mmio_w32(bar, b + RING_EL_SQ_LO_OFF, lrc | 0x319);
-    mmio_w32(bar, b + RING_EL_SQ_HI_OFF, ctx_id << 5);
+    mmio_w32(bar, b + RING_EL_SQ_HI_OFF, ctx_id << 7);
     // Clear ELSQ slot 1 so hardware never sees stale descriptors
     mmio_w32(bar, b + RING_EL_SQ_LO_OFF + 8, 0);
     mmio_w32(bar, b + RING_EL_SQ_HI_OFF + 8, 0);
@@ -631,8 +651,7 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
 }
 
 // Nonzero 10-bit software context IDs. Wrap only after retiring the previous fence.
-#[cfg(test)]
-fn context_id(seq: u64) -> u32 { ((seq - 1) % 1023 + 1) as u32 }
+pub(super) fn context_id(seq: u64) -> u32 { ((seq - 1) % 1023 + 1) as u32 }
 
 fn xy(x: usize, y: usize) -> u32 {
     (x as u32) | ((y as u32) << 16)
@@ -1016,21 +1035,18 @@ impl BcsEngine {
     }
 
     fn submit(&mut self, cmd: &[u32]) -> bool {
-        // Only one outstanding request. Pad trailing ring words with MI_NOOP on wrap so
-        // the persistent execlist context can advance continuously via RING_TAIL MMIO.
+        // Only one outstanding request. Pad with MI_NOOP so packets never straddle wrap.
         let ring = self.dma + 0x110000;
         let out = self.dma + 0x120000;
         if self.timed_out || cmd.len() > 1000 || cmd.len() % 2 != 0 { return false; }
         self.fence_seq += 1;
         let seq = self.fence_seq;
-        let total_words = 4 + cmd.len() + 6;
-        let mut pos = (self.tail as usize / 4) & 1023;
+        let mut pos = self.tail as usize / 4;
+        let mut head = self.tail;
         unsafe {
-            if pos + total_words >= 1024 {
-                for k in pos..1024 {
-                    core::ptr::write_volatile((ring as *mut u32).add(k), 0); // MI_NOOP
-                }
+            if pos + cmd.len() + 10 >= 1024 {
                 pos = 0;
+                head = 0;
             }
             // Invalidate translations before BLT. Post-sync qword store to GGTT after draining writes.
             for packet in [
@@ -1053,39 +1069,36 @@ impl BcsEngine {
                 pos += packet.len();
             }
         }
-        let tail = ((pos & 1023) * 4) as u32;
+        let tail = (pos * 4) as u32;
         clflush_range(ring, 4096);
-        let lrc_phys = self.dma + 0x100000;
-        let lrc_ggtt = GGTT_BCS_LRC;
-        if !self.initialized {
-            unsafe {
-                core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000);
-            }
-            write_context(
-                lrc_phys,
-                self.dma + ROOT,
-                REG_BCS0_BASE,
-                GGTT_BCS_RING,
-                self.tail,
-                tail,
-            );
-            clflush_range(lrc_phys, 0x8000);
-            self.initialized = true;
-            launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, 1, true);
-        } else {
-            // Fast path: persistent context stays loaded on BCS0; just advance RING_TAIL directly
-            // (0 context switches, 0 CSB entries consumed, 0 LRC flushes).
-            ensure_forcewake(self.bar);
-            fence(Ordering::SeqCst);
-            mmio_w32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF, tail);
-            let _ = mmio_r32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF);
+        let slot = self.slot;
+        self.slot ^= 1;
+        let lrc_off = (slot as u64) * 0x8000;
+        let lrc_phys = self.dma + 0x100000 + lrc_off;
+        let lrc_ggtt = GGTT_BCS_LRC + (lrc_off as u32);
+        let ctx_id = context_id(seq);
+        unsafe {
+            core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000);
         }
+        write_context(
+            lrc_phys,
+            self.dma + ROOT,
+            REG_BCS0_BASE,
+            GGTT_BCS_RING,
+            head,
+            tail,
+        );
+        clflush_range(lrc_phys, 0x8000);
+        let first_init = !self.initialized;
+        self.initialized = true;
+        launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, ctx_id, first_init);
         for _ in 0..2_000_000 {
             clflush_range(out + 64, 64);
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
                 && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                self.tail = tail;
+                drain_csb(self.bar, REG_BCS0_BASE, true);
+                self.tail = tail % 4096;
                 return true;
             }
             core::hint::spin_loop();
@@ -1299,6 +1312,7 @@ fn test_rcs(bar: u64, dma: u64) -> bool {
         clflush_range(out, 64);
         value = unsafe { core::ptr::read_volatile(out as *const u32) };
         if value == 0x3d00130f && mmio_r32(bar, b + RING_HEAD_OFF) & 0xffc == 40 {
+            drain_csb(bar, b, true);
             retired = true;
             break;
         }
@@ -1362,8 +1376,16 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     let sub1b_ok = done
         && value == 0xcafe130f
         && e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 4, 0, 0x2222130f]);
-    let sub1c_ok = sub1b_ok
+    let mut sub1c_ok = sub1b_ok
         && e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 8, 0, 0x3333130f]);
+    // Stress-test 8 additional submits (11 total before Stage 2 -> 15+ total during init)
+    // to verify CSB draining and XEHP_SW_CTX_ID_SHIFT break cleanly past the 8-submit boundary!
+    for _ in 0..8 {
+        if !sub1c_ok {
+            break;
+        }
+        sub1c_ok = e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 8, 0, 0x3333130f]);
+    }
     clflush_range(dma + 0x120000, 64);
     let sub1b_val = unsafe { core::ptr::read_volatile((dma + 0x120004) as *const u32) };
     let sub1c_val = unsafe { core::ptr::read_volatile((dma + 0x120008) as *const u32) };
