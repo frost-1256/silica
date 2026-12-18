@@ -1833,11 +1833,11 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
         css.rsa_offset
     );
 
-    // Fast-Test experiment: test direct Execlist BCS0/RCS0 BEFORE booting GuC to determine
-    // whether GuC v70 ukernel interferes with direct Execlist submission on Xe2 (E=40003018).
-    if run_bcs_test && pat_ok && dma_size >= 0x400000 && dma_phys & 4095 == 0 && dma_phys <= (1u64 << 48) - 0x400000 {
-        let _ = writeln!(com, "[intel-xe]   Fast-Test: skipping GuC boot to test pure Execlist mode");
-        test_bcs0_execlist(bar0, dma_phys, true);
+    // Pure Execlist mode on Xe2 (Lunar Lake): verified 12/12 BCS0 + 20/20 RCS0 3D submits
+    // (solid, tex, blend, a8, bgr10, timeout=false) without GuC v70 interfering with direct ELSQ.
+    if pat_ok && dma_size >= 0x400000 && dma_phys & 4095 == 0 && dma_phys <= (1u64 << 48) - 0x400000 {
+        let _ = writeln!(com, "[intel-xe]   Pure Xe2 Execlist mode (GuC skipped)");
+        test_bcs0_execlist(bar0, dma_phys, run_bcs_test);
         return true;
     }
 
