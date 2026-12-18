@@ -3,8 +3,35 @@
 
 use crate::serial::SerialPort;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-const MAX_TASKS: usize = 256;
+const MAX_TASKS: usize = 1024;
+
+static PV_GPU_LOCK: AtomicBool = AtomicBool::new(false);
+static SWAP_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_SWAP_FMT: AtomicU32 = AtomicU32::new(0);
+static GUI_WINDOWS_SEEN: AtomicBool = AtomicBool::new(false);
+static GIC_INTID: AtomicU32 = AtomicU32::new(49);
+
+struct PvGpuGuard;
+impl PvGpuGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while PV_GPU_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for PvGpuGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PV_GPU_LOCK.store(false, Ordering::Release);
+    }
+}
 
 struct PvGpuState {
     version: u32,
@@ -25,7 +52,9 @@ struct PvGpuState {
     vch2_seen: bool,
     last_vsync_tsc: u64,
     last_swap_tsc: u64,
+    last_irq_set_tsc: u64,
     pending_vch4_stamp: u32,
+    cursor_bell_logs: u32,
     gpu_log_count: u32,
     vch_log_count: u32,
     swap_count: u32,
@@ -59,7 +88,9 @@ static mut STATE: PvGpuState = PvGpuState {
     vch2_seen: false,
     last_vsync_tsc: 0,
     last_swap_tsc: 0,
+    last_irq_set_tsc: 0,
     pending_vch4_stamp: 0,
+    cursor_bell_logs: 0,
     gpu_log_count: 0,
     vch_log_count: 0,
     swap_count: 0,
@@ -88,7 +119,7 @@ fn vsync_interval(st: &PvGpuState) -> u64 {
 
 #[inline]
 pub fn gui_windows_seen() -> bool {
-    unsafe { (*core::ptr::addr_of!(STATE)).gui_windows_seen }
+    GUI_WINDOWS_SEEN.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -108,10 +139,10 @@ fn rdtsc_now() -> u64 {
 
 #[inline]
 pub fn swap_stats() -> (u32, u32) {
-    unsafe {
-        let st = &*core::ptr::addr_of!(STATE);
-        (st.swap_count, st.last_swap_fmt)
-    }
+    (
+        SWAP_COUNT.load(Ordering::Relaxed),
+        LAST_SWAP_FMT.load(Ordering::Relaxed),
+    )
 }
 
 #[inline]
@@ -154,6 +185,8 @@ unsafe fn read_vch_u32(pt_phys: u64, ring_size: u32, ptr: u32) -> u32 {
 
 /// Record the GIC INTID enabled by XNU for `gfx`.
 pub fn set_gic_intid(intid: u32) {
+    GIC_INTID.store(intid, Ordering::Release);
+    let _g = PvGpuGuard::acquire();
     unsafe {
         (*core::ptr::addr_of_mut!(STATE)).gic_intid = intid;
     }
@@ -161,44 +194,54 @@ pub fn set_gic_intid(intid: u32) {
 
 /// Return the GIC INTID for `gfx`.
 pub fn gic_intid() -> u32 {
-    unsafe { (*core::ptr::addr_of!(STATE)).gic_intid }
+    GIC_INTID.load(Ordering::Acquire)
 }
 
 /// Returns true while `AppleParavirtGPU` has pending channel/display interrupts.
 pub fn is_irq_asserted() -> bool {
+    let _g = PvGpuGuard::acquire();
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
-        if st.shared_state_phys != 0 {
+        let now = rdtsc_now();
+        if st.shared_state_phys != 0 && !st.hotplug_sent {
             let guest_mask = core::ptr::read_volatile((st.shared_state_phys + 0x104) as *const u32);
-            if !st.hotplug_sent && (guest_mask & 0x4) != 0 {
+            if (guest_mask & 0x4) != 0 {
                 let cur = core::ptr::read_volatile((st.shared_state_phys + 0x100) as *const u32);
                 core::ptr::write_volatile((st.shared_state_phys + 0x100) as *mut u32, cur | 0x4);
                 st.disp_irq_status |= 1;
                 st.hotplug_sent = true;
-                crate::fb::set_gui_active();
+                st.last_irq_set_tsc = now;
                 crate::idt::schedule_delayed_irq(st.gic_intid, 20);
                 let mut com = SerialPort;
                 let _ = writeln!(com, "[pv-gpu] Triggered Display[0] hotplug (guest_mask=0x{:x})", guest_mask);
-            } else if (st.display_powered || st.vch2_seen) && (st.disp_irq_status == 0 || st.pending_vch4_stamp != 0) {
-                // Hardware-paced ~10 Hz VSync based on host TSC (~350M ticks @ ~3.5 GHz ≈ 100 ms).
-                // Deferred VCh 4 SWAP stamps complete strictly on VSync so WindowServer cannot
-                // spin at 40+ FPS redrawing the beachball and starving app launch on 1 vCPU.
-                let now = rdtsc_now();
-                if st.last_vsync_tsc == 0 || now.wrapping_sub(st.last_vsync_tsc) >= vsync_interval(st) {
-                    st.last_vsync_tsc = now;
-                    st.disp_irq_status |= 1;
-                    if st.pending_vch4_stamp != 0 && st.fifo_page != 0 {
-                        let stamp_phys_ch = ((st.fifo_page as u64) << 14) + 4 * 4;
-                        if valid_guest_phys(stamp_phys_ch) {
-                            core::ptr::write_volatile(stamp_phys_ch as *mut u32, st.pending_vch4_stamp);
-                        }
-                        st.pending_vch4_stamp = 0;
-                        st.last_swap_tsc = now;
-                        st.ch_irq_status |= 1 << 4;
-                    }
-                    crate::idt::schedule_delayed_irq(st.gic_intid, 20);
-                }
             }
+        }
+        // Unconditional VSync pacing (never gated on `disp_irq_status == 0`, so a dropped/unacked
+        // status bit can never permanently wedge VSync or deferred VCh 4 SWAP stamps!).
+        if (st.display_powered || st.vch2_seen || st.pending_vch4_stamp != 0)
+            && (st.last_vsync_tsc == 0 || now.wrapping_sub(st.last_vsync_tsc) >= vsync_interval(st))
+        {
+            st.last_vsync_tsc = now;
+            st.disp_irq_status |= 1;
+            if st.pending_vch4_stamp != 0 && st.fifo_page != 0 {
+                let stamp_phys_ch = ((st.fifo_page as u64) << 14) + 4 * 4;
+                if valid_guest_phys(stamp_phys_ch) {
+                    core::ptr::write_volatile(stamp_phys_ch as *mut u32, st.pending_vch4_stamp);
+                }
+                st.pending_vch4_stamp = 0;
+                st.last_swap_tsc = now;
+                st.ch_irq_status |= 1 << 4;
+            }
+            st.last_irq_set_tsc = now;
+            crate::idt::schedule_delayed_irq(st.gic_intid, 20);
+        }
+        // Level re-assert if status bits remain unacknowledged past the normal delayed-IRQ window,
+        // ensuring lost coalesced INTID 49 edges never stall display/command completion.
+        if (st.disp_irq_status != 0 || st.ch_irq_status != 0)
+            && now.wrapping_sub(st.last_irq_set_tsc) >= 50_000
+        {
+            st.last_irq_set_tsc = now;
+            return true;
         }
         false
     }
@@ -206,13 +249,23 @@ pub fn is_irq_asserted() -> bool {
 
 /// Read from `AppleParavirtGPU` (`0x3020_0000..0x3021_0000`) or `AppleParavirtIOSurface` (`0x3021_0000..0x3022_0000`).
 pub fn mmio_read(full_phys: u64, size: u8) -> u64 {
+    let _g = PvGpuGuard::acquire();
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         if full_phys >= 0x3021_0000 {
             let off = full_phys - 0x3021_0000;
-            let val = match off {
-                0x1000..=0x1078 => st.iosurf_regs[((off - 0x1000) / 8) as usize],
-                _ => 0,
+            let val = if (0x1000..0x1080).contains(&off) {
+                let idx = ((off - 0x1000) / 8) as usize;
+                let raw = st.iosurf_regs[idx];
+                if (off & 4) != 0 {
+                    raw >> 32
+                } else if size <= 4 {
+                    raw & 0xFFFF_FFFF
+                } else {
+                    raw
+                }
+            } else {
+                0
             };
             st.iosurf_log_count += 1;
             if st.iosurf_log_count <= 30 {
@@ -262,12 +315,20 @@ pub fn mmio_read(full_phys: u64, size: u8) -> u64 {
 
 /// Write to `AppleParavirtGPU` (`0x3020_0000..0x3021_0000`) or `AppleParavirtIOSurface` (`0x3021_0000..0x3022_0000`).
 pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
+    let _g = PvGpuGuard::acquire();
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(STATE);
         if full_phys >= 0x3021_0000 {
             let off = full_phys - 0x3021_0000;
-            if (0x1000..=0x1078).contains(&off) {
-                st.iosurf_regs[((off - 0x1000) / 8) as usize] = val;
+            if (0x1000..0x1080).contains(&off) {
+                let idx = ((off - 0x1000) / 8) as usize;
+                if (off & 4) != 0 {
+                    st.iosurf_regs[idx] = (st.iosurf_regs[idx] & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32);
+                } else if size >= 8 {
+                    st.iosurf_regs[idx] = val;
+                } else {
+                    st.iosurf_regs[idx] = (st.iosurf_regs[idx] & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
             st.iosurf_log_count += 1;
             if st.iosurf_log_count <= 30 {
@@ -276,9 +337,10 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
             }
             // IOSurfaceParavirtMapperDevice::do_host_mapping_gated writes cmd_wr to 0x1018
             // and waits on GIC SPI #48 for host completion index at 0x1020!
-            if off == 0x1018 && val > st.iosurf_regs[4] {
+            let new_wr = st.iosurf_regs[3];
+            if (off == 0x1018 || off == 0x101c) && new_wr > st.iosurf_regs[4] {
                 let prev_rd = st.iosurf_regs[4];
-                st.iosurf_regs[4] = val; // 0x1020 = completed index
+                st.iosurf_regs[4] = new_wr; // 0x1020 = completed index
                 let cmd_ring = st.iosurf_regs[0]; // 0x1000
                 let cap = st.iosurf_regs[1].max(1); // 0x1008
                 if st.iosurf_log_count <= 30 && valid_guest_phys(cmd_ring) {
@@ -454,6 +516,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                     }
                 }
                 st.ch_irq_status |= 1;
+                st.last_irq_set_tsc = rdtsc_now();
                 crate::idt::schedule_delayed_irq(st.gic_intid, 50);
                 // Advance read pointer only to the descriptors actually consumed (H9 fix)
                 st.fifo_read_ptr = rd;
@@ -485,9 +548,14 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                             let ring_size = if num_pages > 0 { num_pages << 14 } else { 0x40000 };
                             let max_cmds = (ring_size / 12).max(512);
                             let mut count = 0u32;
+                            let modular = wr < ring_size && rd < ring_size;
                             while rd != wr && count < max_cmds {
                                 count += 1;
-                                let avail = wr.wrapping_sub(rd);
+                                let avail = if modular && wr < rd {
+                                    ring_size - rd + wr
+                                } else {
+                                    wr.wrapping_sub(rd)
+                                };
                                 if avail < 12 || avail > ring_size {
                                     break;
                                 }
@@ -626,6 +694,7 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                     let mapping_id = (p2 as u64) | ((p3 as u64) << 32);
                                     let desc_pt = st.iosurf_regs[2]; // 0x1010 = descriptor page table
                                     st.swap_count += 1;
+                                    SWAP_COUNT.store(st.swap_count, Ordering::Relaxed);
                                     // Each v1 IOSurfaceDeviceDescriptor is 512 bytes (32 per 16 KiB page)
                                     let desc_pg_idx = (mapping_id / 32) as usize;
                                     let desc_pg_off = (mapping_id % 32) * 512;
@@ -635,39 +704,57 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                     let mut pixfmt = 0u32;
                                     let mut desc_phys = 0u64;
                                     let mut surf_pt_phys = 0u64;
+                                    let mut pt_is_2level = false;
+                                    let mut base_offset = 0usize;
                                     if desc_pg_idx < 4096 && valid_guest_range(desc_pt, (desc_pg_idx as u64 + 1) * 4) {
                                         let pte = core::ptr::read_volatile((desc_pt as *const u32).add(desc_pg_idx));
                                         let pg = ((pte >> 2) as u64) << 14;
                                         if valid_guest_range(pg + desc_pg_off, 512) {
                                             desc_phys = pg + desc_pg_off;
                                             let pt_pte = core::ptr::read_volatile(desc_phys as *const u32);
+                                            pt_is_2level = (pt_pte & 3) == 3;
                                             surf_pt_phys = ((pt_pte >> 2) as u64) << 14;
                                             pixfmt = core::ptr::read_volatile((desc_phys + 0x04) as *const u32);
+                                            base_offset = core::ptr::read_volatile((desc_phys + 0x08) as *const u32) as usize;
                                             let w_field = core::ptr::read_volatile((desc_phys + 0x14) as *const u32);
                                             let h_field = core::ptr::read_volatile((desc_phys + 0x18) as *const u32);
                                             w = (((w_field >> 8) & 0x00FF_FFFF) as usize).min(4096);
                                             h = (((h_field >> 8) & 0x00FF_FFFF) as usize).min(4096);
                                             let raw_bpr = core::ptr::read_volatile((desc_phys + 0x1c) as *const u32) as usize;
-                                            stride = if raw_bpr >= w * 4 && raw_bpr <= 32768 { raw_bpr } else { w * 4 };
+                                            stride = if (raw_bpr & 3) == 0 && raw_bpr >= w * 4 && raw_bpr <= 32768 {
+                                                raw_bpr
+                                            } else {
+                                                w * 4
+                                            };
                                         }
                                     }
                                     let (nz, cpx) = if valid_guest_phys(surf_pt_phys) && w > 0 && h > 0 && stride >= w * 4 {
-                                        crate::fb::blit_bgra_paged(surf_pt_phys, 0, w, h, stride, pixfmt)
+                                        crate::fb::blit_bgra_paged_ex(
+                                            surf_pt_phys,
+                                            pt_is_2level,
+                                            base_offset,
+                                            w,
+                                            h,
+                                            stride,
+                                            pixfmt,
+                                        )
                                     } else {
                                         (0, 0)
                                     };
                                     let nz_changed = nz.abs_diff(st.last_swap_nz) >= 500;
                                     st.last_swap_nz = nz;
                                     st.last_swap_fmt = pixfmt;
+                                    LAST_SWAP_FMT.store(pixfmt, Ordering::Relaxed);
                                     if nz >= 20_000 {
                                         st.gui_windows_seen = true;
+                                        GUI_WINDOWS_SEEN.store(true, Ordering::Release);
                                     }
                                     if st.swap_count <= 20 || st.swap_count % 120 == 0 || nz_changed {
                                         let mut com = SerialPort;
                                         let _ = write!(
                                             com,
-                                            "[pv-gpu] SWAP #{} port={} swap_id={} map_id={} {}x{} stride={} fmt=0x{:08x} desc=0x{:x} spt=0x{:x} nz={} cpx=0x{:08x}",
-                                            st.swap_count, p0, p1, mapping_id, w, h, stride, pixfmt, desc_phys, surf_pt_phys, nz, cpx
+                                            "[pv-gpu] SWAP #{} port={} swap_id={} map_id={} {}x{} stride={} fmt=0x{:08x} off=0x{:x} l2={} desc=0x{:x} spt=0x{:x} nz={} cpx=0x{:08x}",
+                                            st.swap_count, p0, p1, mapping_id, w, h, stride, pixfmt, base_offset, u8::from(pt_is_2level), desc_phys, surf_pt_phys, nz, cpx
                                         );
                                         if st.swap_count <= 3 && valid_guest_phys(desc_phys) {
                                             let _ = write!(com, " d=");
@@ -681,7 +768,11 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                 if signal_stamp != 0 {
                                     last_stamp = signal_stamp;
                                 }
-                                rd = rd.wrapping_add(cmd_len);
+                                rd = if modular {
+                                    rd.wrapping_add(cmd_len) % ring_size
+                                } else {
+                                    rd.wrapping_add(cmd_len)
+                                };
                             }
                         }
                         core::ptr::write_volatile((hdr + 4) as *mut u32, rd);
@@ -708,19 +799,27 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                         }
                         if !defer_irq {
                             st.ch_irq_status |= 1u32.wrapping_shl(ch.min(31));
+                            st.last_irq_set_tsc = rdtsc_now();
                             crate::idt::schedule_delayed_irq(st.gic_intid, 50);
                         }
                     } else {
                         st.ch_irq_status |= 1u32.wrapping_shl(ch.min(31));
+                        st.last_irq_set_tsc = rdtsc_now();
                         crate::idt::schedule_delayed_irq(st.gic_intid, 50);
                     }
                 } else {
                     st.ch_irq_status |= 1u32.wrapping_shl(ch.min(31));
+                    st.last_irq_set_tsc = rdtsc_now();
                     crate::idt::schedule_delayed_irq(st.gic_intid, 50);
                 }
             }
             0x1220 => {
                 // Display[port] doorbell (cursor position/visibility update in SharedState)
+                st.cursor_bell_logs += 1;
+                if st.cursor_bell_logs <= 8 {
+                    let mut com = SerialPort;
+                    let _ = writeln!(com, "[pv-gpu] HW cursor doorbell 0x1220 val={:#x} shared={:#x}", val, st.shared_state_phys);
+                }
             }
             0x1030 => st.fifo_page = val as u32,
             0x1034 => st.version = val as u32,

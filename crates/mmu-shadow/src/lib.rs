@@ -107,22 +107,21 @@ impl Arm64LeafPte {
 
 /// Walk an ARM64 16KB stage-1 page table respecting `TCR_EL1` (`T0SZ` / `T1SZ`),
 /// supporting 2-level (`va_bits <= 36`), 3-level (`va_bits <= 47`, e.g. XNU `T1SZ=25` 39-bit VA),
-/// and 4-level (`va_bits == 48`).
-pub fn walk_arm64_16k<F>(
+/// and 4-level (`va_bits == 48`), returning the resolved leaf or the exact ARM64 translation-fault
+/// DFSC (`0x04`=L0, `0x05`=L1, `0x06`=L2, `0x07`=L3).
+pub fn walk_arm64_16k_with_dfsc<F, V>(
     ttbr_val: u64,
     va: u64,
     mair_el1: u64,
     tcr_el1: u64,
     mut read_u64: F,
-) -> Option<Arm64LeafPte>
+    mut valid_pa: V,
+) -> Result<Arm64LeafPte, u8>
 where
     F: FnMut(u64) -> u64,
+    V: FnMut(u64) -> bool,
 {
     let root_base = ttbr_val & 0x0000_FFFF_FFFF_C000;
-    if root_base == 0 {
-        return None;
-    }
-
     let is_high = (va >> 63) != 0;
     let raw_tsz = if is_high {
         ((tcr_el1 >> 16) & 0x3F) as u32
@@ -132,6 +131,17 @@ where
     let tsz = if raw_tsz == 0 { 17 } else { raw_tsz };
     let va_bits = 64u32.saturating_sub(tsz);
     let device_mask = device_attr_mask_from_mair(mair_el1);
+
+    let root_dfsc = if va_bits <= 36 {
+        0x06u8 // Level 2
+    } else if va_bits <= 47 {
+        0x05u8 // Level 1
+    } else {
+        0x04u8 // Level 0
+    };
+    if root_base == 0 || !valid_pa(root_base) {
+        return Err(root_dfsc);
+    }
 
     // Resolve down to L2 base according to `va_bits`
     let (l2_base, l2_mask) = if va_bits <= 36 {
@@ -143,45 +153,78 @@ where
         let l1_bits = (va_bits - 36).min(11);
         let l1_mask = (1u64 << l1_bits) - 1;
         let l1_idx = (va >> 36) & l1_mask;
-        let l1_desc = read_u64(root_base + l1_idx * 8);
+        let addr = root_base + l1_idx * 8;
+        if !valid_pa(addr) {
+            return Err(0x05);
+        }
+        let l1_desc = read_u64(addr);
         if (l1_desc & 0b11) != 0b11 {
-            return None;
+            return Err(0x05);
         }
         (l1_desc & 0x0000_FFFF_FFFF_C000, 0x7FF)
     } else {
         // 4-level (starts at L0)
         let l0_idx = (va >> 47) & 0x1;
-        let l0_desc = read_u64(root_base + l0_idx * 8);
+        let addr0 = root_base + l0_idx * 8;
+        if !valid_pa(addr0) {
+            return Err(0x04);
+        }
+        let l0_desc = read_u64(addr0);
         if (l0_desc & 0b11) != 0b11 {
-            return None;
+            return Err(0x04);
         }
         let l1_base = l0_desc & 0x0000_FFFF_FFFF_C000;
         let l1_idx = (va >> 36) & 0x7FF;
-        let l1_desc = read_u64(l1_base + l1_idx * 8);
+        let addr1 = l1_base + l1_idx * 8;
+        if l1_base == 0 || !valid_pa(addr1) {
+            return Err(0x05);
+        }
+        let l1_desc = read_u64(addr1);
         if (l1_desc & 0b11) != 0b11 {
-            return None;
+            return Err(0x05);
         }
         (l1_desc & 0x0000_FFFF_FFFF_C000, 0x7FF)
     };
 
     let l2_idx = (va >> 25) & l2_mask;
     let l3_idx = (va >> 14) & 0x7FF;
-
-    let l2_desc = read_u64(l2_base + l2_idx * 8);
+    let l2_addr = l2_base + l2_idx * 8;
+    if l2_base == 0 || !valid_pa(l2_addr) {
+        return Err(0x06);
+    }
+    let l2_desc = read_u64(l2_addr);
     match l2_desc & 0b11 {
         0b01 => {
             // 32MB L2 block descriptor
             let block_base = l2_desc & 0x0000_FFFF_FE00_0000;
             let page_off = va & 0x01FF_C000;
-            Arm64LeafPte::parse_fields(l2_desc, block_base + page_off, device_mask)
+            Arm64LeafPte::parse_fields(l2_desc, block_base + page_off, device_mask).ok_or(0x06)
         }
         0b11 => {
             let l3_base = l2_desc & 0x0000_FFFF_FFFF_C000;
-            let l3_desc = read_u64(l3_base + l3_idx * 8);
-            Arm64LeafPte::from_raw(l3_desc, device_mask)
+            let l3_addr = l3_base + l3_idx * 8;
+            if l3_base == 0 || !valid_pa(l3_addr) {
+                return Err(0x07);
+            }
+            let l3_desc = read_u64(l3_addr);
+            Arm64LeafPte::from_raw(l3_desc, device_mask).ok_or(0x07)
         }
-        _ => None,
+        _ => Err(0x06),
     }
+}
+
+/// Walk an ARM64 16KB stage-1 page table respecting `TCR_EL1` (`T0SZ` / `T1SZ`).
+pub fn walk_arm64_16k<F>(
+    ttbr_val: u64,
+    va: u64,
+    mair_el1: u64,
+    tcr_el1: u64,
+    read_u64: F,
+) -> Option<Arm64LeafPte>
+where
+    F: FnMut(u64) -> u64,
+{
+    walk_arm64_16k_with_dfsc(ttbr_val, va, mair_el1, tcr_el1, read_u64, |_| true).ok()
 }
 
 /// A 4KB-aligned x86_64 page table (512 entries).
@@ -617,5 +660,50 @@ mod tests {
             assert!(space.lookup_4k_pte(va).is_none());
             assert_eq!(uefi_pt.entries[i1] & X64_PTE_ADDR_MASK, va);
         }
+    }
+
+    #[test]
+    fn t1sz_25_walk_returns_exact_dfsc_and_rejects_invalid_pa() {
+        #[repr(C, align(16384))]
+        struct Aligned16k(PageTable);
+
+        let mut l1 = Aligned16k(PageTable::empty());
+        let mut l2 = Aligned16k(PageTable::empty());
+        let mut l3 = Aligned16k(PageTable::empty());
+        let tcr_t1sz25: u64 = 25u64 << 16; // XNU 39-bit kernel VA
+        let va: u64 = 0xFFFF_FE00_0000_4000; // l1_idx=0 (with l1_mask=7), l2_idx=0, l3_idx=1
+
+        let l1_pa = core::ptr::addr_of_mut!(l1) as u64;
+        let l2_pa = core::ptr::addr_of_mut!(l2) as u64;
+        let l3_pa = core::ptr::addr_of_mut!(l3) as u64;
+        let read_u64 = |addr: u64| unsafe { core::ptr::read_volatile(addr as *const u64) };
+        let valid_all = |_addr: u64| true;
+
+        // 1) L1 missing -> DFSC 0x05
+        assert_eq!(walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, valid_all), Err(0x05));
+
+        // 2) L1 present, L2 missing -> DFSC 0x06
+        unsafe { core::ptr::write_volatile(&mut (*core::ptr::addr_of_mut!(l1)).0.entries[0], l2_pa | 0b11) };
+        assert_eq!(walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, valid_all), Err(0x06));
+
+        // 3) L2 present, L3 missing -> DFSC 0x07
+        unsafe { core::ptr::write_volatile(&mut (*core::ptr::addr_of_mut!(l2)).0.entries[0], l3_pa | 0b11) };
+        assert_eq!(walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, valid_all), Err(0x07));
+
+        // 4) L3 valid leaf -> Ok
+        unsafe {
+            core::ptr::write_volatile(
+                &mut (*core::ptr::addr_of_mut!(l3)).0.entries[1],
+                0x0000_0003_1000_4000 | 0b11,
+            );
+        }
+        let leaf = walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, valid_all).unwrap();
+        assert_eq!(leaf.phys_addr, 0x0000_0003_1000_4000);
+
+        // 5) Invalid intermediate PA rejected safely before deref -> Err(0x06)
+        assert_eq!(
+            walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, |pa| pa < l2_pa || pa >= l2_pa + 4096),
+            Err(0x06)
+        );
     }
 }

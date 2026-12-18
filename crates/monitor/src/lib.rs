@@ -83,6 +83,7 @@ pub fn run_gpu_fast_test(boot_args: &Arm64BootArgs) -> ! {
         );
     }
     idt::init();
+    mmu::snapshot_uefi_tables();
     cpuid::enable_host_simd();
     let isa = dbt_arm64e::host_isa::detect_and_init();
     smp::init_bsp();
@@ -210,6 +211,7 @@ pub fn boot_macho_kernel(
     // Install Ring 0 bare-metal IDT (#UD, #DF, #GP, #PF), snapshot UEFI tables into < 2 GiB .bss,
     // and enable host SIMD/XSAVE (XCR0 AVX) before waking AP cores!
     idt::init();
+    idt::set_code_cache_range(code_cache.as_ptr() as u64, code_cache.len() as u64);
     mmu::snapshot_uefi_tables();
     cpuid::enable_host_simd();
     let host_isa = dbt_arm64e::host_isa::detect_and_init();
@@ -519,31 +521,6 @@ pub fn boot_macho_kernel(
         cpu.pc, cpu.x[0]
     );
 
-struct HudBuf {
-    buf: [u8; 240],
-    len: usize,
-}
-impl HudBuf {
-    fn new() -> Self {
-        Self {
-            buf: [0; 240],
-            len: 0,
-        }
-    }
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-impl core::fmt::Write for HudBuf {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let avail = self.buf.len().saturating_sub(self.len);
-        let n = s.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.len += n;
-        Ok(())
-    }
-}
-
 fn draw_live_hud(el0_eret: u64, pc: u64) {
     static HUD_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let tick = HUD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -595,18 +572,11 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
     fb::draw_hud_line(hud.as_str(), false);
 }
 
-fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
-    let mut hud = HudBuf::new();
-    let _ = write!(hud, "[Silica FATAL] {} PC={:#x} ARG={:#x}", tag, pc, arg);
-    fb::draw_hud_line(hud.as_str(), true);
-}
-
     let mut loop_iters: u64 = 0;
     let mut timer_fiq_count: u64 = 0;
     let mut sgi_irq_count: u64 = 0;
     let mut el0_eret_count: u64 = 0;
     let mut el0_svc_count: u64 = 0;
-    let mut pending_spi_hi: u64 = 0; // GIC SPIs 64..127
     let mut last_ps2_tsc: u64 = 0;
     let mut last_hud_tsc: u64 = 0;
     loop {
@@ -623,14 +593,14 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
             if intid < 64 {
                 cpu.pending_sgi |= 1u64 << intid;
             } else if intid < 128 {
-                pending_spi_hi |= 1u64 << (intid - 64);
+                cpu.pending_spi_hi |= 1u64 << (intid - 64);
             }
         }
         if (loop_iters & 0x3F) == 0 {
             if virtio_blk::is_irq_asserted() {
                 let id = virtio_blk::gic_intid();
                 if id >= 64 && id < 128 {
-                    pending_spi_hi |= 1u64 << (id - 64);
+                    cpu.pending_spi_hi |= 1u64 << (id - 64);
                 }
             }
             if pv_gpu::is_irq_asserted() {
@@ -638,25 +608,34 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 if id < 64 {
                     cpu.pending_sgi |= 1u64 << id;
                 } else if id < 128 {
-                    pending_spi_hi |= 1u64 << (id - 64);
+                    cpu.pending_spi_hi |= 1u64 << (id - 64);
                 }
             }
             if virtio_input::is_irq_asserted() {
                 let id = virtio_input::gic_intid();
                 if id >= 64 && id < 128 {
-                    pending_spi_hi |= 1u64 << (id - 64);
+                    cpu.pending_spi_hi |= 1u64 << (id - 64);
                 }
             }
             if virtio_input::is_mouse_irq_asserted() {
                 let id = virtio_input::mouse_gic_intid();
                 if id >= 64 && id < 128 {
-                    pending_spi_hi |= 1u64 << (id - 64);
+                    cpu.pending_spi_hi |= 1u64 << (id - 64);
+                }
+            }
+            if mmu::aes_is_irq_asserted() {
+                cpu.pending_sgi |= 1u64 << 50;
+            }
+            if virtio_net::is_irq_asserted() {
+                let id = virtio_net::gic_intid();
+                if (64..128).contains(&id) {
+                    cpu.pending_spi_hi |= 1u64 << (id - 64);
                 }
             }
             if e1000::is_ready() {
                 if let Some(intid) = virtio_net::poll_rx() {
                     if intid >= 64 && intid < 128 {
-                        pending_spi_hi |= 1u64 << (intid - 64);
+                        cpu.pending_spi_hi |= 1u64 << (intid - 64);
                     }
                 }
             }
@@ -687,17 +666,17 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 let (kbd_irq, mouse_irq) = virtio_input::poll_ps2();
                 if let Some(intid) = kbd_irq {
                     if intid >= 64 && intid < 128 {
-                        pending_spi_hi |= 1u64 << (intid - 64);
+                        cpu.pending_spi_hi |= 1u64 << (intid - 64);
                     }
                 }
                 if let Some(intid) = mouse_irq {
                     if intid >= 64 && intid < 128 {
-                        pending_spi_hi |= 1u64 << (intid - 64);
+                        cpu.pending_spi_hi |= 1u64 << (intid - 64);
                     }
                 }
             }
         }
-        if (cpu.pending_sgi != 0 || pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
+        if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
             sgi_irq_count += 1;
             let from_el0 = cpu.current_el == 0;
             let old_sel = cpu.sp_sel & 1;
@@ -853,18 +832,20 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                                 cpu.tcr_el1,
                                 true,
                             );
-                            if (ref_par & 1) == 0
-                                && (ref_par & 0x0000_FFFF_FFFF_C000) == ref_pa
-                            {
-                                ASID_DYLD_SHARED[slot].store(1, Ordering::Release);
-                                cache.set_asid_shared_dyld(cur_asid, true);
-                            } else {
-                                ASID_DYLD_SHARED[slot].store(2, Ordering::Release);
-                                cache.set_asid_shared_dyld(cur_asid, false);
+                            if (ref_par & 1) == 0 {
+                                if (ref_par & 0x0000_FFFF_FFFF_C000) == ref_pa {
+                                    ASID_DYLD_SHARED[slot].store(1, Ordering::Release);
+                                    cache.set_asid_shared_dyld(cur_asid, true);
+                                } else {
+                                    ASID_DYLD_SHARED[slot].store(2, Ordering::Release);
+                                    cache.set_asid_shared_dyld(cur_asid, false);
+                                }
                             }
                         }
                     } else if st == 1 && !cache.is_asid_shared_dyld(cur_asid) {
                         cache.set_asid_shared_dyld(cur_asid, true);
+                    } else if st == 2 && cache.is_asid_shared_dyld(cur_asid) {
+                        cache.set_asid_shared_dyld(cur_asid, false);
                     }
                 }
             }
@@ -888,6 +869,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                         Ok(f) => f,
                         Err(e) => {
                             let _ = writeln!(com, "[dbt] Translation error after flush: {:?}", e);
+                            draw_fatal_hud("TRANSLATE", cpu.pc, 0);
                             halt_forever();
                         }
                     }
@@ -944,6 +926,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                     com.write_byte(ch);
                 } else {
                     let _ = writeln!(com, "[dbt] Unhandled SVC #{:#x}", cpu.exit_arg);
+                    draw_fatal_hud("SVC", cpu.pc, cpu.exit_arg);
                     halt_forever();
                 }
             }
@@ -977,9 +960,9 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                             let id = cpu.pending_sgi.trailing_zeros() as u64;
                             cpu.pending_sgi &= !(1u64 << id);
                             id
-                        } else if pending_spi_hi != 0 {
-                            let bit = pending_spi_hi.trailing_zeros() as u64;
-                            pending_spi_hi &= !(1u64 << bit);
+                        } else if cpu.pending_spi_hi != 0 {
+                            let bit = cpu.pending_spi_hi.trailing_zeros() as u64;
+                            cpu.pending_spi_hi &= !(1u64 << bit);
                             64 + bit
                         } else {
                             1023
@@ -1015,6 +998,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                             if prev != 0 && prev != cpu.ttbr0_el1 {
                                 cache.invalidate_asid(asid);
                                 ASID_DYLD_SHARED[slot].store(0, Ordering::Release);
+                                cache.set_asid_shared_dyld(asid, false);
                             }
                             unsafe { ASID_TTBR0[slot] = cpu.ttbr0_el1 };
                         }
@@ -1095,6 +1079,7 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                         cache.invalidate_asid(tlbi_asid);
                         if tlbi_asid != 0 {
                             ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize].store(0, Ordering::Release);
+                            cache.set_asid_shared_dyld(tlbi_asid, false);
                         }
                     }
                     3 => {
@@ -1283,9 +1268,13 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 }
             }
             other => {
-                let insn_at_pc = unsafe { core::ptr::read_unaligned(cpu.pc as *const u32) };
-                let par_at_pc = mmu::translate_at(cpu.pc, cpu.ttbr0_el1, cpu.ttbr1_el1, cpu.mair_el1, cpu.tcr_el1, (cpu.sctlr_el1 & 1) != 0);
                 draw_fatal_hud("UNEXPECTED", cpu.pc, cpu.exit_arg);
+                let par_at_pc = mmu::translate_at(cpu.pc, cpu.ttbr0_el1, cpu.ttbr1_el1, cpu.mair_el1, cpu.tcr_el1, (cpu.sctlr_el1 & 1) != 0);
+                let insn_at_pc = if (par_at_pc & 1) == 0 {
+                    unsafe { core::ptr::read_unaligned(cpu.pc as *const u32) }
+                } else {
+                    0
+                };
                 let _ = writeln!(
                     com,
                     "[dbt] Unexpected exit {:?} (raw={:#x}) at PC={:#x} arg={:#x} mem32={:#x} PAR={:#x}",
@@ -1518,7 +1507,10 @@ pub fn run_ap_vcpu(
                         core::ptr::read_unaligned(addr as *const u32)
                     }) {
                         Ok(f) => f,
-                        Err(_) => halt_forever(),
+                        Err(_) => {
+                            draw_fatal_hud("AP_XLT", cpu.pc, cpu_id as u64);
+                            halt_forever();
+                        }
                     }
                 }
             }
@@ -1606,6 +1598,7 @@ pub fn run_ap_vcpu(
                             if prev != 0 && prev != cpu.ttbr0_el1 {
                                 cache.invalidate_asid(asid);
                                 ASID_DYLD_SHARED[slot].store(0, Ordering::Release);
+                                cache.set_asid_shared_dyld(asid, false);
                             }
                             unsafe { AP_ASID_TTBR0[slot] = cpu.ttbr0_el1 };
                         }
@@ -1670,6 +1663,7 @@ pub fn run_ap_vcpu(
                         cache.invalidate_asid(tlbi_asid);
                         if tlbi_asid != 0 {
                             ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize].store(0, Ordering::Release);
+                            cache.set_asid_shared_dyld(tlbi_asid, false);
                         }
                     }
                     3 => {
@@ -1759,6 +1753,7 @@ pub fn run_ap_vcpu(
                     core::hint::spin_loop();
                     continue;
                 }
+                draw_fatal_hud("AP_HLT", cpu.pc, cpu.exit_arg);
                 halt_forever();
             }
             ExitReason::Hvc => {
@@ -1774,6 +1769,7 @@ pub fn run_ap_vcpu(
             ExitReason::Brk => {
                 if !deliver_el0_brk(&mut cpu, cache) {
                     let _ = writeln!(com, "[smp] AP cpu{} BRK at PC={:#x}", cpu_id, cpu.pc);
+                    draw_fatal_hud("AP_BRK", cpu.pc, cpu.exit_arg);
                     halt_forever();
                 }
             }
@@ -1783,6 +1779,7 @@ pub fn run_ap_vcpu(
                     "[smp] AP cpu{} unexpected exit at PC={:#x} arg={:#x} X0={:#x} X1={:#x} X2={:#x} X3={:#x} LR={:#x}",
                     cpu_id, cpu.pc, cpu.exit_arg, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[30]
                 );
+                draw_fatal_hud("AP_EXIT", cpu.pc, cpu.exit_arg);
                 halt_forever();
             }
         }
@@ -1811,6 +1808,37 @@ fn deliver_el0_brk<const N: usize>(cpu: &mut CpuState, cache: &mut BlockCache<'_
     cache.clear_last_slot();
     cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
     true
+}
+
+struct HudBuf {
+    buf: [u8; 240],
+    len: usize,
+}
+impl HudBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 240],
+            len: 0,
+        }
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+impl core::fmt::Write for HudBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = s.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
+    let mut hud = HudBuf::new();
+    let _ = write!(hud, "[Silica FATAL] {} PC={:#x} ARG={:#x}", tag, pc, arg);
+    fb::draw_hud_line(hud.as_str(), true);
 }
 
 #[inline]

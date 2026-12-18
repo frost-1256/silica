@@ -2,6 +2,8 @@
 //! Clears the firmware splash screen and mirrors early monitor + XNU verbose boot output
 //! directly onto the real display (`boot_args.video.v_base_addr`).
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 struct FbConsole {
     base: *mut u32,
     shadow: *mut u32,
@@ -10,6 +12,7 @@ struct FbConsole {
     shadow_w: usize,
     shadow_h: usize,
     shadow_scale: usize,
+    shadow_off_x: usize,
     shadow_off_y: usize,
     shadow_fmt: u32,
     width: usize,
@@ -28,6 +31,28 @@ struct FbConsole {
     row_dirty_cols: [u16; 256],
 }
 
+static FB_LOCK: AtomicBool = AtomicBool::new(false);
+
+struct FbGuard;
+impl FbGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while FB_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for FbGuard {
+    #[inline]
+    fn drop(&mut self) {
+        FB_LOCK.store(false, Ordering::Release);
+    }
+}
+
 static mut FB: FbConsole = FbConsole {
     base: core::ptr::null_mut(),
     shadow: core::ptr::null_mut(),
@@ -36,6 +61,7 @@ static mut FB: FbConsole = FbConsole {
     shadow_w: 0,
     shadow_h: 0,
     shadow_scale: 0,
+    shadow_off_x: 0,
     shadow_off_y: 0,
     shadow_fmt: 0,
     width: 0,
@@ -180,6 +206,7 @@ pub fn is_gui_active() -> bool {
 
 /// Write a single ASCII byte to the UEFI GOP framebuffer console.
 pub fn write_byte(b: u8) {
+    let _g = FbGuard::acquire();
     unsafe {
         let fb = &mut *core::ptr::addr_of_mut!(FB);
         if !fb.enabled || fb.gui_active || fb.cols == 0 || fb.rows == 0 {
@@ -380,9 +407,55 @@ pub fn blit_bgra_paged(
     stride_bytes: usize,
     pixel_format: u32,
 ) -> (usize, u32) {
+    blit_bgra_paged_ex(
+        pt_phys,
+        false,
+        start_page_idx * 16384,
+        width,
+        height,
+        stride_bytes,
+        pixel_format,
+    )
+}
+
+#[inline]
+unsafe fn resolve_iosurf_page_phys(pt_phys: u64, pt_is_2level: bool, pg_idx: usize) -> Option<u64> {
+    if !pt_is_2level {
+        if pg_idx >= 4096 || !crate::valid_guest_range(pt_phys + (pg_idx as u64) * 4, 4) {
+            return None;
+        }
+        let pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) };
+        let pa = ((pte >> 2) as u64) << 14;
+        return crate::valid_guest_range(pa, 16384).then_some(pa);
+    }
+    let l1_idx = pg_idx >> 12;
+    let l2_idx = pg_idx & 0xfff;
+    if l1_idx >= 4096 || !crate::valid_guest_range(pt_phys + (l1_idx as u64) * 4, 4) {
+        return None;
+    }
+    let l1_pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(l1_idx)) };
+    let l2_pt = ((l1_pte >> 2) as u64) << 14;
+    if !crate::valid_guest_range(l2_pt + (l2_idx as u64) * 4, 4) {
+        return None;
+    }
+    let l2_pte = unsafe { core::ptr::read_volatile((l2_pt as *const u32).add(l2_idx)) };
+    let pa = ((l2_pte >> 2) as u64) << 14;
+    crate::valid_guest_range(pa, 16384).then_some(pa)
+}
+
+pub fn blit_bgra_paged_ex(
+    pt_phys: u64,
+    pt_is_2level: bool,
+    base_offset: usize,
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    pixel_format: u32,
+) -> (usize, u32) {
+    let _g = FbGuard::acquire();
     unsafe {
         let fb = &mut *core::ptr::addr_of_mut!(FB);
-        if !fb.enabled || fb.base.is_null() || pt_phys == 0 {
+        if !fb.enabled || fb.base.is_null() || pt_phys == 0 || (stride_bytes & 3) != 0 || (base_offset & 3) != 0 {
             return (0, 0);
         }
         let first_gui_frame = !fb.cleared_for_gui;
@@ -394,18 +467,24 @@ pub fn blit_bgra_paged(
         let off_x = (fb.width.saturating_sub(copy_w * scale)) / 2;
         let off_y = (fb.height.saturating_sub(copy_h * scale)) / 2;
         let use_shadow = !fb.shadow.is_null() && (copy_w * copy_h) <= fb.shadow_pixels;
+        let geom_shrunk = fb.shadow_valid
+            && (copy_w * scale < fb.shadow_w * fb.shadow_scale
+                || copy_h * scale < fb.shadow_h * fb.shadow_scale
+                || off_x != fb.shadow_off_x
+                || off_y != fb.shadow_off_y);
         if fb.shadow_valid
             && (fb.shadow_w != copy_w
                 || fb.shadow_h != copy_h
                 || fb.shadow_scale != scale
+                || fb.shadow_off_x != off_x
                 || fb.shadow_off_y != off_y
                 || fb.shadow_fmt != pixel_format)
         {
             fb.shadow_valid = false;
         }
 
-        if first_gui_frame {
-            // Fast 64-bit clear of early boot text console across the entire physical GOP display once
+        if first_gui_frame || geom_shrunk {
+            // Fast 64-bit clear of console / stale letterbox borders across the physical GOP display
             for y in 0..fb.height {
                 let row_ptr = fb.base.add(y * fb.stride_px);
                 let row64 = row_ptr as *mut u64;
@@ -417,17 +496,36 @@ pub fn blit_bgra_paged(
                 }
             }
         }
-        let pt = pt_phys as *const u32;
         let is_bgr10 = pixel_format == 0x6233_6138 || pixel_format == 0x7733_3072 || pixel_format == 0x6c31_3072; // 'b3a8' / 'w30r' / 'l10r'
-        if scale == 1 && pixel_format == 0x4247_5241 && crate::intel_xe::gop_ready() {
+        if !pt_is_2level && (base_offset & 0x3fff) == 0 && scale == 1 && pixel_format == 0x4247_5241 && crate::intel_xe::gop_ready() {
             // A failed submission may have updated part of the scanout.
             fb.shadow_valid = false;
             if crate::intel_xe::bcs_copy_surface_16k_to_gop(
-                pt_phys, start_page_idx, copy_w, copy_h, stride_bytes,
+                pt_phys, base_offset >> 14, copy_w, copy_h, stride_bytes,
                 fb.base as u64, fb.stride_px * 4, off_x, off_y,
             ) {
-                let center = (off_y + copy_h / 2) * fb.stride_px + off_x + copy_w / 2;
-                return (copy_w * copy_h, core::ptr::read_volatile(fb.base.add(center)));
+                fb.hud_dirty = false;
+                let center = core::ptr::read_volatile(fb.base.add((off_y + copy_h / 2) * fb.stride_px + off_x + copy_w / 2));
+                // Sample a 32x32 grid in GOP/guest space so all-black boot frames do not falsely set gui_windows_seen.
+                let mut nz_samples = 0usize;
+                let mut total_samples = 0usize;
+                let step_x = (copy_w / 32).max(1);
+                let step_y = (copy_h / 32).max(1);
+                let mut sy = 0usize;
+                while sy < copy_h {
+                    let mut sx = 0usize;
+                    while sx < copy_w {
+                        total_samples += 1;
+                        let px = core::ptr::read_volatile(fb.base.add((off_y + sy) * fb.stride_px + off_x + sx));
+                        if (px & 0x00FF_FFFF) != 0 {
+                            nz_samples += 1;
+                        }
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                let est_nz = (nz_samples * copy_w * copy_h) / total_samples.max(1);
+                return (est_nz, center);
             }
         }
         let force_full = !fb.shadow_valid;
@@ -454,19 +552,14 @@ pub fn blit_bgra_paged(
             let dst_row = fb.base.add((off_y + y * scale) * fb.stride_px + off_x);
             let dst_row2 = if scale == 2 { dst_row.add(fb.stride_px) } else { dst_row };
             let sh_row = if use_shadow { fb.shadow.add(y * copy_w) } else { core::ptr::null_mut() };
-            let row_byte_off = y * stride_bytes;
+            let row_byte_off = base_offset + y * stride_bytes;
             let mut x = 0usize;
             while x < copy_w {
                 let byte_off = row_byte_off + x * 4;
-                let pg_idx = start_page_idx + (byte_off >> 14);
-                if pg_idx >= 4096 {
-                    break;
-                }
+                let pg_idx = byte_off >> 14;
                 let pg_off = byte_off & 0x3fff;
                 let span_px = ((0x4000 - pg_off) >> 2).min(copy_w - x).max(1);
-                let pte = core::ptr::read_volatile(pt.add(pg_idx));
-                let pg_phys = ((pte >> 2) as u64) << 14;
-                if crate::valid_guest_phys(pg_phys) {
+                if let Some(pg_phys) = resolve_iosurf_page_phys(pt_phys, pt_is_2level, pg_idx) {
                     let src_ptr = (pg_phys + pg_off as u64) as *const u32;
                     let dst_ptr = dst_row.add(x * scale);
                     let dst_ptr2 = dst_row2.add(x * scale);
@@ -571,7 +664,7 @@ pub fn blit_bgra_paged(
                         // all 10-bit unpacking and VRAM writes completely.
                         let sh_ptr = sh_row.add(x);
                         let mut dx = 0usize;
-                        if !force_full && (((src_ptr as usize) | (sh_ptr as usize)) & 7) == 0 {
+                        if !row_force && (((src_ptr as usize) | (sh_ptr as usize)) & 7) == 0 {
                             let src64 = src_ptr as *const u64;
                             let sh64 = sh_ptr as *mut u64;
                             while dx + 2 <= span_px {
@@ -588,11 +681,11 @@ pub fn blit_bgra_paged(
                                 let r0 = pair as u32;
                                 let p0 = (((r0 >> 22) & 0xFF) << 16) | (((r0 >> 12) & 0xFF) << 8) | ((r0 >> 2) & 0xFF);
                                 *dst_ptr.add(dx) = p0;
-                                if p0 != 0 { non_zero += 1; }
+                                if (r0 & 0x3FFF_FFFF) != 0 { non_zero += 1; }
                                 let r1 = (pair >> 32) as u32;
                                 let p1 = (((r1 >> 22) & 0xFF) << 16) | (((r1 >> 12) & 0xFF) << 8) | ((r1 >> 2) & 0xFF);
                                 *dst_ptr.add(dx + 1) = p1;
-                                if p1 != 0 { non_zero += 1; }
+                                if (r1 & 0x3FFF_FFFF) != 0 { non_zero += 1; }
                                 dx += 2;
                             }
                         }
@@ -603,8 +696,8 @@ pub fn blit_bgra_paged(
                                 *sh = raw;
                                 let px = (((raw >> 22) & 0xFF) << 16) | (((raw >> 12) & 0xFF) << 8) | ((raw >> 2) & 0xFF);
                                 *dst_ptr.add(dx) = px;
-                                if px != 0 { non_zero += 1; }
-                            } else if (raw & 0x3FFF_FFFF) != 0 {
+                            }
+                            if (raw & 0x3FFF_FFFF) != 0 {
                                 non_zero += 1;
                             }
                             dx += 1;
@@ -638,6 +731,7 @@ pub fn blit_bgra_paged(
             fb.shadow_w = copy_w;
             fb.shadow_h = copy_h;
             fb.shadow_scale = scale;
+            fb.shadow_off_x = off_x;
             fb.shadow_off_y = off_y;
             fb.shadow_fmt = pixel_format;
             fb.hud_dirty = false;
@@ -649,6 +743,8 @@ pub fn blit_bgra_paged(
 /// Draw a compact single-line live status HUD at the bottom edge (or top edge for fatal errors)
 /// directly on UEFI GOP so real bare-metal hardware shows telemetry without covering the macOS menu bar.
 pub fn draw_hud_line(text: &str, fatal: bool) {
+    // Fatal banners must never deadlock if another CPU or caller holds FB_LOCK!
+    let _g = if fatal { None } else { Some(FbGuard::acquire()) };
     unsafe {
         let fb = &mut *core::ptr::addr_of_mut!(FB);
         if !fb.enabled || fb.base.is_null() || fb.width < 160 || fb.height < 20 {

@@ -3,9 +3,54 @@
 //! directly to XNU `IOPCIFamily` with zero hypervisor.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const PCI_CFG_ADDR: u16 = 0x0CF8;
 const PCI_CFG_DATA: u16 = 0x0CFC;
+
+// Lock order: PCI_LOCK -> PCI_CFG_LOCK -> device locks (never acquire PCI_* from a device lock).
+static PCI_LOCK: AtomicBool = AtomicBool::new(false);
+static PCI_CFG_LOCK: AtomicBool = AtomicBool::new(false);
+
+struct PciGuard;
+impl PciGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while PCI_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for PciGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PCI_LOCK.store(false, Ordering::Release);
+    }
+}
+
+struct PciCfgGuard;
+impl PciCfgGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while PCI_CFG_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for PciCfgGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PCI_CFG_LOCK.store(false, Ordering::Release);
+    }
+}
 
 #[inline]
 unsafe fn outl(port: u16, val: u32) {
@@ -33,6 +78,7 @@ fn cfg_addr(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
 }
 
 pub fn read_config32(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+    let _g = PciCfgGuard::acquire();
     unsafe {
         outl(PCI_CFG_ADDR, cfg_addr(bus, dev, func, reg));
         inl(PCI_CFG_DATA)
@@ -40,6 +86,7 @@ pub fn read_config32(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
 }
 
 pub fn write_config32(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+    let _g = PciCfgGuard::acquire();
     unsafe {
         outl(PCI_CFG_ADDR, cfg_addr(bus, dev, func, reg));
         outl(PCI_CFG_DATA, val);
@@ -122,6 +169,7 @@ fn ensure_dev_probed(dev: u8) -> &'static mut DevBarState {
 
 /// Handle an ECAM read at offset `ecam_off` from `0x4000_0000` (Bus 0: `dev<<15 | func<<12 | reg`).
 pub fn ecam_read(ecam_off: u64) -> u64 {
+    let _g = PciGuard::acquire();
     let bus = ((ecam_off >> 20) & 0xFF) as u8;
     let dev = ((ecam_off >> 15) & 0x1F) as u8;
     let func = ((ecam_off >> 12) & 0x07) as u8;
@@ -177,6 +225,7 @@ pub fn ecam_read(ecam_off: u64) -> u64 {
 
 /// Handle an ECAM write at offset `ecam_off` from `0x4000_0000`.
 pub fn ecam_write(ecam_off: u64, val: u64) {
+    let _g = PciGuard::acquire();
     let bus = ((ecam_off >> 20) & 0xFF) as u8;
     let dev = ((ecam_off >> 15) & 0x1F) as u8;
     let func = ((ecam_off >> 12) & 0x07) as u8;

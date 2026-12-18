@@ -328,9 +328,9 @@ impl Stream {
             words: [0; 1024],
             len: 0,
         };
-        // Drain previous writes before invalidating state, ISA, VF and the
+        // Drain previous writes and flush Tile Cache before invalidating state, ISA, VF and the
         // PPGTT TLB (DW1 bit 18). Preserve the fixed probe command stream.
-        s.packet(0x7a000000, &[(1 << 20) | (1 << 12), 0, 0, 0, 0]);
+        s.packet(0x7a000000, &[(1 << 28) | (1 << 20) | (1 << 12), 0, 0, 0, 0]);
         s.packet(
             0x7a000000,
             &[
@@ -469,11 +469,11 @@ impl Stream {
         if draw {
             s.packet(0x7b000000, &[4, 6, 0, 1, 0, 0]);
         }
-        // PIPE_CONTROL: CS stall, RT flush, immediate qword to global GTT.
+        // PIPE_CONTROL: Tile Cache Flush, CS stall, RT flush, immediate qword to global GTT.
         s.packet(
             0x7a000000,
             &[
-                (1 << 24) | (1 << 20) | (1 << 14) | (1 << 12),
+                (1 << 28) | (1 << 24) | (1 << 20) | (1 << 14) | (1 << 12),
                 FENCE_VA,
                 0,
                 seq as u32,
@@ -572,8 +572,26 @@ impl Rcs3dEngine {
         unsafe { (vb as *mut [[f32; 12]; 6]).write(q.vertices()) }
         clflush_range(vb, 6 * 48);
     }
+    fn scrub_guest_windows(&mut self) {
+        let max_ptes = WINDOW / 4096;
+        for (is_rt, pt_off, used) in [
+            (true, RT_PT, self.rt_pt_used),
+            (false, TEX_PT, self.tex_pt_used),
+        ] {
+            let n = used.min(max_ptes);
+            if n > 0 {
+                let dummy = self.scratch_pte(is_rt);
+                let pt = unsafe { core::slice::from_raw_parts_mut((self.dma + pt_off) as *mut u64, n) };
+                pt.fill(dummy);
+                clflush_range(self.dma + pt_off, n.max(4) * 8);
+            }
+        }
+        self.rt_pt_used = 0;
+        self.tex_pt_used = 0;
+    }
+
     fn submit_words(&mut self, words: &[u32]) -> bool {
-        if self.timed_out {
+        if self.timed_out || words.is_empty() || words.len() > 1000 || words.len() % 2 != 0 {
             return false;
         }
         self.seq += 1;
@@ -633,7 +651,13 @@ impl Rcs3dEngine {
         RCS_TO_STAT.store(((ipehr_now as u64) << 32) | (elst_now as u64), Ordering::Release);
         RCS_TO_FENCE.store(((fval as u64) << 32) | ((self.seq as u32) as u64).max(1), Ordering::Release);
         self.timed_out = true;
+        super::reset_engine(self.bar, 1 << 1);
+        self.scrub_guest_windows();
         LAST_RCS_FAIL.store(0xA, Ordering::Relaxed);
+        RCS_TEX_READY.store(false, Ordering::Release);
+        RCS_BLEND_READY.store(false, Ordering::Release);
+        RCS_A8_READY.store(false, Ordering::Release);
+        RCS_BGR10_READY.store(false, Ordering::Release);
         RCS_3D_READY.store(false, Ordering::Release);
         false
     }
@@ -747,10 +771,12 @@ impl Rcs3dEngine {
             unsafe { core::slice::from_raw_parts_mut((dma + PFNS) as *mut u64, rt.len() / 4) };
         let src_pt = if program != Program::Color {
             let Some(m) = tex.bytes(program == Program::Glyph) else {
+                self.scrub_guest_windows();
                 LAST_RCS_FAIL.store(8, Ordering::Relaxed);
                 return false;
             };
             if !self.map_guest_window(false, m, 0..m.div_ceil(16384), src) {
+                self.scrub_guest_windows();
                 LAST_RCS_FAIL.store(8, Ordering::Relaxed);
                 return false;
             }
@@ -759,10 +785,12 @@ impl Rcs3dEngine {
             &[]
         };
         if !disjoint(rt, src_pt, keys) {
+            self.scrub_guest_windows();
             LAST_RCS_FAIL.store(9, Ordering::Relaxed);
             return false;
         }
         if !self.submit(q, tex, program, true) {
+            self.scrub_guest_windows();
             LAST_RCS_FAIL.store(0xA, Ordering::Relaxed);
             return false;
         }

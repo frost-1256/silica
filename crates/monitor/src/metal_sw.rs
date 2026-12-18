@@ -133,8 +133,33 @@ impl TexInfo {
     };
 
     #[inline]
+    fn is_unknown(&self) -> bool {
+        self.pixfmt == 0
+    }
+
+    #[inline]
     fn is_bgr10(&self) -> bool {
         self.pixfmt == 0x6233_6138 || self.pixfmt == 0x7733_3072 || self.pixfmt == 0x6c31_3072
+    }
+
+    #[inline]
+    fn is_rgb10a2(&self) -> bool {
+        self.pixfmt == RGB10A2
+    }
+
+    #[inline]
+    fn is_rgba16f(&self) -> bool {
+        self.pixfmt == RGBA16F
+    }
+
+    #[inline]
+    fn is_bgra10_xr(&self) -> bool {
+        self.pixfmt == BGRA10_XR || self.pixfmt == 0x7734_3061
+    }
+
+    #[inline]
+    fn is_bgr10_xr(&self) -> bool {
+        self.pixfmt == BGR10_XR
     }
 
     #[inline]
@@ -154,25 +179,34 @@ impl TexInfo {
 
     #[inline]
     fn bpp(&self) -> usize {
-        if self.is_a8() {
-            1
-        } else if self.is_rg8() {
-            2
-        } else {
-            4
-        }
+        bpp_for_fourcc(self.pixfmt)
+    }
+}
+
+#[inline]
+fn bpp_for_fourcc(pixfmt: u32) -> usize {
+    match pixfmt {
+        0 => 0,
+        0x4138_2020 | 0x5238_2020 => 1,
+        0x5247_3820 => 2,
+        RGBA16F | BGRA10_XR | 0x7734_3061 => 8,
+        _ => 4,
     }
 }
 
 #[inline]
 fn mtl_pf_to_fourcc(mtl_pf: u16) -> u32 {
     match mtl_pf {
-        1 => 0x4138_2020, // A8Unorm
+        1 => 0x4138_2020,           // A8Unorm
         10 | 12 | 13 => 0x5238_2020, // R8 variants keep the byte-wide software path.
-        30 | 32 | 33 => 0x5247_3820,      // 'RG8 ' (RG8Unorm)
-        70 | 71 => 0x5247_4241,           // 'RGBA' (RGBA8Unorm / sRGB)
-        90 | 94 => 0x6233_6138,           // 'b3a8' (10-bit)
-        80 | 81 => BGRA,
+        30 | 32 | 33 => 0x5247_3820, // 'RG8 ' (RG8Unorm)
+        70 | 71 => 0x5247_4241,      // 'RGBA' (RGBA8Unorm / sRGB)
+        80 | 81 => BGRA,             // 'BGRA' (BGRA8Unorm / sRGB)
+        90 => RGB10A2,               // RGB10A2Unorm
+        94 => 0x6233_6138,           // 'b3a8' (BGR10A2Unorm)
+        115 => RGBA16F,              // RGBA16Float (8 bpp)
+        552 | 553 => BGRA10_XR,      // BGRA10_XR / _sRGB (8 bpp)
+        554 | 555 => BGR10_XR,       // BGR10_XR / _sRGB (4 bpp)
         _ => 0, // Unknown layouts cannot be submitted to hardware.
     }
 }
@@ -239,6 +273,10 @@ use crate::intel_xe::{
 };
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const BGRA: u32 = 0x4247_5241;
+const RGB10A2: u32 = 0x7231_3061;
+const RGBA16F: u32 = 0x5247_6841;
+const BGRA10_XR: u32 = 0x6267_7872;
+const BGR10_XR: u32 = 0x6233_7872;
 
 static GPU_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static GPU_LAST_REJECT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -478,6 +516,7 @@ struct SwState {
     mvp_log_count: u32,
     menu_log_count: u32,
     blit_log_count: u32,
+    instanced_log_count: u32,
     seen_unknown_ops: [u64; 4],
     seen_psos: [u32; 32],
     seen_pso_count: usize,
@@ -498,6 +537,7 @@ static mut SW: SwState = SwState {
     mvp_log_count: 0,
     menu_log_count: 0,
     blit_log_count: 0,
+    instanced_log_count: 0,
     seen_unknown_ops: [0; 4],
     seen_psos: [0; 32],
     seen_pso_count: 0,
@@ -599,10 +639,16 @@ unsafe fn resolve_iosurface(desc_pt: u64, mapping_id: u64) -> Option<TexInfo> {
     let pixfmt = unsafe { core::ptr::read_volatile((dp + 0x04) as *const u32) };
     let w = (((unsafe { core::ptr::read_volatile((dp + 0x14) as *const u32) }) >> 8) & 0x00FF_FFFF) as usize;
     let h = (((unsafe { core::ptr::read_volatile((dp + 0x18) as *const u32) }) >> 8) & 0x00FF_FFFF) as usize;
-    let bpp = match pixfmt { 0x4138_2020 | 0x5238_2020 => 1, 0x5247_3820 => 2, _ => 4 };
+    let bpp = bpp_for_fourcc(pixfmt);
     let raw_bpr = unsafe { core::ptr::read_volatile((dp + 0x1c) as *const u32) } as usize;
-    let bpr = if raw_bpr >= w * bpp && raw_bpr <= 32768 { raw_bpr } else { w * bpp };
-    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+    let bpr = if bpp == 0 {
+        0
+    } else if raw_bpr >= w * bpp && raw_bpr <= 65536 {
+        raw_bpr
+    } else {
+        w * bpp
+    };
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || bpp == 0 {
         return None;
     }
     Some(TexInfo {
@@ -654,22 +700,48 @@ unsafe fn resolve_texture(
                 let _ = writeln!(com);
             }
         }
-        let (w, h, bpr) = if desc_w > 0 && desc_w <= 4096 && desc_h > 0 && desc_h <= 4096 {
-            let bpr = if desc_bpr >= desc_w * 4 && desc_bpr <= 32768 {
+        let (w, h, bpr, pixfmt) = if desc_w > 0 && desc_w <= 4096 && desc_h > 0 && desc_h <= 4096 {
+            let (pixfmt, bpp) = if desc_bpr >= desc_w && desc_bpr < desc_w * 2 {
+                (0x4138_2020, 1)
+            } else if desc_bpr >= desc_w * 8 && desc_bpr <= 65536 {
+                (RGBA16F, 8)
+            } else {
+                (BGRA, 4)
+            };
+            let bpr = if desc_bpr >= desc_w * bpp && desc_bpr <= 65536 {
                 desc_bpr
             } else if let Some((cw, ch, cbpr)) = unsafe { lookup_cached_dims(res_id, gva) } {
-                if cw == desc_w && ch == desc_h { cbpr } else { desc_w * 4 }
+                if cw == desc_w && ch == desc_h && cbpr >= desc_w * bpp {
+                    cbpr
+                } else {
+                    desc_w * bpp
+                }
             } else {
-                desc_w * 4
+                desc_w * bpp
             };
-            (desc_w, desc_h, bpr)
+            (desc_w, desc_h, bpr, pixfmt)
         } else if let Some((cw, ch, cbpr)) = unsafe { lookup_cached_dims(res_id, gva) } {
-            (cw, ch, cbpr)
+            let (pixfmt, bpp) = if cbpr >= cw && cbpr < cw * 2 {
+                (0x4138_2020, 1)
+            } else if cbpr >= cw * 8 && cbpr <= 65536 {
+                (RGBA16F, 8)
+            } else {
+                (BGRA, 4)
+            };
+            let bpr = if cbpr >= cw * bpp && cbpr <= 65536 { cbpr } else { cw * bpp };
+            (cw, ch, bpr, pixfmt)
         } else {
             let w = desc_w.min(4096);
             let h = if desc_h > 0 && desc_h <= 4096 { desc_h } else { w };
-            let bpr = if desc_bpr >= w * 4 && desc_bpr <= 32768 { desc_bpr } else { w * 4 };
-            (w, h, bpr)
+            let (pixfmt, bpp) = if w > 0 && desc_bpr >= w && desc_bpr < w * 2 {
+                (0x4138_2020, 1)
+            } else if w > 0 && desc_bpr >= w * 8 && desc_bpr <= 65536 {
+                (RGBA16F, 8)
+            } else {
+                (BGRA, 4)
+            };
+            let bpr = if desc_bpr >= w * bpp && desc_bpr <= 65536 { desc_bpr } else { w * bpp };
+            (w, h, bpr, pixfmt)
         };
         if w == 0 || h == 0 {
             return None;
@@ -679,7 +751,7 @@ unsafe fn resolve_texture(
             width: w,
             height: h,
             bpr,
-            pixfmt: 0x4247_5241,
+            pixfmt,
         });
     }
     if rtype == 8 {
@@ -718,14 +790,14 @@ unsafe fn resolve_texture(
                 return None;
             }
             let pixfmt = mtl_pf_to_fourcc(mtl_pf);
-            let bpp = if matches!(pixfmt, 0x4138_2020 | 0x5238_2020) {
-                1
-            } else if pixfmt == 0x5247_3820 {
-                2
+            let bpp = bpp_for_fourcc(pixfmt);
+            let bpr = if bpp == 0 {
+                0
+            } else if raw_bpr >= w * bpp && raw_bpr <= 65536 {
+                raw_bpr
             } else {
-                4
+                w * bpp
             };
-            let bpr = if raw_bpr >= w * bpp && raw_bpr <= 32768 { raw_bpr } else { w * bpp };
             return Some(TexInfo {
                 backing: Backing::GpuVa { gva: buf_gva.wrapping_add(byte_off) },
                 width: w,
@@ -768,13 +840,7 @@ unsafe fn resolve_texture(
             let pfn = unsafe { read_gpu_u32(root, depth, h_dva + 8) } as u64;
             if pfn != 0 && w > 0 && h > 0 {
                 let pixfmt = mtl_pf_to_fourcc(mtl_pf);
-                let bpp = if matches!(pixfmt, 0x4138_2020 | 0x5238_2020) {
-                    1
-                } else if pixfmt == 0x5247_3820 {
-                    2
-                } else {
-                    4
-                };
+                let bpp = bpp_for_fourcc(pixfmt);
                 return Some(TexInfo {
                     backing: Backing::GpuVa { gva: (pfn << 14).wrapping_add(heap_off) },
                     width: w,
@@ -853,6 +919,56 @@ impl PageCache {
 }
 
 #[inline]
+fn f16_to_u8(h: u16) -> u8 {
+    if (h & 0x8000) != 0 {
+        return 0;
+    }
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as u32;
+    if exp == 31 {
+        return if frac != 0 { 0 } else { 255 };
+    }
+    if exp == 0 {
+        return 0;
+    }
+    let e = exp - 15;
+    if e >= 0 {
+        return 255;
+    }
+    if e < -10 {
+        return 0;
+    }
+    let shift = (-e + 10) as u32;
+    let m = 1024 + frac;
+    ((m * 255 + (1 << (shift - 1))) >> shift).min(255) as u8
+}
+
+#[inline]
+fn u8_to_f16(v: u8) -> u16 {
+    if v == 0 {
+        return 0x0000;
+    }
+    if v == 255 {
+        return 0x3C00;
+    }
+    let ratio = ((v as u32) << 24) / 255;
+    let msb = 31 - ratio.leading_zeros();
+    let exp = msb + 15 - 24;
+    let frac = (ratio >> (msb - 10)) & 0x3FF;
+    ((exp << 10) | frac) as u16
+}
+
+#[inline]
+fn xr10_to_u8(v10: u32) -> u8 {
+    (((v10 & 0x3FF) as i32 - 384) * 255 / 510).clamp(0, 255) as u8
+}
+
+#[inline]
+fn u8_to_xr10(v: u8) -> u32 {
+    384 + (v as u32) * 2
+}
+
+#[inline]
 fn unpack_pixel(raw: u32, is_bgr10: bool) -> (u8, u8, u8, u8) {
     if is_bgr10 {
         (
@@ -880,6 +996,68 @@ fn pack_pixel(b: u8, g: u8, r: u8, a: u8, is_bgr10: bool) -> u32 {
 }
 
 #[inline]
+fn pack_u32_for_tex(b: u8, g: u8, r: u8, a: u8, tex: &TexInfo) -> u32 {
+    if tex.is_bgr10() {
+        pack_pixel(b, g, r, a, true)
+    } else if tex.is_rgb10a2() {
+        pack_pixel(r, g, b, a, true)
+    } else if tex.is_bgr10_xr() {
+        (0x3u32 << 30) | (u8_to_xr10(r) << 20) | (u8_to_xr10(g) << 10) | u8_to_xr10(b)
+    } else if tex.is_rgba8() {
+        pack_pixel(r, g, b, a, false)
+    } else {
+        pack_pixel(b, g, r, a, false)
+    }
+}
+
+#[inline]
+unsafe fn read_texel(spa: u64, tex: &TexInfo) -> (u8, u8, u8, u8) {
+    if tex.is_a8() {
+        let v = unsafe { *(spa as *const u8) };
+        (v, v, v, v)
+    } else if tex.is_rg8() {
+        let r = unsafe { *(spa as *const u8) };
+        let a = unsafe { *((spa + 1) as *const u8) };
+        (r, r, r, a)
+    } else if tex.is_rgba16f() {
+        let r = unsafe { core::ptr::read_unaligned(spa as *const u16) };
+        let g = unsafe { core::ptr::read_unaligned((spa + 2) as *const u16) };
+        let b = unsafe { core::ptr::read_unaligned((spa + 4) as *const u16) };
+        let a = unsafe { core::ptr::read_unaligned((spa + 6) as *const u16) };
+        (f16_to_u8(b), f16_to_u8(g), f16_to_u8(r), f16_to_u8(a))
+    } else if tex.is_bgra10_xr() {
+        let b16 = unsafe { core::ptr::read_unaligned(spa as *const u16) } as u32;
+        let g16 = unsafe { core::ptr::read_unaligned((spa + 2) as *const u16) } as u32;
+        let r16 = unsafe { core::ptr::read_unaligned((spa + 4) as *const u16) } as u32;
+        let a16 = unsafe { core::ptr::read_unaligned((spa + 6) as *const u16) } as u32;
+        (
+            xr10_to_u8(b16 >> 6),
+            xr10_to_u8(g16 >> 6),
+            xr10_to_u8(r16 >> 6),
+            xr10_to_u8(a16 >> 6),
+        )
+    } else if tex.is_bgr10_xr() {
+        let raw = unsafe { core::ptr::read_unaligned(spa as *const u32) };
+        (
+            xr10_to_u8(raw & 0x3FF),
+            xr10_to_u8((raw >> 10) & 0x3FF),
+            xr10_to_u8((raw >> 20) & 0x3FF),
+            255,
+        )
+    } else if tex.is_rgb10a2() {
+        let (r, g, b, a) = unpack_pixel(unsafe { core::ptr::read_unaligned(spa as *const u32) }, true);
+        (b, g, r, a)
+    } else if tex.is_bgr10() {
+        unpack_pixel(unsafe { core::ptr::read_unaligned(spa as *const u32) }, true)
+    } else if tex.is_rgba8() {
+        let (r, g, b, a) = unpack_pixel(unsafe { core::ptr::read_unaligned(spa as *const u32) }, false);
+        (b, g, r, a)
+    } else {
+        unpack_pixel(unsafe { core::ptr::read_unaligned(spa as *const u32) }, false)
+    }
+}
+
+#[inline]
 unsafe fn write_pixel_cached(
     root: u64,
     depth: u32,
@@ -893,19 +1071,20 @@ unsafe fn write_pixel_cached(
     sa: u8,
     blend: bool,
 ) {
-    if x >= tex.width || y >= tex.height || (blend && sa == 0) {
+    let bpp = tex.bpp();
+    if bpp == 0 || x >= tex.width || y >= tex.height || (blend && sa == 0) {
         return;
     }
-    let bpp = tex.bpp();
     let Some(dst_pa) = (unsafe { cache.resolve_addr(root, depth, tex, y * tex.bpr + x * bpp) }) else {
         return;
     };
     if bpp == 1 {
+        let src_ch = if tex.pixfmt == 0x5238_2020 { sr } else { sa };
         let out = if blend && sa < 255 {
             let da = unsafe { *(dst_pa as *const u8) } as u32;
-            ((sa as u32) + ((da * (255 - sa) as u32) >> 8)).min(255) as u8
+            ((src_ch as u32) + ((da * (255 - sa) as u32) >> 8)).min(255) as u8
         } else {
-            sa
+            src_ch
         };
         unsafe { *(dst_pa as *mut u8) = out };
         return;
@@ -917,12 +1096,8 @@ unsafe fn write_pixel_cached(
         }
         return;
     }
-    let is_bgr10 = tex.is_bgr10();
-    let is_rgba8 = tex.is_rgba8();
     let (fb, fg, fr, fa) = if blend && sa < 255 {
-        let cur = unsafe { *(dst_pa as *const u32) };
-        let (c0, dg, c2, da) = unpack_pixel(cur, is_bgr10);
-        let (db, dr) = if is_rgba8 { (c2, c0) } else { (c0, c2) };
+        let (db, dg, dr, da) = unsafe { read_texel(dst_pa, tex) };
         let inv = (255 - sa) as u32;
         (
             ((sb as u32) + ((db as u32 * inv) >> 8)).min(255) as u8,
@@ -933,64 +1108,94 @@ unsafe fn write_pixel_cached(
     } else {
         (sb, sg, sr, sa)
     };
-    let out_px = if is_rgba8 {
-        pack_pixel(fr, fg, fb, fa, false)
-    } else {
-        pack_pixel(fb, fg, fr, fa, is_bgr10)
-    };
-    unsafe { *(dst_pa as *mut u32) = out_px };
+    if bpp == 8 {
+        if tex.is_rgba16f() {
+            unsafe {
+                core::ptr::write_unaligned(dst_pa as *mut u16, u8_to_f16(fr));
+                core::ptr::write_unaligned((dst_pa + 2) as *mut u16, u8_to_f16(fg));
+                core::ptr::write_unaligned((dst_pa + 4) as *mut u16, u8_to_f16(fb));
+                core::ptr::write_unaligned((dst_pa + 6) as *mut u16, u8_to_f16(fa));
+            }
+        } else {
+            unsafe {
+                core::ptr::write_unaligned(dst_pa as *mut u16, (u8_to_xr10(fb) << 6) as u16);
+                core::ptr::write_unaligned((dst_pa + 2) as *mut u16, (u8_to_xr10(fg) << 6) as u16);
+                core::ptr::write_unaligned((dst_pa + 4) as *mut u16, (u8_to_xr10(fr) << 6) as u16);
+                core::ptr::write_unaligned((dst_pa + 6) as *mut u16, (u8_to_xr10(fa) << 6) as u16);
+            }
+        }
+        return;
+    }
+    let out_px = pack_u32_for_tex(fb, fg, fr, fa, tex);
+    unsafe { core::ptr::write_unaligned(dst_pa as *mut u32, out_px) };
 }
 
 /// Clear a full render target texture to `(b, g, r, a)`.
 unsafe fn tex_clear(root: u64, depth: u32, tex: &TexInfo, b: u8, g: u8, r: u8, a: u8) {
     let bpp = tex.bpp();
-    let packed = if tex.is_bgr10() {
-        pack_pixel(b, g, r, a, true)
-    } else if tex.is_rgba8() {
-        pack_pixel(r, g, b, a, false)
-    } else {
-        pack_pixel(b, g, r, a, false)
-    };
-    if unsafe { gpu_fill(root, depth, tex, [0, 0, tex.width, tex.height], packed) } {
+    if bpp == 0 || tex.is_unknown() {
+        return;
+    }
+    let packed = pack_u32_for_tex(b, g, r, a, tex);
+    if bpp == 4 && unsafe { gpu_fill(root, depth, tex, [0, 0, tex.width, tex.height], packed) } {
         return;
     }
     record(Path::Software);
     let zero_clear = b == 0 && g == 0 && r == 0 && a == 0;
+    let total_bytes = tex.height.saturating_mul(tex.bpr);
+    let pages = (total_bytes + 16383) >> 14;
     match tex.backing {
         Backing::IoSurface { pt_phys } => {
-            let total_bytes = tex.height * tex.bpr;
-            let pages = (total_bytes + 16383) >> 14;
-            for pg_idx in 0..pages.min(4096) {
-                let pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) };
-                let pg = ((pte >> 2) as u64) << 14;
-                if valid_guest_phys(pg) {
-                    if zero_clear {
-                        unsafe { core::ptr::write_bytes(pg as *mut u8, 0, 16384) };
-                    } else if bpp == 4 {
-                        let dst = pg as *mut u32;
-                        for i in 0..4096usize {
-                            unsafe { *dst.add(i) = packed };
+            if bpp == 4 || bpp == 1 || zero_clear {
+                for pg_idx in 0..pages.min(4096) {
+                    let page_bytes = total_bytes.saturating_sub(pg_idx * 16384).min(16384);
+                    if page_bytes == 0 {
+                        break;
+                    }
+                    let pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) };
+                    let pg = ((pte >> 2) as u64) << 14;
+                    if valid_guest_range(pg, page_bytes as u64) {
+                        if zero_clear {
+                            unsafe { core::ptr::write_bytes(pg as *mut u8, 0, page_bytes) };
+                        } else if bpp == 4 {
+                            let dst = pg as *mut u32;
+                            for i in 0..(page_bytes / 4) {
+                                unsafe { *dst.add(i) = packed };
+                            }
+                        } else if bpp == 1 {
+                            let fill_b = if tex.pixfmt == 0x5238_2020 { r } else { a };
+                            unsafe { core::ptr::write_bytes(pg as *mut u8, fill_b, page_bytes) };
                         }
-                    } else if bpp == 1 {
-                        unsafe { core::ptr::write_bytes(pg as *mut u8, a, 16384) };
+                    }
+                }
+            } else {
+                let mut cache = PageCache::new();
+                for y in 0..tex.height {
+                    for x in 0..tex.width {
+                        unsafe { write_pixel_cached(root, depth, tex, &mut cache, x, y, b, g, r, a, false) };
                     }
                 }
             }
         }
         Backing::GpuVa { gva } => {
-            if (gva & 0x3fff) == 0 && bpp == 4 {
-                let total_bytes = tex.height * tex.bpr;
-                let pages = (total_bytes + 16383) >> 14;
+            if (gva & 0x3fff) == 0 && (bpp == 4 || bpp == 1 || zero_clear) {
                 for pg_idx in 0..pages.min(4096) {
+                    let page_bytes = total_bytes.saturating_sub(pg_idx * 16384).min(16384);
+                    if page_bytes == 0 {
+                        break;
+                    }
                     if let Some(pg) = unsafe { translate_gpu_va(root, depth, gva.wrapping_add((pg_idx as u64) << 14)) } {
-                        if valid_guest_range(pg, 16384) {
+                        if valid_guest_range(pg, page_bytes as u64) {
                             if zero_clear {
-                                unsafe { core::ptr::write_bytes(pg as *mut u8, 0, 16384) };
-                            } else {
+                                unsafe { core::ptr::write_bytes(pg as *mut u8, 0, page_bytes) };
+                            } else if bpp == 4 {
                                 let dst = pg as *mut u32;
-                                for i in 0..4096usize {
+                                for i in 0..(page_bytes / 4) {
                                     unsafe { *dst.add(i) = packed };
                                 }
+                            } else if bpp == 1 {
+                                let fill_b = if tex.pixfmt == 0x5238_2020 { r } else { a };
+                                unsafe { core::ptr::write_bytes(pg as *mut u8, fill_b, page_bytes) };
                             }
                         }
                     }
@@ -1040,12 +1245,12 @@ unsafe fn fill_solid_rect(
     let x1 = x1.min(target.width);
     let y0 = y0.min(target.height);
     let y1 = y1.min(target.height);
-    if x1 <= x0 || y1 <= y0 || (blend && a == 0) {
+    if target.bpp() == 0 || x1 <= x0 || y1 <= y0 || (blend && a == 0) {
         return;
     }
     let mut dst_cache = PageCache::new();
     let is_bgr10 = target.is_bgr10();
-    let packed = pack_pixel(b, g, r, a, is_bgr10);
+    let packed = pack_u32_for_tex(b, g, r, a, target);
     let opaque = !blend || a == 255;
     let area = (x1 - x0).saturating_mul(y1 - y0);
     if opaque && area >= 1024 && unsafe {
@@ -1068,7 +1273,7 @@ unsafe fn fill_solid_rect(
     record(Path::Software);
     for y in y0..y1 {
         let row_off = y * target.bpr;
-        if opaque && target.bpp() == 4 && !target.is_rgba8() {
+        if opaque && target.bpp() == 4 {
             let mut x = x0;
             while x < x1 {
                 let byte_off = row_off + x * 4;
@@ -1126,13 +1331,12 @@ unsafe fn blit_textured_rect(
     let y1 = y1.min(target.height);
     let dw = x1.saturating_sub(x0);
     let dh = y1.saturating_sub(y0);
-    if dw == 0 || dh == 0 || src_tex.width == 0 || src_tex.height == 0 {
+    if target.bpp() == 0 || src_tex.bpp() == 0 || dw == 0 || dh == 0 || src_tex.width == 0 || src_tex.height == 0 {
         return;
     }
 
     let mut src_cache = PageCache::new();
     let mut dst_cache = PageCache::new();
-    let src_bgr10 = src_tex.is_bgr10();
 
     if unsafe { gpu_texture(root,depth,target,src_tex,[x0,y0,x1,y1],
         [su0,sv0,su1,sv1],tint,blend) } {
@@ -1195,9 +1399,6 @@ unsafe fn blit_textured_rect(
         return;
     }
 
-    let src_rgba8 = src_tex.is_rgba8();
-    let src_rg8 = src_tex.is_rg8();
-    let src_a8 = src_tex.is_a8();
     let src_bpp = src_tex.bpp();
     let du = (su1 - su0) / (dw as f32);
     let dv = (sv1 - sv0) / (dh as f32);
@@ -1210,18 +1411,7 @@ unsafe fn blit_textured_rect(
             let sx_f = su0 + (dx as f32 + 0.5) * du;
             let sx = (sx_f.max(0.0) as usize).min(src_tex.width - 1);
             if let Some(spa) = unsafe { src_cache.resolve_addr(root, depth, src_tex, s_row + sx * src_bpp) } {
-                let (mut sb, mut sg, mut sr, mut sa) = if src_a8 {
-                    let v = unsafe { *(spa as *const u8) };
-                    (v, v, v, v)
-                } else if src_rg8 {
-                    let r = unsafe { *(spa as *const u8) };
-                    let a = unsafe { *((spa + 1) as *const u8) };
-                    (r, r, r, a)
-                } else {
-                    let raw = unsafe { *(spa as *const u32) };
-                    let (b, g, r, a) = unpack_pixel(raw, src_bgr10);
-                    if src_rgba8 { (r, g, b, a) } else { (b, g, r, a) }
-                };
+                let (mut sb, mut sg, mut sr, mut sa) = unsafe { read_texel(spa, src_tex) };
                 let mul = |v:u8, k:u32| ((v as u32*k+127)/255) as u8;
                 (sb,sg,sr,sa) = (mul(sb,bm),mul(sg,gm),mul(sr,rm),mul(sa,am));
                 unsafe {
@@ -1328,7 +1518,7 @@ unsafe fn rasterize_textured_tri(
     blend: bool,
 ) {
     let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-    if area.abs() < 1e-4 || src_tex.width == 0 || src_tex.height == 0 {
+    if area.abs() < 1e-4 || target.bpp() == 0 || src_tex.bpp() == 0 || src_tex.width == 0 || src_tex.height == 0 {
         return;
     }
     record(Path::Software);
@@ -1346,10 +1536,6 @@ unsafe fn rasterize_textured_tri(
     }
     let mut src_cache = PageCache::new();
     let mut dst_cache = PageCache::new();
-    let src_bgr10 = src_tex.is_bgr10();
-    let src_rgba8 = src_tex.is_rgba8();
-    let src_rg8 = src_tex.is_rg8();
-    let src_a8 = src_tex.is_a8();
     let src_bpp = src_tex.bpp();
     let amul = (alpha_mul.clamp(0.0, 1.0) * 255.0) as u32;
     for py in by0..by1 {
@@ -1365,18 +1551,7 @@ unsafe fn rasterize_textured_tri(
                 let sx = (su.max(0.0) as usize).min(src_tex.width - 1);
                 let sy = (sv.max(0.0) as usize).min(src_tex.height - 1);
                 if let Some(spa) = unsafe { src_cache.resolve_addr(root, depth, src_tex, sy * src_tex.bpr + sx * src_bpp) } {
-                    let (mut sb, mut sg, mut sr, mut sa) = if src_a8 {
-                        let v = unsafe { *(spa as *const u8) };
-                        (v, v, v, v)
-                    } else if src_rg8 {
-                        let r = unsafe { *(spa as *const u8) };
-                        let a = unsafe { *((spa + 1) as *const u8) };
-                        (r, r, r, a)
-                    } else {
-                        let raw = unsafe { *(spa as *const u32) };
-                        let (b, g, r, a) = unpack_pixel(raw, src_bgr10);
-                        if src_rgba8 { (r, g, b, a) } else { (b, g, r, a) }
-                    };
+                    let (mut sb, mut sg, mut sr, mut sa) = unsafe { read_texel(spa, src_tex) };
                     if amul < 255 {
                         sb = ((sb as u32 * amul) >> 8) as u8;
                         sg = ((sg as u32 * amul) >> 8) as u8;
@@ -1532,11 +1707,29 @@ unsafe fn exec_draw(
     prim: u32,
     vstart: usize,
     count: usize,
+    inst_cnt: usize,
     indexed: Option<(u32, u64, u32)>,
     frag_tex: &[u32; 32],
+    frag_tex_fresh_mask: u32,
     vert_buf: &[(u32, u64); 32],
     frag_buf: &[(u32, u64); 32],
 ) {
+    if inst_cnt == 0 {
+        return;
+    }
+    if inst_cnt > 1 && sw.instanced_log_count < 6 {
+        sw.instanced_log_count += 1;
+        let _ = writeln!(
+            SerialPort,
+            "[metal-sw] INSTANCED prim={} vcnt={} inst={} vb0=({:x}+{:x}) vb1=({:x}+{:x}) vb2=({:x}+{:x}) tex0={:x} tex3={:x} dst={}x{}",
+            prim, count, inst_cnt,
+            vert_buf[0].0, vert_buf[0].1,
+            vert_buf[1].0, vert_buf[1].1,
+            vert_buf[2].0, vert_buf[2].1,
+            frag_tex[0], frag_tex[3],
+            target.width, target.height
+        );
+    }
     sw.draw_log_count += 1;
     let is_idx = indexed.is_some();
     if is_idx {
@@ -1674,7 +1867,7 @@ unsafe fn exec_draw(
         let _ = writeln!(com);
     }
 
-    if target.width == 0 || count < 3 {
+    if target.width == 0 || target.bpp() == 0 || count < 3 {
         return;
     }
 
@@ -1739,25 +1932,36 @@ unsafe fn exec_draw(
         if frag_tex[3] != 0 {
             active_tex = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[3]) };
         }
-        if frag_tex[9] != 0 && active_tex.is_none_or(|t| t.width <= 1 && t.height <= 1) {
+        if (frag_tex_fresh_mask & (1 << 9)) != 0
+            && frag_tex[9] != 0
+            && active_tex.is_none_or(|t| t.width <= 1 && t.height <= 1)
+        {
             active_tex = None;
             vibrancy_backdrop = true;
         }
     } else {
-        for s in [0usize, 1, 2, 3] {
-            if frag_tex[s] != 0 {
-                if let Some(t) = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[s]) } {
-                    if t.width > 1 || t.height > 1 {
-                        active_tex = Some(t);
-                        break;
-                    } else if active_tex.is_none() {
-                        active_tex = Some(t);
+        for pass in [true, false] {
+            if active_tex.is_some() {
+                break;
+            }
+            for s in [0usize, 1, 2, 3] {
+                if pass && (frag_tex_fresh_mask & (1 << s)) == 0 {
+                    continue;
+                }
+                if frag_tex[s] != 0 {
+                    if let Some(t) = unsafe { resolve_texture(root, depth, res_table, desc_pt, frag_tex[s]) } {
+                        if t.width > 1 || t.height > 1 {
+                            active_tex = Some(t);
+                            break;
+                        } else if active_tex.is_none() {
+                            active_tex = Some(t);
+                        }
                     }
                 }
             }
         }
         if let Some(t) = active_tex {
-            if t.width == 1 && t.height == 1 && frag_tex[9] != 0 {
+            if t.width == 1 && t.height == 1 && (frag_tex_fresh_mask & (1 << 9)) != 0 && frag_tex[9] != 0 {
                 // CoreAnimation dark-mode vibrancy backdrop pass (1x1 dummy + slot 9 color-cube LUT)
                 active_tex = None;
                 vibrancy_backdrop = true;
@@ -2395,7 +2599,7 @@ pub unsafe fn exec_indirect(
                         unsafe { resolve_texture(root, depth, res_table, desc_pt, dst_id) },
                     ) {
                         let bpp = dst_tex.bpp();
-                        if src_bpr >= w * bpp && src_bpr <= 1 << 18 {
+                        if bpp > 0 && src_bpr >= w * bpp && src_bpr <= 1 << 18 {
                             // A linear BGRA buffer can use the same checked physical
                             // copy path as a texture. Respect the buffer subrange.
                             let bytes = ((h - 1) * src_bpr + w * bpp) as u64;
@@ -2431,6 +2635,20 @@ pub unsafe fn exec_indirect(
                                         let a = unsafe { read_gpu_u8(root, depth, saddr.wrapping_add(1)) };
                                         if r != 0 || a != 0 { nz += 1; }
                                         unsafe { write_pixel_cached(root, depth, &dst_tex, &mut dst_cache, dst_ox + x, dst_oy + y, r, r, r, a, false) };
+                                    } else if bpp == 8 {
+                                        let px64 = unsafe { read_gpu_u64(root, depth, saddr) };
+                                        if px64 != 0 { nz += 1; }
+                                        let dx = dst_ox + x;
+                                        let dy = dst_oy + y;
+                                        if dx < dst_tex.width && dy < dst_tex.height {
+                                            if let Some(dst_pa) = unsafe {
+                                                dst_cache.resolve_addr(root, depth, &dst_tex, dy * dst_tex.bpr + dx * 8)
+                                            } {
+                                                if valid_guest_range(dst_pa, 8) {
+                                                    unsafe { core::ptr::write_unaligned(dst_pa as *mut u64, px64) };
+                                                }
+                                            }
+                                        }
                                     } else {
                                         let px = unsafe { read_gpu_u32(root, depth, saddr) };
                                         if px != 0 { nz += 1; }
@@ -2501,6 +2719,7 @@ pub unsafe fn exec_indirect(
     let mut sc_y1: usize = 4096;
     let mut pso_id: u32 = 0;
     let mut frag_tex: [u32; 32] = [0; 32];
+    let mut frag_tex_fresh_mask: u32 = 0;
     let mut vert_buf: [(u32, u64); 32] = [(0, 0); 32];
     let mut frag_buf: [(u32, u64); 32] = [(0, 0); 32];
 
@@ -2575,6 +2794,7 @@ pub unsafe fn exec_indirect(
             0x74 => {
                 if sz >= 12 {
                     pso_id = unsafe { read_gpu_u32(root, depth, base + 8) };
+                    frag_tex_fresh_mask = 0;
                 }
             }
             0x72 => {
@@ -2584,6 +2804,7 @@ pub unsafe fn exec_indirect(
                     for i in 0..cnt {
                         if slot + i < 32 && (16 + i * 4 + 4) <= sz as usize {
                             frag_tex[slot + i] = unsafe { read_gpu_u32(root, depth, base + 16 + (i as u64) * 4) };
+                            frag_tex_fresh_mask |= 1u32 << (slot + i);
                         }
                     }
                 }
@@ -2644,8 +2865,8 @@ pub unsafe fn exec_indirect(
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt,
-                            None, &frag_tex, &vert_buf, &frag_buf,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt, 1,
+                            None, &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2659,8 +2880,8 @@ pub unsafe fn exec_indirect(
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt,
-                            None, &frag_tex, &vert_buf, &frag_buf,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt, 1,
+                            None, &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2672,12 +2893,13 @@ pub unsafe fn exec_indirect(
                     let w3 = unsafe { read_gpu_u32(root, depth, base + 12) };
                     let vstart = (w2 & 0xffff) as usize;
                     let vcnt = (w2 >> 16) as usize;
+                    let inst_cnt = (w3 & 0xffff) as usize;
                     let prim = (w3 >> 16) & 0xffff;
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt,
-                            None, &frag_tex, &vert_buf, &frag_buf,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt, inst_cnt,
+                            None, &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2687,12 +2909,13 @@ pub unsafe fn exec_indirect(
                 if sz >= 36 {
                     let vstart = unsafe { read_gpu_u64(root, depth, base + 8) } as usize;
                     let vcnt = unsafe { read_gpu_u64(root, depth, base + 16) } as usize;
+                    let inst_cnt = unsafe { read_gpu_u64(root, depth, base + 24) } as usize;
                     let prim = unsafe { read_gpu_u32(root, depth, base + 32) } & 0xffff;
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt,
-                            None, &frag_tex, &vert_buf, &frag_buf,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, vstart, vcnt, inst_cnt,
+                            None, &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2707,12 +2930,17 @@ pub unsafe fn exec_indirect(
                     let w4 = unsafe { read_gpu_u32(root, depth, base + 16) };
                     let idx_cnt = (w4 & 0xffff) as usize;
                     let idx_off = (w4 >> 16) as u64;
+                    let inst_cnt = if op == 0x09 && sz >= 22 {
+                        (unsafe { read_gpu_u16_unaligned(root, depth, base + 20) }) as usize
+                    } else {
+                        1
+                    };
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, 0, idx_cnt,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, 0, idx_cnt, inst_cnt,
                             Some((idx_buf_id, idx_off, idx_type)),
-                            &frag_tex, &vert_buf, &frag_buf,
+                            &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2726,12 +2954,17 @@ pub unsafe fn exec_indirect(
                     let idx_buf_id = unsafe { read_gpu_u32(root, depth, base + 12) };
                     let idx_cnt = unsafe { read_gpu_u64(root, depth, base + 16) } as usize;
                     let idx_off = unsafe { read_gpu_u64(root, depth, base + 24) };
+                    let inst_cnt = if op == 0x08 && sz >= 40 {
+                        (unsafe { read_gpu_u64(root, depth, base + 32) }) as usize
+                    } else {
+                        1
+                    };
                     unsafe {
                         exec_draw(
                             sw, root, depth, res_table, desc_pt, &target,
-                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, 0, idx_cnt,
+                            sc_x0, sc_y0, sc_x1, sc_y1, pso_id, prim, 0, idx_cnt, inst_cnt,
                             Some((idx_buf_id, idx_off, idx_type)),
-                            &frag_tex, &vert_buf, &frag_buf,
+                            &frag_tex, frag_tex_fresh_mask, &vert_buf, &frag_buf,
                         );
                     }
                 }
@@ -2801,5 +3034,26 @@ mod compositor_tests {
         let xs_dup = [10.0, 110.0, 10.0, 10.0, 110.0, 10.0];
         let ys_dup = [20.0, 20.0, 70.0, 20.0, 20.0, 70.0];
         assert!(!is_complementary_quad(&xs_dup, &ys_dup, 10.0, 110.0, 20.0, 70.0, 5000.0, 5000.0));
+
+        assert_eq!(mtl_pf_to_fourcc(90), RGB10A2);
+        assert_eq!(mtl_pf_to_fourcc(94), 0x6233_6138);
+        assert_eq!(mtl_pf_to_fourcc(115), RGBA16F);
+        assert_eq!(mtl_pf_to_fourcc(552), BGRA10_XR);
+        assert_eq!(mtl_pf_to_fourcc(554), BGR10_XR);
+        assert_eq!(TexInfo { pixfmt: 0, ..TexInfo::EMPTY }.bpp(), 0);
+        assert_eq!(TexInfo { pixfmt: RGBA16F, ..TexInfo::EMPTY }.bpp(), 8);
+        assert_eq!(TexInfo { pixfmt: BGRA10_XR, ..TexInfo::EMPTY }.bpp(), 8);
+        assert_eq!(f16_to_u8(0x0000), 0);
+        assert_eq!(f16_to_u8(0x3800), 128);
+        assert_eq!(f16_to_u8(0x3C00), 255);
+        assert_eq!(f16_to_u8(0x8000), 0);
+        for v in [0u8, 1, 64, 128, 200, 254, 255] {
+            assert_eq!(f16_to_u8(u8_to_f16(v)), v);
+            assert_eq!(xr10_to_u8(u8_to_xr10(v)), v);
+        }
+        assert_eq!(xr10_to_u8(384), 0);
+        assert_eq!(xr10_to_u8(894), 255);
+        assert_eq!(xr10_to_u8(0), 0);
+        assert_eq!(xr10_to_u8(1023), 255);
     }
 }

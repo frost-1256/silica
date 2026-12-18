@@ -151,6 +151,8 @@ pub struct CpuState {
     pub cntv_cval_el0: u64,
     /// Pending GICv3 SGI bitmask (bits 0..15 for SGI INTIDs 0..15)
     pub pending_sgi: u64,
+    /// Pending GICv3 SPI bitmask for INTIDs 64..127 (bit N = INTID 64+N)
+    pub pending_spi_hi: u64,
     /// User-space read-only Thread ID / pthread TSD base (`TPIDRRO_EL0`)
     pub tpidrro_el0: u64,
     /// Exclusive monitor upper 64-bit value for 128-bit LDXP/STXP pairs
@@ -199,6 +201,7 @@ impl CpuState {
             cntv_ctl_el0: 0,
             cntv_cval_el0: u64::MAX,
             pending_sgi: 0,
+            pending_spi_hi: 0,
             tpidrro_el0: 0,
             excl_val_hi: 0,
             chain_budget: 256,
@@ -242,10 +245,11 @@ impl CpuState {
     pub const OFF_CNTV_CTL_EL0: i32 = 125 * 8;
     pub const OFF_CNTV_CVAL_EL0: i32 = 126 * 8;
     pub const OFF_PENDING_SGI: i32 = 127 * 8;
-    pub const OFF_TPIDRRO_EL0: i32 = 128 * 8;
-    pub const OFF_EXCL_VAL_HI: i32 = 129 * 8;
-    pub const OFF_CHAIN_BUDGET: i32 = 130 * 8;
-    pub const OFF_INDIRECT_CACHE: i32 = 131 * 8;
+    pub const OFF_PENDING_SPI_HI: i32 = 128 * 8;
+    pub const OFF_TPIDRRO_EL0: i32 = 129 * 8;
+    pub const OFF_EXCL_VAL_HI: i32 = 130 * 8;
+    pub const OFF_CHAIN_BUDGET: i32 = 131 * 8;
+    pub const OFF_INDIRECT_CACHE: i32 = 132 * 8;
 
     #[inline]
     pub const fn reg_offset(reg: u8) -> i32 {

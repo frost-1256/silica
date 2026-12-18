@@ -54,11 +54,17 @@ const HXG_TYPE_RESPONSE_SUCCESS: u32 = 7;
 
 // GuC v70 HXG Action Opcodes
 const GUC_ACTION_GET_HWCONFIG: u32 = 0x4100;
+#[allow(dead_code)]
 const GUC_ACTION_REGISTER_CTB: u32 = 0x4505;
+#[allow(dead_code)]
 const GUC_ACTION_CONTROL_CTB: u32 = 0x4509;
+#[allow(dead_code)]
 const GUC_CTB_TYPE_HOST2GUC: u32 = 0;
+#[allow(dead_code)]
 const GUC_CTB_TYPE_GUC2HOST: u32 = 1;
+#[allow(dead_code)]
 const GUC_CTB_CONTROL_ENABLE: u32 = 1;
+#[allow(dead_code)]
 const CTB_RING_SIZE: u32 = 4096;
 
 // GuC DMA Engine
@@ -125,9 +131,13 @@ const GGTT_FW_BASE: u32 = 0x1000_0000;
 const GGTT_RSA_BASE: u32 = 0x1010_0000;
 const GGTT_LOG_BASE: u32 = 0x1011_0000;
 const GGTT_ADS_BASE: u32 = 0x1012_0000;
+#[allow(dead_code)]
 const GGTT_H2G_DESC: u32 = 0x1014_0000;
+#[allow(dead_code)]
 const GGTT_H2G_BUFF: u32 = 0x1014_1000;
+#[allow(dead_code)]
 const GGTT_G2H_DESC: u32 = 0x1014_2000;
+#[allow(dead_code)]
 const GGTT_G2H_BUFF: u32 = 0x1014_3000;
 const GGTT_HWCFG_BUF: u32 = 0x1015_0000;
 const GGTT_BCS_LRC: u32 = 0x1020_0000;  // 0x1020_0000=PPHWSP, 0x1020_1000=LRC reg state (16 KiB)
@@ -231,25 +241,27 @@ fn ggtt_w64(bar0: u64, page_idx: u32, pte: u64) {
 
 #[inline]
 fn clflush_range(phys: u64, len: usize) {
-    let mut off = 0usize;
+    if len == 0 {
+        return;
+    }
+    let mut p = phys & !63u64;
+    let end = phys.saturating_add(len as u64);
     if dbt_arm64e::host_isa().clflushopt {
-        while off < len {
-            let p = (phys + off as u64) as *const u8;
+        while p < end {
             unsafe {
-                asm!("clflushopt [{}]", in(reg) p, options(nostack, preserves_flags));
+                asm!("clflushopt [{}]", in(reg) p as *const u8, options(nostack, preserves_flags));
             }
-            off += 64;
+            p = p.saturating_add(64);
         }
         unsafe {
-            asm!("sfence", options(nostack, preserves_flags));
+            asm!("mfence", options(nostack, preserves_flags));
         }
     } else {
-        while off < len {
-            let p = (phys + off as u64) as *const u8;
+        while p < end {
             unsafe {
-                asm!("clflush [{}]", in(reg) p, options(nostack, preserves_flags));
+                asm!("clflush [{}]", in(reg) p as *const u8, options(nostack, preserves_flags));
             }
-            off += 64;
+            p = p.saturating_add(64);
         }
         fence(Ordering::SeqCst);
     }
@@ -415,6 +427,9 @@ fn ggtt_map_range(bar0: u64, ggtt_offset: u32, phys_base: u64, len: usize) {
         let pa = (phys_base + (i as u64) * 4096) & 0x000F_FFFF_FFFF_F000;
         let pte = pa | 1u64; // Present, PAT0 (coherent WB)
         ggtt_w64(bar0, base_idx + (i as u32), pte);
+    }
+    if pages > 0 {
+        let _ = ggtt_r64(bar0, base_idx + (pages - 1) as u32); // posting read before flush
     }
     // Flush GGTT writes to GPU
     fence(Ordering::SeqCst);
@@ -588,10 +603,32 @@ pub(crate) fn bcs_timeout_diag() -> Option<(u32, u32, u32, u32, u32, u32)> {
     Some(((f >> 32) as u32, f as u32, (r >> 32) as u32, r as u32, s as u32, (s >> 32) as u32))
 }
 
+fn forcewake_release(bar: u64) {
+    mmio_w32(bar, REG_FORCEWAKE_GT, 0x0001_0000);
+    mmio_w32(bar, REG_FORCEWAKE_RENDER, 0x0001_0000);
+    let _ = mmio_r32(bar, REG_FORCEWAKE_ACK_GT_MTL);
+}
+
+/// Engine-only `GDRST` (`0x941C`) reset for BCS0 (`1 << 2`) or RCS0 (`1 << 1`).
+/// Never writes bit 0 (full-GT reset would kill active GuC & GOP display scanout!).
+pub(super) fn reset_engine(bar: u64, bit: u32) {
+    if bit != (1 << 2) && bit != (1 << 1) {
+        return;
+    }
+    mmio_w32(bar, 0x941C, bit);
+    let _ = mmio_r32(bar, 0x941C);
+    for _ in 0..100_000 {
+        if (mmio_r32(bar, 0x941C) & bit) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn ensure_forcewake(bar: u64) {
-    let gt_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_GT_MTL) | mmio_r32(bar, REG_FORCEWAKE_ACK_GT);
+    let gt_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_GT_MTL);
     if (gt_ack & 1) == 0 {
-        let _ = forcewake_acquire_any(bar, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT);
+        let _ = forcewake_acquire_any(bar, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT_MTL);
     }
     let rnd_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_RENDER);
     if (rnd_ack & 1) == 0 {
@@ -601,10 +638,11 @@ fn ensure_forcewake(bar: u64) {
 
 pub(super) fn drain_csb(bar: u64, b: u32, wait_idle: bool) {
     if wait_idle {
-        // Wait for the engine command streamer to finish context-end -> IDLE transition
-        // (bit 0 = 1, e.g. 0x18001 on BCS0 / 0x8001 on RCS0) so the final CSB entry lands first.
+        // Wait for ELST idle, no pending active/ctx switch, AND RING_MI_MODE[9] (IDLE) set.
         for _ in 0..50_000 {
-            if (mmio_r32(bar, b + RING_EXECLIST_STATUS_LO) & 1) != 0 {
+            let elst = mmio_r32(bar, b + RING_EXECLIST_STATUS_LO);
+            let mi_mode = mmio_r32(bar, b + 0x9C);
+            if (elst & 0x80) == 0 && (elst & 1) != 0 && (mi_mode & (1 << 9)) != 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -628,15 +666,19 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
         let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { GGTT_RCS_HWS };
         mmio_w32(bar, b + RING_HWS_PGA_OFF, hws);
         mmio_w32(bar, b + RING_MODE_OFF, 0x80008);
+        mmio_w32(bar, b + 0x98, 0xFFFF_FFFF); // Mask RING_HWSTAM
+        mmio_w32(bar, b + 0xA8, 0xFFFF_FFFF); // Mask RING_IMR
         let _ = mmio_r32(bar, b + RING_MODE_OFF);
     }
-    // 0x319 = Valid(1) | Legacy64(3<<3) | LLC(1<<8) | ForcePDRestore(1<<9)
+    // 0x11B = Valid(1<<0) | ForcePDRestore(1<<1) | Legacy64(3<<3) | Privilege(1<<8) (bit 9 MBZ=0 on Xe2!)
     // On Xe-HP / Xe2 (GRAPHICS_VER >= 12.50, Xe2 = 20.04), XEHP_SW_CTX_ID_SHIFT = bit 39 (HI << 7)!
-    mmio_w32(bar, b + RING_EL_SQ_LO_OFF, lrc | 0x319);
+    mmio_w32(bar, b + RING_EL_SQ_LO_OFF, lrc | 0x11B);
     mmio_w32(bar, b + RING_EL_SQ_HI_OFF, ctx_id << 7);
-    // Clear ELSQ slot 1 so hardware never sees stale descriptors
-    mmio_w32(bar, b + RING_EL_SQ_LO_OFF + 8, 0);
-    mmio_w32(bar, b + RING_EL_SQ_HI_OFF + 8, 0);
+    // Clear ELSQ slots 1..7 so hardware never sees stale descriptors
+    for slot in 1..8u32 {
+        mmio_w32(bar, b + RING_EL_SQ_LO_OFF + slot * 8, 0);
+        mmio_w32(bar, b + RING_EL_SQ_HI_OFF + slot * 8, 0);
+    }
     let _ = mmio_r32(bar, b + RING_EL_SQ_HI_OFF);
     fence(Ordering::SeqCst);
     mmio_w32(bar, b + RING_EL_CTRL_OFF, 1);
@@ -1036,13 +1078,20 @@ impl BcsEngine {
         let mut pos = self.tail as usize / 4;
         let mut head = self.tail;
         unsafe {
-            if pos + cmd.len() + 10 >= 1024 {
+            if pos + cmd.len() + 12 >= 1024 {
                 pos = 0;
                 head = 0;
             }
-            // Invalidate translations before BLT. Post-sync qword store to GGTT after draining writes.
+            // Invalidate translations before BLT with required Post-Sync Store DW (bit 14).
             for packet in [
-                &[(0x26 << 23) | (1 << 18) | 2, 0, 0, 0][..],
+                &[
+                    (0x26 << 23) | (1 << 18) | (1 << 14) | 3,
+                    (GGTT_TEST_OUT + 72) | 4,
+                    0,
+                    0,
+                    0,
+                    0,
+                ][..],
                 cmd,
                 &[
                     (0x26 << 23) | (1 << 14) | 3,
@@ -1104,6 +1153,29 @@ impl BcsEngine {
         BCS_TO_STAT.store(((csb_ptr as u64) << 32) | (elst_now as u64), Ordering::Release);
         BCS_TO_FENCE.store(((fval as u64) << 32) | ((seq as u32) as u64).max(1), Ordering::Release);
         self.timed_out = true;
+        reset_engine(self.bar, 1 << 2);
+        let dma = self.dma;
+        if self.src_pt_used > 0 {
+            let n = self.src_pt_used.min(16384);
+            let pt = self.pt(SRC) as *mut u64;
+            let dummy = (dma + DUMMY_ZERO) | 1;
+            for k in 0..n {
+                unsafe { *pt.add(k) = dummy; }
+            }
+            clflush_range(pt as u64, n.max(4) * 8);
+            self.src_pt_used = 0;
+        }
+        if self.dst_pt_used > 0 {
+            let n = self.dst_pt_used.min(16384);
+            let pt = self.pt(DST) as *mut u64;
+            let dummy = (dma + DUMMY_SINK) | 3;
+            for k in 0..n {
+                unsafe { *pt.add(k) = dummy; }
+            }
+            clflush_range(pt as u64, n.max(4) * 8);
+            self.dst_pt_used = 0;
+        }
+        GOP_READY.store(false, Ordering::Release);
         BCS_COPY_READY.store(false, Ordering::Release);
         BCS_FILL_READY.store(false, Ordering::Release);
         false
@@ -1311,6 +1383,9 @@ fn test_rcs(bar: u64, dma: u64) -> bool {
         core::hint::spin_loop();
     }
     RCS_OUT.store(value as u64, Ordering::Release);
+    if !retired {
+        reset_engine(bar, 1 << 1);
+    }
     let _ = writeln!(
         SerialPort,
         "[intel-xe]   RCS0 Execlist test: out={:#010x} (expect 0x3d00130f) HEAD={:#x} TAIL={:#x} ELST={:#x}",
@@ -1410,6 +1485,25 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     let fill_px0 = read_px0(0);
     let fill_h = mmio_r32(bar, REG_BCS0_BASE + RING_HEAD_OFF);
     let fill = fill_sub && verify(0, 0x0011cc55) && (!copy || verify(16384, 0x0022aa77));
+
+    if fast && fill && !e.timed_out {
+        let mut csb12_ok = true;
+        for k in 0..12u32 {
+            let expect = 0x7000_0000 | k;
+            if !e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT + 16, 0, expect]) {
+                csb12_ok = false;
+                break;
+            }
+            clflush_range(dma + 0x120010, 64);
+            let got = unsafe { core::ptr::read_volatile((dma + 0x120010) as *const u32) };
+            if got != expect {
+                csb12_ok = false;
+                break;
+            }
+        }
+        let csb_ptr = mmio_r32(bar, REG_BCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF);
+        let _ = writeln!(SerialPort, "[intel-xe]   BCS0 csb12=(ok={}, ptr={:#x})", csb12_ok, csb_ptr);
+    }
 
     RESULTS.store(fill as u64 | ((copy as u64) << 1), Ordering::Release);
     let mut gop_draw_ok = false;
@@ -1645,7 +1739,11 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
     let ip_minor = (gmd_id >> 14) & 0xFF;
     let ip_rev = gmd_id & 0x3F;
 
-    let fw_gt = forcewake_acquire_any(bar0, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT);
+    let fw_gt = if ip_major >= 20 {
+        forcewake_acquire_any(bar0, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT_MTL)
+    } else {
+        forcewake_acquire_any(bar0, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT)
+    };
     let fw_render = forcewake_acquire_any(bar0, REG_FORCEWAKE_RENDER, REG_FORCEWAKE_ACK_RENDER, REG_FORCEWAKE_ACK_RENDER);
 
     let lnl = dev_id == 0x64a0 && gmd_id == 0x05010004 && fw_gt && fw_render;
@@ -1702,6 +1800,7 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
             "[intel-xe]   IP major {} < 20 (non-Xe2); stopping at read-only probe",
             ip_major
         );
+        forcewake_release(bar0);
         return true;
     }
 
@@ -1715,12 +1814,14 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
             "[intel-xe]   GuC firmware or DMA arena not loaded (fw={:#x}/{} dma={:#x}/{}); skipping GuC boot",
             fw_phys, fw_len, dma_phys, dma_size
         );
+        forcewake_release(bar0);
         return true;
     }
 
     let fw_slice = unsafe { core::slice::from_raw_parts(fw_phys as *const u8, fw_len) };
     let Some(css) = parse_guc_css(fw_slice) else {
         let _ = writeln!(com, "[intel-xe]   GuC CSS header parse failed (len={})", fw_len);
+        forcewake_release(bar0);
         return true;
     };
     let _ = writeln!(
@@ -1760,7 +1861,10 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
         );
     }
     let copy_len = css.css_header_size + css.ucode_size;
-    if copy_len > (GGTT_RSA_BASE - GGTT_FW_BASE) as usize { return false; }
+    if copy_len > (GGTT_RSA_BASE - GGTT_FW_BASE) as usize {
+        forcewake_release(bar0);
+        return false;
+    }
     clflush_range(fw_phys, copy_len);
     clflush_range(rsa_phys, 4096);
     clflush_range(log_phys, 64 * 1024);
@@ -1894,113 +1998,15 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
             }
         }
 
-        // 10b. Map H2G/G2H CTB descriptors & 4 KiB circular buffers into safe high GGTT
-        let ctb_phys = dma_phys + 0x40000; // 4 pages (16 KiB) inside 4 MiB DMA arena
-        unsafe {
-            core::ptr::write_bytes(ctb_phys as *mut u8, 0, 16 * 1024);
-        }
-        clflush_range(ctb_phys, 16 * 1024);
-        ggtt_map_range(bar0, GGTT_H2G_DESC, ctb_phys, 4096);
-        ggtt_map_range(bar0, GGTT_H2G_BUFF, ctb_phys + 4096, 4096);
-        ggtt_map_range(bar0, GGTT_G2H_DESC, ctb_phys + 8192, 4096);
-        ggtt_map_range(bar0, GGTT_G2H_BUFF, ctb_phys + 12288, 4096);
-
-        // Register G2H & H2G CTBs using GuC v70 5-dword ABI:
-        //   [hdr(0x4505, 0), type, desc_addr, buff_addr, size]
-        // (with fallback to [hdr(0x4505, 0), desc_addr, buff_addr, size, type] if needed)
-        let mut mode_used = 1u32;
-        let mut g2h_resp = guc_mmio_send(
-            bar0,
-            &[
-                hxg_req_hdr(GUC_ACTION_REGISTER_CTB, 0),
-                GUC_CTB_TYPE_GUC2HOST,
-                GGTT_G2H_DESC,
-                GGTT_G2H_BUFF,
-                CTB_RING_SIZE,
-            ],
-        );
-        let mut h2g_resp = if hxg_is_success(g2h_resp) {
-            guc_mmio_send(
-                bar0,
-                &[
-                    hxg_req_hdr(GUC_ACTION_REGISTER_CTB, 0),
-                    GUC_CTB_TYPE_HOST2GUC,
-                    GGTT_H2G_DESC,
-                    GGTT_H2G_BUFF,
-                    CTB_RING_SIZE,
-                ],
-            )
-        } else {
-            mode_used = 2;
-            g2h_resp = guc_mmio_send(
-                bar0,
-                &[
-                    hxg_req_hdr(GUC_ACTION_REGISTER_CTB, 0),
-                    GGTT_G2H_DESC,
-                    GGTT_G2H_BUFF,
-                    CTB_RING_SIZE,
-                    GUC_CTB_TYPE_GUC2HOST,
-                ],
-            );
-            guc_mmio_send(
-                bar0,
-                &[
-                    hxg_req_hdr(GUC_ACTION_REGISTER_CTB, 0),
-                    GGTT_H2G_DESC,
-                    GGTT_H2G_BUFF,
-                    CTB_RING_SIZE,
-                    GUC_CTB_TYPE_HOST2GUC,
-                ],
-            )
-        };
-        let ctrl_resp;
-        if !hxg_is_success(g2h_resp) || !hxg_is_success(h2g_resp) {
-            // Try CONTROL_CTB(ENABLE) first, then 4-dword REGISTER_CTB
-            mode_used = 3;
-            ctrl_resp = guc_mmio_send(
-                bar0,
-                &[hxg_req_hdr(GUC_ACTION_CONTROL_CTB, 0), GUC_CTB_CONTROL_ENABLE],
-            );
-            g2h_resp = guc_mmio_send(
-                bar0,
-                &[
-                    hxg_req_hdr(GUC_ACTION_REGISTER_CTB, GUC_CTB_TYPE_GUC2HOST),
-                    GGTT_G2H_DESC,
-                    GGTT_G2H_BUFF,
-                    CTB_RING_SIZE,
-                ],
-            );
-            h2g_resp = guc_mmio_send(
-                bar0,
-                &[
-                    hxg_req_hdr(GUC_ACTION_REGISTER_CTB, GUC_CTB_TYPE_HOST2GUC),
-                    GGTT_H2G_DESC,
-                    GGTT_H2G_BUFF,
-                    CTB_RING_SIZE,
-                ],
-            );
-        } else {
-            // Enable CTB communication after successful registration
-            ctrl_resp = guc_mmio_send(
-                bar0,
-                &[hxg_req_hdr(GUC_ACTION_CONTROL_CTB, 0), GUC_CTB_CONTROL_ENABLE],
-            );
-        }
-        XE_HXG_CTB.store(((g2h_resp as u64) << 32) | (h2g_resp as u64), Ordering::Release);
-        XE_HXG_CTB_CTRL.store(((ctrl_resp as u64) << 32) | (mode_used as u64), Ordering::Release);
-        if hxg_is_success(g2h_resp) && hxg_is_success(h2g_resp) {
-            XE_FLAGS.fetch_or(1 << 4, Ordering::AcqRel);
-        }
+        // 10b. Skip GuC CTB registration in direct Execlist mode (avoids GuC/Execlist contention).
+        XE_HXG_CTB.store(0, Ordering::Release);
+        XE_HXG_CTB_CTRL.store(0, Ordering::Release);
         let _ = writeln!(
             com,
-            "[intel-xe]   GuC HXG: hwcfg={:#010x} (ok={}, dwords={}) CTB[m{}] g2h={:#010x} h2g={:#010x} ctrl={:#010x}",
+            "[intel-xe]   GuC HXG: hwcfg={:#010x} (ok={}, dwords={}) CTB skipped (Execlist mode)",
             hwcfg_resp,
             hxg_is_success(hwcfg_resp),
             hwcfg_resp & 0x0FFF_FFFF,
-            mode_used,
-            g2h_resp,
-            h2g_resp,
-            ctrl_resp
         );
 
         // 10c. Inspect BCS0 (0x22000) & RCS0 (0x02000) hardware engine state for Phase 2 Blitter bringup
@@ -2017,8 +2023,11 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
         if pat_ok && dma_size >= 0x400000 && dma_phys & 4095 == 0 && dma_phys <= (1u64 << 48) - 0x400000
         {
             test_bcs0_execlist(bar0, dma_phys, run_bcs_test);
+        } else {
+            forcewake_release(bar0);
         }
     } else {
+        forcewake_release(bar0);
         let _ = writeln!(
             com,
             "[intel-xe]   GuC load result: dma_done={} dma_ctrl={:#010x} GUC_STATUS={:#010x} (bootrom={:#x}{} ukernel={:#x}) WOPCM=({:#x},{:#x})",

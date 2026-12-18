@@ -3,7 +3,7 @@
 
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use crate::e1000;
 use crate::serial::SerialPort;
@@ -56,6 +56,30 @@ struct VirtioNetState {
     rx_count: u64,
 }
 
+static NET_LOCK: AtomicBool = AtomicBool::new(false);
+static NET_GIC_INTID: AtomicU32 = AtomicU32::new(66);
+static NET_ISR_STATUS: AtomicU8 = AtomicU8::new(0);
+
+struct NetGuard;
+impl NetGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while NET_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for NetGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NET_LOCK.store(false, Ordering::Release);
+    }
+}
+
 static mut VNET: VirtioNetState = VirtioNetState {
     bar0: VIRTIO_NET_DEFAULT_BAR0,
     bar0_probing: false,
@@ -85,6 +109,7 @@ pub fn bar0_range() -> Option<(u64, u64)> {
     if !is_active() {
         return None;
     }
+    let _g = NetGuard::acquire();
     let st = unsafe { &*core::ptr::addr_of!(VNET) };
     if st.bar0 == 0 {
         None
@@ -95,16 +120,24 @@ pub fn bar0_range() -> Option<(u64, u64)> {
 
 #[inline]
 pub fn set_gic_intid(intid: u32) {
+    let _g = NetGuard::acquire();
+    NET_GIC_INTID.store(intid, Ordering::Release);
     unsafe { (*core::ptr::addr_of_mut!(VNET)).gic_intid = intid; }
 }
 
 #[inline]
 pub fn gic_intid() -> u32 {
-    unsafe { (*core::ptr::addr_of!(VNET)).gic_intid }
+    NET_GIC_INTID.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_irq_asserted() -> bool {
+    NET_ISR_STATUS.load(Ordering::Acquire) != 0
 }
 
 #[inline]
 pub fn take_irq_pending() -> bool {
+    let _g = NetGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VNET) };
     if st.irq_pending {
         st.irq_pending = false;
@@ -115,6 +148,7 @@ pub fn take_irq_pending() -> bool {
 }
 
 pub fn pci_read32(reg: u8) -> u32 {
+    let _g = NetGuard::acquire();
     let st = unsafe { &*core::ptr::addr_of!(VNET) };
     match reg & !3 {
         0x00 => 0x1041_1AF4, // Modern VirtIO Network Device (vendor 0x1AF4, device 0x1041)
@@ -163,6 +197,7 @@ pub fn pci_read32(reg: u8) -> u32 {
 }
 
 pub fn pci_write32(reg: u8, val: u32) {
+    let _g = NetGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VNET) };
     match reg & !3 {
         0x04 => st.pci_cmd = (val & 0xFFFF) as u16,
@@ -194,6 +229,7 @@ fn device_features(sel: u32) -> u32 {
 }
 
 pub fn mmio_read(off: u64, size: u8) -> u64 {
+    let _g = NetGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VNET) };
     let qidx = st.queue_sel as usize;
     match off {
@@ -210,16 +246,17 @@ pub fn mmio_read(off: u64, size: u8) -> u64 {
         0x001A => 0xFFFF,
         0x001C => st.queues.get(qidx).map(|q| q.enable as u64).unwrap_or(0),
         0x001E => qidx as u64, // queue_notify_off = qidx (0 -> +0x1000, 1 -> +0x1004)
-        0x0020 => st.queues.get(qidx).map(|q| (q.desc as u32) as u64).unwrap_or(0),
+        0x0020 => st.queues.get(qidx).map(|q| if size >= 8 { q.desc } else { (q.desc as u32) as u64 }).unwrap_or(0),
         0x0024 => st.queues.get(qidx).map(|q| q.desc >> 32).unwrap_or(0),
-        0x0028 => st.queues.get(qidx).map(|q| (q.avail as u32) as u64).unwrap_or(0),
+        0x0028 => st.queues.get(qidx).map(|q| if size >= 8 { q.avail } else { (q.avail as u32) as u64 }).unwrap_or(0),
         0x002C => st.queues.get(qidx).map(|q| q.avail >> 32).unwrap_or(0),
-        0x0030 => st.queues.get(qidx).map(|q| (q.used as u32) as u64).unwrap_or(0),
+        0x0030 => st.queues.get(qidx).map(|q| if size >= 8 { q.used } else { (q.used as u32) as u64 }).unwrap_or(0),
         0x0034 => st.queues.get(qidx).map(|q| q.used >> 32).unwrap_or(0),
 
         0x2000 => {
             let v = st.isr_status as u64;
             st.isr_status = 0;
+            NET_ISR_STATUS.store(0, Ordering::Release);
             v
         }
 
@@ -242,7 +279,8 @@ pub fn mmio_read(off: u64, size: u8) -> u64 {
     }
 }
 
-pub fn mmio_write(off: u64, val: u64, _size: u8) {
+pub fn mmio_write(off: u64, val: u64, size: u8) {
+    let _g = NetGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VNET) };
     let qidx = st.queue_sel as usize;
     match off {
@@ -260,6 +298,7 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
                 st.queue_sel = 0;
                 st.queues = [QueueState::new(), QueueState::new()];
                 st.isr_status = 0;
+                NET_ISR_STATUS.store(0, Ordering::Release);
                 st.irq_pending = false;
             } else {
                 st.status = s;
@@ -290,7 +329,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0020 => {
             if let Some(q) = st.queues.get_mut(qidx) {
-                q.desc = (q.desc & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    q.desc = val;
+                } else {
+                    q.desc = (q.desc & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x0024 => {
@@ -300,7 +343,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0028 => {
             if let Some(q) = st.queues.get_mut(qidx) {
-                q.avail = (q.avail & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    q.avail = val;
+                } else {
+                    q.avail = (q.avail & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x002C => {
@@ -310,7 +357,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0030 => {
             if let Some(q) = st.queues.get_mut(qidx) {
-                q.used = (q.used & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    q.used = val;
+                } else {
+                    q.used = (q.used & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x0034 => {
@@ -323,7 +374,7 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
             if notified_q == 1 {
                 process_tx_queue(st);
             } else {
-                poll_rx();
+                let _ = poll_rx_inner(st);
             }
         }
         _ => {}
@@ -401,6 +452,7 @@ fn process_tx_queue(st: &mut VirtioNetState) {
 
     if processed {
         st.isr_status |= 1;
+        NET_ISR_STATUS.store(st.isr_status, Ordering::Release);
         st.irq_pending = true;
     }
 }
@@ -408,7 +460,12 @@ fn process_tx_queue(st: &mut VirtioNetState) {
 /// Poll bare-metal e1000 RX ring and deliver any received Ethernet frame to VirtIO-Net RX queue 0.
 /// Returns `Some(gic_intid)` if a frame was delivered and an interrupt should be raised.
 pub fn poll_rx() -> Option<u32> {
+    let _g = NetGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VNET) };
+    poll_rx_inner(st)
+}
+
+fn poll_rx_inner(st: &mut VirtioNetState) -> Option<u32> {
     if (st.status & 0x04) == 0 {
         return None;
     }
@@ -470,5 +527,6 @@ pub fn poll_rx() -> Option<u32> {
         let _ = writeln!(com, "[virtio-net] RX #{} ({}B)", st.rx_count, frame_len);
     }
     st.isr_status |= 1;
+    NET_ISR_STATUS.store(st.isr_status, Ordering::Release);
     Some(st.gic_intid)
 }

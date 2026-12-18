@@ -58,6 +58,21 @@ static ACTIVE_CPU_PTRS: [AtomicU64; crate::smp::MAX_CPUS] =
 static DELAYED_IRQ_ACTIVE_LO: AtomicU64 = AtomicU64::new(0);
 static DELAYED_IRQ_ACTIVE_HI: AtomicU64 = AtomicU64::new(0);
 static DELAYED_IRQ_TICKS: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+static CODE_CACHE_BASE: AtomicU64 = AtomicU64::new(0);
+static CODE_CACHE_END: AtomicU64 = AtomicU64::new(0);
+
+/// Record the BSP JIT code-cache VA span so `#PF`/`#GP` can verify whether `saved_rip` is JIT code.
+pub fn set_code_cache_range(base: u64, len: u64) {
+    CODE_CACHE_BASE.store(base, Ordering::Release);
+    CODE_CACHE_END.store(base.saturating_add(len), Ordering::Release);
+}
+
+#[inline]
+fn is_in_code_cache(rip: u64) -> bool {
+    let base = CODE_CACHE_BASE.load(Ordering::Acquire);
+    let end = CODE_CACHE_END.load(Ordering::Acquire);
+    (base != 0 && (base..end).contains(&rip)) || crate::smp::ap_code_cache_contains(rip)
+}
 
 /// Register the active `CpuState` pointer for the current host CPU so `#PF` can safely deliver
 /// guest ARM64 Data Aborts in SMP mode.
@@ -112,10 +127,23 @@ pub fn poll_delayed_irq() -> Option<u32> {
         let idx = mask.trailing_zeros() as usize;
         mask &= !(1u128 << idx);
         let t = DELAYED_IRQ_TICKS[idx].load(Ordering::Acquire);
-        if t <= 1 {
+        if t == 0 {
+            if idx < 64 {
+                DELAYED_IRQ_ACTIVE_LO.fetch_and(!(1u64 << idx), Ordering::AcqRel);
+            } else {
+                DELAYED_IRQ_ACTIVE_HI.fetch_and(!(1u64 << (idx - 64)), Ordering::AcqRel);
+            }
+            if DELAYED_IRQ_TICKS[idx].load(Ordering::Acquire) != 0 {
+                if idx < 64 {
+                    DELAYED_IRQ_ACTIVE_LO.fetch_or(1u64 << idx, Ordering::Release);
+                } else {
+                    DELAYED_IRQ_ACTIVE_HI.fetch_or(1u64 << (idx - 64), Ordering::Release);
+                }
+            }
+        } else if t == 1 {
             if fired.is_none() {
                 if DELAYED_IRQ_TICKS[idx]
-                    .compare_exchange(t, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
                     if idx < 64 {
@@ -158,22 +186,8 @@ extern "C" fn jit_data_abort_trampoline() {
 }
 
 extern "sysv64" fn rust_exception_handler(vector: u64, err_code: u64, rip: u64, cr2: u64) -> ! {
-    let mut com = SerialPort;
-    let _ = writeln!(
-        com,
-        "\n[monitor][EXC] FATAL vector={:#x} err={:#x} rip={:#x} cr2={:#x}",
-        vector, err_code, rip, cr2
-    );
-    if rip >= 0x1000 && rip < 0x1_0000_0000 {
-        let bytes = unsafe { core::slice::from_raw_parts(rip as *const u8, 16) };
-        let _ = write!(com, "[monitor][EXC] insn@rip:");
-        for b in bytes {
-            let _ = write!(com, " {:02x}", b);
-        }
-        let _ = writeln!(com);
-    }
     let active = get_active_cpu_ptr();
-    let guest_pc = if active != 0 {
+    let guest_pc = if active >= 0x1000 {
         unsafe { (*(active as *const dbt_arm64e::cpu::CpuState)).pc }
     } else {
         0
@@ -201,7 +215,21 @@ extern "sysv64" fn rust_exception_handler(vector: u64, err_code: u64, rip: u64, 
             crate::fb::draw_hud_line(s, true);
         }
     }
-    if active != 0 {
+    let mut com = SerialPort;
+    let _ = writeln!(
+        com,
+        "\n[monitor][EXC] FATAL vector={:#x} err={:#x} rip={:#x} cr2={:#x}",
+        vector, err_code, rip, cr2
+    );
+    if !(vector == 14 && rip == cr2) && ((0x1000..0x1_0000_0000).contains(&rip) || is_in_code_cache(rip)) {
+        let bytes = unsafe { core::slice::from_raw_parts(rip as *const u8, 16) };
+        let _ = write!(com, "[monitor][EXC] insn@rip:");
+        for b in bytes {
+            let _ = write!(com, " {:02x}", b);
+        }
+        let _ = writeln!(com);
+    }
+    if active >= 0x1000 {
         let cpu = unsafe { &*(active as *const dbt_arm64e::cpu::CpuState) };
         let _ = writeln!(
             com,
@@ -237,7 +265,8 @@ extern "sysv64" fn rust_page_fault_handler(
         crate::mmu::PfResult::Resolved => return 1,
         crate::mmu::PfResult::DataAbort { dfsc, is_write } => {
             let active = get_active_cpu_ptr();
-            let in_jit = active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active);
+            let rip = unsafe { *saved_rip };
+            let in_jit = active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active || is_in_code_cache(rip));
             if in_jit {
                 let cpu = unsafe { &mut *(active as *mut dbt_arm64e::cpu::CpuState) };
                 if cpu.vbar_el1 != 0 {
@@ -265,7 +294,7 @@ extern "sysv64" fn rust_page_fault_handler(
     }
     let rip = unsafe { *saved_rip };
     let active = get_active_cpu_ptr();
-    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active) {
+    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active || is_in_code_cache(rip)) {
         let cpu = unsafe { &*(active as *const dbt_arm64e::cpu::CpuState) };
         let mut com = SerialPort;
         let _ = writeln!(
@@ -365,7 +394,7 @@ extern "sysv64" fn rust_gp_handler(
 ) {
     let rip = unsafe { *saved_rip };
     let active = get_active_cpu_ptr();
-    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active) {
+    if active != 0 && (saved_rbx == active || unsafe { (*regs).rsi } == active || is_in_code_cache(rip)) {
         let r = unsafe { &mut *regs };
         let cid = crate::smp::current_cpu_id();
         let raw_rcx = r.rcx;
@@ -398,35 +427,37 @@ extern "sysv64" fn rust_gp_handler(
                 return;
             }
         }
-        // If EL0 user code dereferenced a genuinely non-canonical address (bits [55:48] != 0),
-        // deliver an architectural ARM64 EL0 Data Abort (Translation Fault L0) to XNU instead of halting!
+        // If guest code dereferenced a genuinely non-canonical address, deliver an architectural
+        // ARM64 Data Abort (Translation Fault L0) to XNU instead of halting (both EL0 & EL1).
         let cpu = unsafe { &mut *(active as *mut dbt_arm64e::cpu::CpuState) };
-        if cpu.current_el == 0 && cpu.vbar_el1 != 0 {
-            let bad_va = [r.rcx, r.rdx, r.r8, r.r9, r.rax]
-                .into_iter()
-                .find(|&v| {
-                    let top = v >> 47;
-                    top != 0 && top != 0x1_FFFF
-                })
-                .unwrap_or(r.rcx);
-            let mut com = SerialPort;
-            let _ = writeln!(
-                com,
-                "[#GP->EL0-DA] PC={:#x} FAR={:#x} rip={:#x} TTBR0={:#x}",
-                cpu.pc, bad_va, rip, cpu.ttbr0_el1
-            );
-            cpu.far_el1 = bad_va;
-            cpu.elr_el1 = cpu.pc;
-            cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
-                | (cpu.daif & 0x3C0)
-                | (cpu.pan & (1 << 22));
-            cpu.esr_el1 = (0x24u64 << 26) | (1u64 << 25) | 0x04;
-            cpu.excl_addr = 0;
-            cpu.exit_arg = bad_va;
-            unsafe {
-                *saved_rip = jit_data_abort_trampoline as *const () as u64;
+        if cpu.vbar_el1 != 0 {
+            if let Some(bad_va) = [r.rcx, r.rdx, r.r8, r.r9, r.rax].into_iter().find(|&v| {
+                let top = v >> 47;
+                top != 0 && top != 0x1_FFFF
+            }) {
+                let from_el0 = cpu.current_el == 0;
+                let mut com = SerialPort;
+                let _ = writeln!(
+                    com,
+                    "[#GP->{}-DA] PC={:#x} FAR={:#x} rip={:#x} TTBR0={:#x}",
+                    if from_el0 { "EL0" } else { "EL1" },
+                    cpu.pc, bad_va, rip, cpu.ttbr0_el1
+                );
+                cpu.far_el1 = bad_va;
+                cpu.elr_el1 = cpu.pc;
+                cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                    | (cpu.daif & 0x3C0)
+                    | (cpu.pan & (1 << 22))
+                    | if from_el0 { 0x0 } else { 0x4 | (cpu.sp_sel & 1) };
+                let ec = if from_el0 { 0x24u64 } else { 0x25u64 };
+                cpu.esr_el1 = (ec << 26) | (1u64 << 25) | 0x04;
+                cpu.excl_addr = 0;
+                cpu.exit_arg = bad_va;
+                unsafe {
+                    *saved_rip = jit_data_abort_trampoline as *const () as u64;
+                }
+                return;
             }
-            return;
         }
         let mut com = SerialPort;
         let _ = writeln!(

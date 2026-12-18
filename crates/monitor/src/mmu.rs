@@ -4,7 +4,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use mmu_shadow::{
     DynFrameAlloc, FrameAllocator, GUEST_PAGE_SIZE, HOST_PAGE_SIZE, PageTable, ShadowSpace,
-    walk_arm64_16k,
+    walk_arm64_16k, walk_arm64_16k_with_dfsc,
 };
 use crate::cpuid::HostCpuFeatures;
 use crate::serial::SerialPort;
@@ -19,10 +19,18 @@ struct InvpcidDesc {
     addr: u64,
 }
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const SMP_MMU_CPUS: usize = 2;
 const USER_SLOTS: usize = 32;
+
+static AES_INT_STATUS: AtomicU32 = AtomicU32::new(0);
+static AES_FLAG_CMD: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn aes_is_irq_asserted() -> bool {
+    AES_INT_STATUS.load(Ordering::Acquire) != 0
+}
 
 struct UserAsidSlot {
     ttbr0: u64,
@@ -97,11 +105,54 @@ impl LiveMmuState {
 static UEFI_PML4_GLOBAL: AtomicU64 = AtomicU64::new(0);
 static SAVED_LOW_TABLES_BASE: AtomicU64 = AtomicU64::new(0);
 static MONITOR_IMG_BASE: AtomicU64 = AtomicU64::new(0);
+static MONITOR_IMG_SIZE: AtomicU64 = AtomicU64::new(0x0600_0000);
 static MONITOR_BSP_STACK: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_monitor_image_range(base: u64, size: u64) {
+    if base != 0 && size != 0 {
+        MONITOR_IMG_BASE.store(base, Ordering::Release);
+        MONITOR_IMG_SIZE.store(size, Ordering::Release);
+    }
+}
 static mut SAVED_UEFI_PML4: PageTable = PageTable::empty();
 static mut SAVED_UEFI_PDPT0: PageTable = PageTable::empty();
 static mut SAVED_UEFI_PD_LOW4: [PageTable; 4] = [const { PageTable::empty() }; 4];
+static mut SAVED_UEFI_PT0: PageTable = PageTable::empty();
 static mut SAVED_UEFI_HIGH_PDPT: [PageTable; 4] = [const { PageTable::empty() }; 4];
+
+#[inline]
+const fn small_to_large_cache(pte: u64) -> u64 {
+    (pte & 0x18) | (((pte >> 7) & 1) << 12)
+}
+
+#[inline]
+const fn large_to_small_cache(pte: u64) -> u64 {
+    (pte & 0x18) | (((pte >> 12) & 1) << 7)
+}
+
+#[inline]
+const fn merge_large_cache(a: u64, b: u64) -> u64 {
+    if (a & 0x10) != 0 {
+        a
+    } else if (b & 0x10) != 0 {
+        b
+    } else if a != 0 {
+        a
+    } else {
+        b
+    }
+}
+
+unsafe fn scan_pt_large_cache(src_pt: *const PageTable) -> u64 {
+    let mut cache_bits = 0u64;
+    for k in 0..512usize {
+        let e = unsafe { (*src_pt).entries[k] };
+        if (e & 1) != 0 {
+            cache_bits = merge_large_cache(cache_bits, small_to_large_cache(e));
+        }
+    }
+    cache_bits
+}
 
 /// Snapshot UEFI's identity-map hierarchy into self-contained `< 2 GiB` tables before SMP/MMU
 /// transitions. Eliminates all pointers into UEFI's top-of-RAM page tables (`>= 15 GiB` / `>= 31 GiB`)
@@ -114,10 +165,12 @@ pub fn snapshot_uefi_tables() {
         }
         let cur_rsp: u64;
         asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
-        let fn_addr = snapshot_uefi_tables as *const () as u64;
-        let bss_addr = core::ptr::addr_of!(LIVE_MMUS) as u64;
-        let img_lo = fn_addr.min(bss_addr).saturating_sub(0x0100_0000);
-        MONITOR_IMG_BASE.store(img_lo, Ordering::Release);
+        if MONITOR_IMG_BASE.load(Ordering::Acquire) == 0 {
+            let fn_addr = snapshot_uefi_tables as *const () as u64;
+            let bss_addr = core::ptr::addr_of!(LIVE_MMUS) as u64;
+            let img_lo = fn_addr.min(bss_addr) & !0x001F_FFFF;
+            MONITOR_IMG_BASE.store(img_lo, Ordering::Release);
+        }
         MONITOR_BSP_STACK.store(cur_rsp.saturating_sub(0x0080_0000), Ordering::Release);
 
         let raw_cr3 = read_cr3() & !0xFFF;
@@ -126,10 +179,11 @@ pub fn snapshot_uefi_tables() {
         }
         let src_pml4 = raw_cr3 as *const PageTable;
         let low_base = SAVED_LOW_TABLES_BASE.load(Ordering::Acquire);
-        let (dst_pml4, dst_pdpt0, dst_pd_low, dst_hi_pdpt): (
+        let (dst_pml4, dst_pdpt0, dst_pd_low, dst_pt0, dst_hi_pdpt): (
             &mut PageTable,
             &mut PageTable,
             &mut [PageTable; 4],
+            &mut PageTable,
             &mut [PageTable],
         ) = if low_base != 0 {
             let p = low_base as *mut PageTable;
@@ -137,13 +191,15 @@ pub fn snapshot_uefi_tables() {
                 &mut *p,
                 &mut *p.add(1),
                 &mut *(p.add(2) as *mut [PageTable; 4]),
-                core::slice::from_raw_parts_mut(p.add(6), 256),
+                &mut *p.add(6),
+                core::slice::from_raw_parts_mut(p.add(7), 256),
             )
         } else {
             (
                 &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PML4),
                 &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PDPT0),
                 &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PD_LOW4),
+                &mut *core::ptr::addr_of_mut!(SAVED_UEFI_PT0),
                 core::slice::from_raw_parts_mut(
                     core::ptr::addr_of_mut!(SAVED_UEFI_HIGH_PDPT) as *mut PageTable,
                     4,
@@ -153,8 +209,10 @@ pub fn snapshot_uefi_tables() {
 
         *dst_pml4 = PageTable::empty();
         *dst_pdpt0 = PageTable::empty();
+        *dst_pt0 = PageTable::empty();
 
-        // 1. Snapshot 0..4 GiB using self-contained 2 MiB PS=1 leaves (preserving UEFI cache flags)
+        // 1. Snapshot 0..4 GiB: first 2 MiB as 4 KiB pages (page 0 unmapped as null guard,
+        //    0x8000 AP trampoline Present+RW+Exec), remainder as 2 MiB PS=1 leaves preserving cache/PAT.
         let p0 = (*src_pml4).entries[0];
         let src_pdpt0 = if (p0 & 1) != 0 {
             (p0 & 0x000F_FFFF_FFFF_F000) as *const PageTable
@@ -170,12 +228,31 @@ pub fn snapshot_uefi_tables() {
                 for j in 0..512usize {
                     let pde = (*src_pd).entries[j];
                     let phys_2m = ((g as u64) << 30) | ((j as u64) << 21);
+                    if g == 0 && j == 0 {
+                        dst_pt0.entries[0] = 0; // Unmap null page 0x0..0x1000
+                        if (pde & 1) != 0 && (pde & 0x80) == 0 {
+                            let src_pt = (pde & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                            for k in 1..512usize {
+                                let pe = (*src_pt).entries[k];
+                                let cache_4k = if (pe & 1) != 0 { pe & 0x98 } else { 0 };
+                                dst_pt0.entries[k] = ((k as u64) << 12) | cache_4k | 0x03;
+                            }
+                        } else {
+                            let cache_4k = if (pde & 1) != 0 { large_to_small_cache(pde) } else { 0 };
+                            for k in 1..512usize {
+                                dst_pt0.entries[k] = ((k as u64) << 12) | cache_4k | 0x03;
+                            }
+                        }
+                        let pt0_addr = dst_pt0 as *const PageTable as u64;
+                        dst_pd_low[0].entries[0] = (pt0_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
+                        continue;
+                    }
                     if (pde & 1) != 0 {
                         let cache_bits = if (pde & 0x80) != 0 {
-                            pde & 0x18
+                            pde & 0x1018
                         } else {
                             let src_pt = (pde & 0x000F_FFFF_FFFF_F000) as *const PageTable;
-                            (*src_pt).entries[0] & 0x18
+                            scan_pt_large_cache(src_pt)
                         };
                         dst_pd_low[g].entries[j] = phys_2m | cache_bits | 0x83;
                     } else {
@@ -184,37 +261,65 @@ pub fn snapshot_uefi_tables() {
                     }
                 }
             } else {
-                let cache_bits = if (pdpte & 1) != 0 { pdpte & 0x18 } else { 0 };
+                let cache_bits = if (pdpte & 1) != 0 {
+                    pdpte & 0x1018
+                } else if g == 3 {
+                    0x10
+                } else {
+                    0
+                };
                 for j in 0..512usize {
                     let phys_2m = ((g as u64) << 30) | ((j as u64) << 21);
-                    dst_pd_low[g].entries[j] = phys_2m | cache_bits | 0x83;
+                    if g == 0 && j == 0 {
+                        dst_pt0.entries[0] = 0;
+                        let cache_4k = large_to_small_cache(cache_bits);
+                        for k in 1..512usize {
+                            dst_pt0.entries[k] = ((k as u64) << 12) | cache_4k | 0x03;
+                        }
+                        let pt0_addr = dst_pt0 as *const PageTable as u64;
+                        dst_pd_low[0].entries[0] = (pt0_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
+                    } else {
+                        dst_pd_low[g].entries[j] = phys_2m | cache_bits | 0x83;
+                    }
                 }
             }
             let pd_addr = &dst_pd_low[g] as *const PageTable as u64;
             dst_pdpt0.entries[g] = (pd_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
         }
 
-        // 2. Snapshot 4..512 GiB using self-contained 1 GiB PS=1 leaves (zero pointers to top-of-RAM!)
-        for i in 4..512usize {
-            let phys_1g = (i as u64) << 30;
-            let mut cache_bits = 0u64;
-            if !src_pdpt0.is_null() {
+        // 2. Snapshot PRESENT 4..512 GiB slots only (leave unbacked holes empty = 0).
+        if !src_pdpt0.is_null() {
+            for i in 4..512usize {
                 let e = (*src_pdpt0).entries[i];
-                if (e & 1) != 0 {
-                    cache_bits = if (e & 0x80) != 0 {
-                        e & 0x18
-                    } else {
-                        let pd = (e & 0x000F_FFFF_FFFF_F000) as *const PageTable;
-                        (*pd).entries[0] & 0x18
-                    };
+                if (e & 1) == 0 {
+                    continue;
                 }
+                let phys_1g = (i as u64) << 30;
+                let cache_bits = if (e & 0x80) != 0 {
+                    e & 0x1018
+                } else {
+                    let pd = (e & 0x000F_FFFF_FFFF_F000) as *const PageTable;
+                    let mut c = 0u64;
+                    for j in 0..512usize {
+                        let pde = (*pd).entries[j];
+                        if (pde & 1) != 0 {
+                            let entry_c = if (pde & 0x80) != 0 {
+                                pde & 0x1018
+                            } else {
+                                scan_pt_large_cache((pde & 0x000F_FFFF_FFFF_F000) as *const PageTable)
+                            };
+                            c = merge_large_cache(c, entry_c);
+                        }
+                    }
+                    c
+                };
+                dst_pdpt0.entries[i] = phys_1g | cache_bits | 0x83;
             }
-            dst_pdpt0.entries[i] = phys_1g | cache_bits | 0x83;
         }
         let pdpt0_addr = dst_pdpt0 as *const PageTable as u64;
         dst_pml4.entries[0] = (pdpt0_addr & 0x000F_FFFF_FFFF_F000) | 0x07;
 
-        // 3. Snapshot up to 4 high 64-bit MMIO/RAM PML4 slots (e.g. PCIe 64-bit BARs >= 512 GiB)
+        // 3. Snapshot high 64-bit MMIO/RAM PML4 slots (e.g. PCIe 64-bit BARs >= 512 GiB)
         let mut hi_used = 0usize;
         for i in 1..256usize {
             let pml4e = (*src_pml4).entries[i];
@@ -225,7 +330,7 @@ pub fn snapshot_uefi_tables() {
                     let e = (*src_pdpt).entries[g];
                     if (e & 1) != 0 {
                         let phys_1g = ((i as u64) << 39) | ((g as u64) << 30);
-                        let cache_bits = if (e & 0x80) != 0 { e & 0x18 } else { 0x10 };
+                        let cache_bits = if (e & 0x80) != 0 { e & 0x1018 } else { 0x10 };
                         dst_hi_pdpt[hi_used].entries[g] = phys_1g | cache_bits | 0x83;
                     }
                 }
@@ -279,12 +384,12 @@ pub fn init_shadow_pool(base_phys: u64, total_pages: usize) {
         let mmus = &mut *core::ptr::addr_of_mut!(LIVE_MMUS);
         let mut cursor = base_phys as *mut PageTable;
         let mut rem = total_pages;
-        // Reserve 262 `< 2 GiB` pages (~1 MiB) at the front of the pool for `snapshot_uefi_tables()`
+        // Reserve 263 `< 2 GiB` pages at the front of the pool for `snapshot_uefi_tables()`
         // so `uefi_cr3()` is 32-bit addressable and can hold all active high 64-bit PCIe PML4 slots.
         if rem > 512 && base_phys != 0 && base_phys < 0xF000_0000 {
             SAVED_LOW_TABLES_BASE.store(cursor as u64, Ordering::Release);
-            cursor = cursor.add(262);
-            rem -= 262;
+            cursor = cursor.add(263);
+            rem -= 263;
         }
 
         let bsp_kern = 4096.min(rem / 4);
@@ -340,6 +445,8 @@ fn flush_all_user_slots(state: &mut LiveMmuState, space_pml4: *mut PageTable) {
                 }
             }
         }
+        state.user_slots[state.cur_user_slot].ttbr0 = state.ttbr0_el1;
+        state.user_slots[state.cur_user_slot].lru = state.lru_clock;
         clear_user_pml4(space_pml4, state.uefi_pml4);
         let cur_pdpt = &state.user_slots[state.cur_user_slot].user_pdpt;
         (*space_pml4).entries[0] = ((cur_pdpt as *const PageTable as u64) & 0x000F_FFFF_FFFF_F000) | 0x07;
@@ -480,6 +587,7 @@ fn clear_user_pdpt(user_pdpt: &mut PageTable) {
     let (xe_bar2, xe_bar2_sz) = crate::intel_xe::bar2_range();
     let (xe_dma, xe_dma_sz) = crate::intel_xe::dma_arena_range();
     let mon_img = MONITOR_IMG_BASE.load(Ordering::Relaxed);
+    let mon_img_sz = MONITOR_IMG_SIZE.load(Ordering::Relaxed);
     let mon_stk = MONITOR_BSP_STACK.load(Ordering::Relaxed);
 
     for i in 4..512 {
@@ -491,7 +599,7 @@ fn clear_user_pdpt(user_pdpt: &mut PageTable) {
             || range_hits_pdpt(xe_bar0, xe_bar0_sz, i)
             || range_hits_pdpt(xe_bar2, xe_bar2_sz, i)
             || range_hits_pdpt(xe_dma, xe_dma_sz, i)
-            || range_hits_pdpt(mon_img, 0x0600_0000, i)
+            || range_hits_pdpt(mon_img, mon_img_sz, i)
             || range_hits_pdpt(mon_stk, 0x0100_0000, i);
         if !keep {
             user_pdpt.entries[i] = 0;
@@ -511,6 +619,7 @@ unsafe fn clear_user_pml4(pml4: *mut PageTable, uefi_pml4: *const PageTable) {
     let (xe_bar2, xe_bar2_sz) = crate::intel_xe::bar2_range();
     let (xe_dma, xe_dma_sz) = crate::intel_xe::dma_arena_range();
     let mon_img = MONITOR_IMG_BASE.load(Ordering::Relaxed);
+    let mon_img_sz = MONITOR_IMG_SIZE.load(Ordering::Relaxed);
     let mon_stk = MONITOR_BSP_STACK.load(Ordering::Relaxed);
 
     for i in 1..256 {
@@ -523,7 +632,7 @@ unsafe fn clear_user_pml4(pml4: *mut PageTable, uefi_pml4: *const PageTable) {
                 || range_hits_pml4(xe_bar0, xe_bar0_sz, i)
                 || range_hits_pml4(xe_bar2, xe_bar2_sz, i)
                 || range_hits_pml4(xe_dma, xe_dma_sz, i)
-                || range_hits_pml4(mon_img, 0x0600_0000, i)
+                || range_hits_pml4(mon_img, mon_img_sz, i)
                 || range_hits_pml4(mon_stk, 0x0100_0000, i));
         if keep {
             unsafe { (*pml4).entries[i] = (*uefi_pml4).entries[i]; }
@@ -642,6 +751,7 @@ pub fn sync_guest_mmu(ttbr0: u64, ttbr1: u64, mair: u64, tcr: u64, enable: bool)
                         state.user_slots[lru_idx].ttbr0 = ttbr0;
                         state.user_slots[lru_idx].lru = state.lru_clock;
                         state.user_slots[lru_idx].user_alloc.reset_all();
+                        state.user_slots[lru_idx].pml4_user = [0; 255];
                         let user_asid = (ttbr0 >> 48) != 0;
                         if user_asid {
                             clear_user_pdpt(&mut state.user_slots[lru_idx].user_pdpt);
@@ -777,7 +887,7 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             let ignores_asid = matches!(op2, 3 | 7);
             let tlbi_asid = rt_val >> 48;
             let cur_asid = state.ttbr0_el1 >> 48;
-            if (page_va >> 63) == 0 && (ignores_asid || tlbi_asid != cur_asid) {
+            if (page_va >> 63) == 0 {
                 for s in 0..USER_SLOTS {
                     if s != state.cur_user_slot
                         && state.user_slots[s].ttbr0 != 0
@@ -790,6 +900,7 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                         } else {
                             state.user_slots[s].ttbr0 = 0;
                             state.user_slots[s].user_alloc.reset_all();
+                            state.user_slots[s].pml4_user = [0; 255];
                             clear_user_pdpt(&mut state.user_slots[s].user_pdpt);
                         }
                     }
@@ -887,6 +998,7 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                         } else {
                             state.user_slots[s].ttbr0 = 0;
                             state.user_slots[s].user_alloc.reset_all();
+                            state.user_slots[s].pml4_user = [0; 255];
                             clear_user_pdpt(&mut state.user_slots[s].user_pdpt);
                             if state.pcid_enabled && state.invpcid_supported {
                                 invpcid(1, (s as u16) + 1, 0);
@@ -919,6 +1031,7 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                     clear_user_pml4(space.pml4, state.uefi_pml4);
                 }
                 state.user_slots[cur_s].user_alloc.reset_all();
+                state.user_slots[cur_s].pml4_user = [0; 255];
                 if state.pcid_enabled && state.invpcid_supported {
                     invpcid(1, state.active_pcid, 0);
                 } else {
@@ -982,6 +1095,9 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
                 } else {
                     let cr3 = read_cr3() & !CR3_NOFLUSH;
                     write_cr3(cr3);
+                    let cr4 = read_cr4();
+                    write_cr4(cr4 & !CR4_PGE);
+                    write_cr4(cr4);
                 }
             }
         } else {
@@ -1001,6 +1117,9 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             } else {
                 let cr3 = read_cr3() & !CR3_NOFLUSH;
                 write_cr3(cr3);
+                let cr4 = read_cr4();
+                write_cr4(cr4 & !CR4_PGE);
+                write_cr4(cr4);
             }
         }
 
@@ -1070,6 +1189,9 @@ pub fn check_tlb_shootdown_cpu(cpu_idx: usize) -> u8 {
             } else {
                 let cr3 = read_cr3() & !CR3_NOFLUSH;
                 write_cr3(cr3);
+                let cr4 = read_cr4();
+                write_cr4(cr4 & !CR4_PGE);
+                write_cr4(cr4);
             }
         }
         if all_changed {
@@ -1177,12 +1299,15 @@ unsafe fn decode_jit_mov_info(rip: u64) -> Option<JitMovInfo> {
     let mode = (modrm >> 6) & 3;
     let reg = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
     let rm = modrm & 7;
+    let mut sib_no_base = false;
     if mode != 3 && rm == 4 {
+        let sib = unsafe { *p.add(i) };
         i += 1; // SIB
+        sib_no_base = mode == 0 && (sib & 7) == 5;
     }
     match mode {
         0 => {
-            if rm == 5 {
+            if rm == 5 || sib_no_base {
                 i += 4;
             }
         }
@@ -1220,6 +1345,9 @@ pub fn handle_page_fault(
     saved_rip: *mut u64,
 ) -> PfResult {
     unsafe {
+        if (err_code & 0x18) != 0 {
+            return PfResult::Fatal;
+        }
         let state = cur_mmu();
         if !state.enabled {
             return PfResult::Fatal;
@@ -1235,25 +1363,16 @@ pub fn handle_page_fault(
         };
         let is_write = (err_code & 2) != 0;
 
-        let Some(leaf) = walk_arm64_16k(ttbr, cr2, state.mair_el1, state.tcr_el1, |phys| {
-            core::ptr::read_unaligned(phys as *const u64)
-        }) else {
-            let root = ttbr & 0x0000_FFFF_FFFF_C000;
-            let l1_idx = (cr2 >> 36) & 0x7FF;
-            let l1_d = if root != 0 { core::ptr::read_unaligned((root + l1_idx * 8) as *const u64) } else { 0 };
-            let dfsc = if (l1_d & 3) != 3 {
-                0x05u8 // Translation fault, level 1
-            } else {
-                let l2_base = l1_d & 0x0000_FFFF_FFFF_C000;
-                let l2_idx = (cr2 >> 25) & 0x7FF;
-                let l2_d = core::ptr::read_unaligned((l2_base + l2_idx * 8) as *const u64);
-                if (l2_d & 3) != 3 {
-                    0x06u8 // Translation fault, level 2
-                } else {
-                    0x07u8 // Translation fault, level 3
-                }
-            };
-            return PfResult::DataAbort { dfsc, is_write };
+        let leaf = match walk_arm64_16k_with_dfsc(
+            ttbr,
+            cr2,
+            state.mair_el1,
+            state.tcr_el1,
+            |phys| core::ptr::read_unaligned(phys as *const u64),
+            |pa| crate::valid_guest_range(pa, 8),
+        ) {
+            Ok(l) => l,
+            Err(dfsc) => return PfResult::DataAbort { dfsc, is_write },
         };
 
         let full_phys = leaf.phys_addr + (cr2 & (GUEST_PAGE_SIZE - 1));
@@ -1318,35 +1437,37 @@ pub fn handle_page_fault(
                     let word_idx = ((off - 0x0100) / 4) as u32;
                     let mask = *reg_slot as u32;
                     if word_idx >= 1 && mask != 0 {
-                        let bit = mask.trailing_zeros();
-                        let intid = word_idx * 32 + bit;
-                        if (32..128).contains(&intid) {
-                            static mut GIC_SPI_LOG_MASK_LO: u32 = 0;
-                            static mut GIC_SPI_LOG_MASK: u64 = 0;
-                            if intid == 65 {
-                                crate::virtio_blk::set_gic_intid(intid);
-                            } else if intid == 66 {
-                                crate::virtio_net::set_gic_intid(intid);
-                            } else if intid == 67 {
-                                crate::virtio_input::set_gic_intid(intid);
-                            } else if intid == 68 {
-                                crate::virtio_input::set_mouse_gic_intid(intid);
-                            } else if intid == 49 || intid == 81 {
-                                crate::pv_gpu::set_gic_intid(intid);
-                            }
-                            if intid < 64 {
-                                let bit_m = 1u32 << (intid - 32);
-                                if (GIC_SPI_LOG_MASK_LO & bit_m) == 0 {
-                                    GIC_SPI_LOG_MASK_LO |= bit_m;
-                                    let mut com = SerialPort;
-                                    let _ = writeln!(com, "[gic] Enabled SPI INTID={}", intid);
+                        static GIC_SPI_LOG_MASK_LO: AtomicU32 = AtomicU32::new(0);
+                        static GIC_SPI_LOG_MASK: AtomicU64 = AtomicU64::new(0);
+                        let mut rem = mask;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros();
+                            rem &= !(1u32 << bit);
+                            let intid = word_idx * 32 + bit;
+                            if (32..128).contains(&intid) {
+                                if intid == 65 {
+                                    crate::virtio_blk::set_gic_intid(intid);
+                                } else if intid == 66 {
+                                    crate::virtio_net::set_gic_intid(intid);
+                                } else if intid == 67 {
+                                    crate::virtio_input::set_gic_intid(intid);
+                                } else if intid == 68 {
+                                    crate::virtio_input::set_mouse_gic_intid(intid);
+                                } else if intid == 49 || intid == 81 {
+                                    crate::pv_gpu::set_gic_intid(intid);
                                 }
-                            } else {
-                                let bit_m = 1u64 << (intid - 64);
-                                if (GIC_SPI_LOG_MASK & bit_m) == 0 {
-                                    GIC_SPI_LOG_MASK |= bit_m;
-                                    let mut com = SerialPort;
-                                    let _ = writeln!(com, "[gic] Enabled PCIe SPI INTID={}", intid);
+                                if intid < 64 {
+                                    let bit_m = 1u32 << (intid - 32);
+                                    if (GIC_SPI_LOG_MASK_LO.fetch_or(bit_m, Ordering::AcqRel) & bit_m) == 0 {
+                                        let mut com = SerialPort;
+                                        let _ = writeln!(com, "[gic] Enabled SPI INTID={}", intid);
+                                    }
+                                } else {
+                                    let bit_m = 1u64 << (intid - 64);
+                                    if (GIC_SPI_LOG_MASK.fetch_or(bit_m, Ordering::AcqRel) & bit_m) == 0 {
+                                        let mut com = SerialPort;
+                                        let _ = writeln!(com, "[gic] Enabled PCIe SPI INTID={}", intid);
+                                    }
                                 }
                             }
                         }
@@ -1377,6 +1498,7 @@ pub fn handle_page_fault(
                     match off {
                         0x0004 => 0x0100_043B, // GICR_IIDR
                         0x0008 => (gicr_cpu << 32) | (gicr_cpu << 8) | last_bit, // GICR_TYPER
+                        0x000C => gicr_cpu, // GICR_TYPER high 32 bits (32-bit read)
                         0x0014 => 0x0000_0000, // GICR_WAKER: ChildrenAsleep=0
                         0xFFE8 => 0x0000_0030, // GICR_PIDR2: ArchRev=3
                         _ => 0,
@@ -1444,7 +1566,7 @@ pub fn handle_page_fault(
                 if is_write {
                     crate::virtio_blk::mmio_write(off, *reg_slot, info.size);
                     if crate::virtio_blk::take_irq_pending() {
-                        crate::idt::schedule_delayed_irq(crate::virtio_blk::gic_intid(), 500);
+                        // Hardware virtio_blk IRQs are already scheduled in process_virtqueue (16 iters).
                     }
                 } else {
                     apply_mmio_read(reg_slot, crate::virtio_blk::mmio_read(off, info.size), info);
@@ -1548,8 +1670,6 @@ pub fn handle_page_fault(
         // Intercept AppleS8000AES MMIO (0x3022_0000..0x3023_4000):
         // report DPA seeded (0x3F80 at +0x0C) and complete CMD_FLAG (0x8xxx_xxxx at +0x200) via GIC SPI #50!
         if (0x3022_0000..0x3023_4000).contains(&full_phys) {
-            static mut AES_INT_STATUS: u32 = 0;
-            static mut AES_FLAG_CMD: u32 = 0;
             let rip = *saved_rip;
             let Some(info) = decode_jit_mov_info(rip) else {
                 return PfResult::Fatal;
@@ -1561,21 +1681,21 @@ pub fn handle_page_fault(
             if is_write {
                 let val = *reg_slot as u32;
                 if off == 0x0018 {
-                    AES_INT_STATUS &= !val;
+                    AES_INT_STATUS.fetch_and(!val, Ordering::AcqRel);
                 } else if off == 0x0200 && (val >> 28) == 0x8 {
                     // CMD_FLAG: latch flag code at +0x30, mark FLAG_COMMAND (bit 5 = 0x20), schedule SPI #50
-                    AES_FLAG_CMD = val & 0xFF;
+                    AES_FLAG_CMD.store(val & 0xFF, Ordering::Release);
                     if (val & (1 << 27)) != 0 {
-                        AES_INT_STATUS |= 0x20;
+                        AES_INT_STATUS.fetch_or(0x20, Ordering::AcqRel);
                         crate::idt::schedule_delayed_irq(50, 200);
                     }
                 }
             } else {
                 let raw = match off {
                     0x000C => 0x0000_3F80, // DPA_SEEDED bits for aes-version 3
-                    0x0018 => AES_INT_STATUS as u64,
+                    0x0018 => AES_INT_STATUS.load(Ordering::Acquire) as u64,
                     0x0024 => 0x0000_0002, // rAES_QUEUE_STATUS: bit 1 = FIFO_EMPTY
-                    0x0030 => AES_FLAG_CMD as u64, // rAES_BLK_FLAG_COMMAND
+                    0x0030 => AES_FLAG_CMD.load(Ordering::Acquire) as u64, // rAES_BLK_FLAG_COMMAND
                     _ => 0,
                 };
                 apply_mmio_read(reg_slot, raw, info);
@@ -1584,9 +1704,12 @@ pub fn handle_page_fault(
             return PfResult::Resolved;
         }
 
-        // Protection fault on already-present non-MMIO page -> deliver ARM64 Permission Fault (L3=0x0F)!
+        // Protection fault on already-present non-MMIO page: only fault when read-only or not a write;
+        // if guest ARM64 PTE was already promoted to writable (RO->RW), upgrade shadow PTEs in place!
         if (err_code & 1) != 0 {
-            return PfResult::DataAbort { dfsc: 0x0F, is_write };
+            if !is_write || !leaf.writable {
+                return PfResult::DataAbort { dfsc: 0x0F, is_write };
+            }
         }
 
         let page_va = cr2 & !(GUEST_PAGE_SIZE - 1);
@@ -1596,6 +1719,7 @@ pub fn handle_page_fault(
                 clear_user_pdpt(&mut state.user_slots[cur_s].user_pdpt);
                 clear_user_pml4(space.pml4, state.uefi_pml4);
                 state.user_slots[cur_s].user_alloc.reset_all();
+                state.user_slots[cur_s].pml4_user = [0; 255];
                 let cr3 = read_cr3() & !CR3_NOFLUSH;
                 write_cr3(cr3);
             }

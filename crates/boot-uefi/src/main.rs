@@ -103,6 +103,12 @@ struct LoadedImageProtocol {
     parent_handle: EfiHandle,
     system_table: *mut EfiSystemTable,
     device_handle: EfiHandle,
+    file_path: *const core::ffi::c_void,
+    reserved: *const core::ffi::c_void,
+    load_options_size: u32,
+    load_options: *const core::ffi::c_void,
+    image_base: *const core::ffi::c_void,
+    image_size: u64,
 }
 
 #[repr(C)]
@@ -285,7 +291,9 @@ unsafe fn load_esp_disk_img(
     {
         return None;
     }
-    let device_handle = unsafe { (*(loaded_img_ptr as *mut LoadedImageProtocol)).device_handle };
+    let li = unsafe { &*(loaded_img_ptr as *const LoadedImageProtocol) };
+    let device_handle = li.device_handle;
+    monitor::mmu::set_monitor_image_range(li.image_base as u64, li.image_size);
 
     let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
     if unsafe {
@@ -491,7 +499,9 @@ unsafe fn load_esp_file(
     {
         return None;
     }
-    let device_handle = unsafe { (*(loaded_img_ptr as *mut LoadedImageProtocol)).device_handle };
+    let li = unsafe { &*(loaded_img_ptr as *const LoadedImageProtocol) };
+    let device_handle = li.device_handle;
+    monitor::mmu::set_monitor_image_range(li.image_base as u64, li.image_size);
 
     let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
     if unsafe {

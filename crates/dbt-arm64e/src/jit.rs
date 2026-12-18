@@ -620,6 +620,8 @@ where
                         asm.and_rr(Reg64::Rdx, Reg64::Rcx, true);
                         asm.shl_ri(Reg64::Rdx, 6); // bit 6 = F (0x40)
                         asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::OFF_PENDING_SGI);
+                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_PENDING_SPI_HI);
+                        asm.or_rr(Reg64::Rax, Reg64::Rcx, true);
                         asm.test_rr(Reg64::Rax, Reg64::Rax, true);
                         asm.setcc_r8(0x5, Reg64::Rax); // SETNE
                         asm.movzx8_rr(Reg64::Rax, Reg64::Rax);

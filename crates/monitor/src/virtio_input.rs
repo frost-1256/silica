@@ -8,12 +8,15 @@
 use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::{read_unaligned, read_volatile, write_unaligned, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::serial::SerialPort;
 
 pub const VIRTIO_INPUT_PCI_DEV: u8 = 3;
 pub const VIRTIO_MOUSE_PCI_DEV: u8 = 4;
 const BAR0_SIZE: u32 = 0x4000; // 16 KiB MMIO window
 const QUEUE_SIZE: u16 = 64;
+const VIRTQ_DESC_F_NEXT: u16 = 0x1;
+const VIRTQ_DESC_F_WRITE: u16 = 0x2;
 
 const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -49,6 +52,7 @@ struct VirtQueueState {
     desc_addr: u64,
     avail_addr: u64,
     used_addr: u64,
+    size: u16,
     enabled: bool,
     last_avail_idx: u16,
     used_idx: u16,
@@ -60,6 +64,7 @@ impl VirtQueueState {
             desc_addr: 0,
             avail_addr: 0,
             used_addr: 0,
+            size: QUEUE_SIZE,
             enabled: false,
             last_avail_idx: 0,
             used_idx: 0,
@@ -139,11 +144,57 @@ impl VirtioInputState {
 
 static mut VINPUT: VirtioInputState = VirtioInputState::new(InputKind::Keyboard, 0x7802_0000, 67);
 static mut VMOUSE: VirtioInputState = VirtioInputState::new(InputKind::Mouse, 0x7803_0000, 68);
+static KBD_LOCK: AtomicBool = AtomicBool::new(false);
+static MOUSE_LOCK: AtomicBool = AtomicBool::new(false);
 static mut PS2_PRESENT: bool = false;
 static mut PS2_CFG_BYTE: u8 = 0;
 static mut PS2_AUX_ACK_DEF: u16 = 0xFFFF;
 static mut PS2_AUX_ACK_EN: u16 = 0xFFFF;
 static mut PS2_MOUSE_REARMED: bool = false;
+
+struct LockGuard(&'static AtomicBool);
+impl LockGuard {
+    #[inline]
+    fn acquire(lock: &'static AtomicBool) -> Self {
+        while lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self(lock)
+    }
+}
+impl Drop for LockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn with_kbd<R>(f: impl FnOnce(&mut VirtioInputState) -> R) -> R {
+    let _g = LockGuard::acquire(&KBD_LOCK);
+    unsafe { f(&mut *core::ptr::addr_of_mut!(VINPUT)) }
+}
+
+#[inline]
+fn with_mouse<R>(f: impl FnOnce(&mut VirtioInputState) -> R) -> R {
+    let _g = LockGuard::acquire(&MOUSE_LOCK);
+    unsafe { f(&mut *core::ptr::addr_of_mut!(VMOUSE)) }
+}
+
+#[inline]
+fn with_both<R>(f: impl FnOnce(&mut VirtioInputState, &mut VirtioInputState) -> R) -> R {
+    let _gk = LockGuard::acquire(&KBD_LOCK);
+    let _gm = LockGuard::acquire(&MOUSE_LOCK);
+    unsafe {
+        f(
+            &mut *core::ptr::addr_of_mut!(VINPUT),
+            &mut *core::ptr::addr_of_mut!(VMOUSE),
+        )
+    }
+}
 
 #[inline]
 unsafe fn inb(port: u16) -> u8 {
@@ -246,9 +297,7 @@ fn valid_guest_phys_range(pa: u64, len: u64) -> bool {
 
 /// Initialize the VirtIO 1.0 PCI Input Keyboard (`00:03.0`) & Mouse (`00:04.0`) bridges.
 pub fn init() {
-    unsafe {
-        let kbd = &mut *core::ptr::addr_of_mut!(VINPUT);
-        let mouse = &mut *core::ptr::addr_of_mut!(VMOUSE);
+    with_both(|kbd, mouse| unsafe {
         kbd.active = true;
         mouse.active = true;
 
@@ -319,73 +368,64 @@ pub fn init() {
             ack_def,
             ack_en
         );
-    }
+    });
 }
 
 #[inline]
 pub fn is_active() -> bool {
-    unsafe { (*core::ptr::addr_of!(VINPUT)).active }
+    with_kbd(|s| s.active)
 }
 
 #[inline]
 pub fn is_mouse_active() -> bool {
-    unsafe { (*core::ptr::addr_of!(VMOUSE)).active }
+    with_mouse(|s| s.active)
 }
 
 pub fn set_gic_intid(intid: u32) {
-    unsafe {
-        (*core::ptr::addr_of_mut!(VINPUT)).gic_intid = intid;
-    }
+    with_kbd(|s| s.gic_intid = intid);
 }
 
 pub fn gic_intid() -> u32 {
-    unsafe { (*core::ptr::addr_of!(VINPUT)).gic_intid }
+    with_kbd(|s| s.gic_intid)
 }
 
 pub fn set_mouse_gic_intid(intid: u32) {
-    unsafe {
-        (*core::ptr::addr_of_mut!(VMOUSE)).gic_intid = intid;
-    }
+    with_mouse(|s| s.gic_intid = intid);
 }
 
 pub fn mouse_gic_intid() -> u32 {
-    unsafe { (*core::ptr::addr_of!(VMOUSE)).gic_intid }
+    with_mouse(|s| s.gic_intid)
 }
 
 #[inline]
 pub fn is_irq_asserted() -> bool {
-    unsafe { (*core::ptr::addr_of!(VINPUT)).isr_status != 0 }
+    with_kbd(|s| s.isr_status != 0)
 }
 
 #[inline]
 pub fn is_mouse_irq_asserted() -> bool {
-    unsafe { (*core::ptr::addr_of!(VMOUSE)).isr_status != 0 }
+    with_mouse(|s| s.isr_status != 0)
 }
 
 /// Snapshot `(mouse_events_sent, avail_eventq_slots)` for live HUD telemetry.
 pub fn mouse_stats() -> (u64, u16) {
-    unsafe {
-        let m = &*core::ptr::addr_of!(VMOUSE);
-        (m.events_sent, avail_eventq_slots(m))
-    }
+    with_mouse(|m| unsafe { (m.events_sent, avail_eventq_slots(m)) })
 }
 
 pub fn take_irq_pending() -> bool {
-    unsafe {
-        let s = &mut *core::ptr::addr_of_mut!(VINPUT);
+    with_kbd(|s| {
         let p = s.irq_pending;
         s.irq_pending = false;
         p
-    }
+    })
 }
 
 pub fn take_mouse_irq_pending() -> bool {
-    unsafe {
-        let s = &mut *core::ptr::addr_of_mut!(VMOUSE);
+    with_mouse(|s| {
         let p = s.irq_pending;
         s.irq_pending = false;
         p
-    }
+    })
 }
 
 fn bar0_range_dev(s: &VirtioInputState) -> Option<(u64, u64)> {
@@ -400,11 +440,11 @@ fn bar0_range_dev(s: &VirtioInputState) -> Option<(u64, u64)> {
 }
 
 pub fn bar0_range() -> Option<(u64, u64)> {
-    unsafe { bar0_range_dev(&*core::ptr::addr_of!(VINPUT)) }
+    with_kbd(|s| bar0_range_dev(s))
 }
 
 pub fn mouse_bar0_range() -> Option<(u64, u64)> {
-    unsafe { bar0_range_dev(&*core::ptr::addr_of!(VMOUSE)) }
+    with_mouse(|s| bar0_range_dev(s))
 }
 
 fn pci_read32_dev(s: &VirtioInputState, reg: u8) -> u32 {
@@ -472,19 +512,19 @@ fn pci_write32_dev(s: &mut VirtioInputState, reg: u8, val: u32) {
 }
 
 pub fn pci_read32(reg: u8) -> u32 {
-    unsafe { pci_read32_dev(&*core::ptr::addr_of!(VINPUT), reg) }
+    with_kbd(|s| pci_read32_dev(s, reg))
 }
 
 pub fn pci_write32(reg: u8, val: u32) {
-    unsafe { pci_write32_dev(&mut *core::ptr::addr_of_mut!(VINPUT), reg, val) }
+    with_kbd(|s| pci_write32_dev(s, reg, val));
 }
 
 pub fn mouse_pci_read32(reg: u8) -> u32 {
-    unsafe { pci_read32_dev(&*core::ptr::addr_of!(VMOUSE), reg) }
+    with_mouse(|s| pci_read32_dev(s, reg))
 }
 
 pub fn mouse_pci_write32(reg: u8, val: u32) {
-    unsafe { pci_write32_dev(&mut *core::ptr::addr_of_mut!(VMOUSE), reg, val) }
+    with_mouse(|s| pci_write32_dev(s, reg, val));
 }
 
 /// Compute `virtio_input_config` payload (`size` + `u[0..128]`) for `(kind, cfg_select, cfg_subsel)`.
@@ -519,13 +559,7 @@ fn build_input_config(kind: InputKind, select: u8, subsel: u8) -> (u8, [u8; 128]
             u[6..8].copy_from_slice(&0x0001u16.to_le_bytes()); // Version 1
             (8, u)
         }
-        VIRTIO_INPUT_CFG_PROP_BITS => match kind {
-            InputKind::Mouse if subsel == 0 => {
-                u[0] = 0x01; // INPUT_PROP_POINTER
-                (1, u)
-            }
-            _ => (0, u),
-        },
+        VIRTIO_INPUT_CFG_PROP_BITS => (0, u),
         VIRTIO_INPUT_CFG_EV_BITS => match kind {
             InputKind::Keyboard => match subsel {
                 // EV_KEY: advertise standard keyboard keycodes 1..=127 (16 bytes)
@@ -597,15 +631,27 @@ fn mmio_read_dev(s: &mut VirtioInputState, off: u64, size: u8) -> u64 {
         0x0014 => s.device_status as u64,
         0x0015 => 0,      // config_generation
         0x0016 => s.queue_select as u64,
-        0x0018 => if valid_q { QUEUE_SIZE as u64 } else { 0 },
+        0x0018 => if valid_q { s.queues[qidx].size as u64 } else { 0 },
         0x001A => 0xFFFF, // queue_msix_vector = NO_VECTOR
         0x001C => if valid_q && s.queues[qidx].enabled { 1 } else { 0 },
         0x001E => s.queue_select as u64, // queue_notify_off
-        0x0020 => if valid_q { s.queues[qidx].desc_addr & 0xFFFF_FFFF } else { 0 },
+        0x0020 => if valid_q {
+            if size >= 8 { s.queues[qidx].desc_addr } else { s.queues[qidx].desc_addr & 0xFFFF_FFFF }
+        } else {
+            0
+        },
         0x0024 => if valid_q { s.queues[qidx].desc_addr >> 32 } else { 0 },
-        0x0028 => if valid_q { s.queues[qidx].avail_addr & 0xFFFF_FFFF } else { 0 },
+        0x0028 => if valid_q {
+            if size >= 8 { s.queues[qidx].avail_addr } else { s.queues[qidx].avail_addr & 0xFFFF_FFFF }
+        } else {
+            0
+        },
         0x002C => if valid_q { s.queues[qidx].avail_addr >> 32 } else { 0 },
-        0x0030 => if valid_q { s.queues[qidx].used_addr & 0xFFFF_FFFF } else { 0 },
+        0x0030 => if valid_q {
+            if size >= 8 { s.queues[qidx].used_addr } else { s.queues[qidx].used_addr & 0xFFFF_FFFF }
+        } else {
+            0
+        },
         0x0034 => if valid_q { s.queues[qidx].used_addr >> 32 } else { 0 },
         // ISR_CFG (+0x2000): read-and-clear
         0x2000 => {
@@ -652,6 +698,10 @@ unsafe fn mmio_write_dev(s: &mut VirtioInputState, off: u64, val: u64, size: u8)
                 s.device_status = 0;
                 s.isr_status = 0;
                 s.irq_pending = false;
+                s.cfg_select = VIRTIO_INPUT_CFG_UNSET;
+                s.cfg_subsel = 0;
+                s.queue_select = 0;
+                s.driver_features = 0;
                 s.queues = [VirtQueueState::new(), VirtQueueState::new()];
             } else {
                 let was_ok = (s.device_status & VIRTIO_STATUS_DRIVER_OK) != 0;
@@ -667,24 +717,55 @@ unsafe fn mmio_write_dev(s: &mut VirtioInputState, off: u64, val: u64, size: u8)
                         "[{}] DRIVER_OK! eventq(en={},sz={}) statusq(en={},sz={})",
                         tag,
                         u8::from(s.queues[0].enabled),
-                        QUEUE_SIZE,
+                        s.queues[0].size,
                         u8::from(s.queues[1].enabled),
-                        QUEUE_SIZE
+                        s.queues[1].size
                     );
                 }
             }
         }
         0x0016 => s.queue_select = val as u16,
-        0x001C => {
+        0x0018 => {
             if valid_q {
-                s.queues[qidx].enabled = (val & 1) != 0;
+                let sz = (val as u16).min(QUEUE_SIZE);
+                if sz > 0 && sz.is_power_of_two() {
+                    s.queues[qidx].size = sz;
+                }
             }
         }
-        0x0020 => if valid_q { s.queues[qidx].desc_addr = (s.queues[qidx].desc_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF); }
+        0x001C => {
+            if valid_q {
+                let en = (val & 1) != 0;
+                s.queues[qidx].enabled = en;
+                if en {
+                    s.queues[qidx].last_avail_idx = 0;
+                    s.queues[qidx].used_idx = 0;
+                }
+            }
+        }
+        0x0020 => if valid_q {
+            s.queues[qidx].desc_addr = if size >= 8 {
+                val
+            } else {
+                (s.queues[qidx].desc_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+            };
+        }
         0x0024 => if valid_q { s.queues[qidx].desc_addr = (s.queues[qidx].desc_addr & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32); }
-        0x0028 => if valid_q { s.queues[qidx].avail_addr = (s.queues[qidx].avail_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF); }
+        0x0028 => if valid_q {
+            s.queues[qidx].avail_addr = if size >= 8 {
+                val
+            } else {
+                (s.queues[qidx].avail_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+            };
+        }
         0x002C => if valid_q { s.queues[qidx].avail_addr = (s.queues[qidx].avail_addr & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32); }
-        0x0030 => if valid_q { s.queues[qidx].used_addr = (s.queues[qidx].used_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF); }
+        0x0030 => if valid_q {
+            s.queues[qidx].used_addr = if size >= 8 {
+                val
+            } else {
+                (s.queues[qidx].used_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+            };
+        }
         0x0034 => if valid_q { s.queues[qidx].used_addr = (s.queues[qidx].used_addr & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32); }
         // NOTIFY_CFG (+0x1000..+0x1FFF): consume statusq LED updates if queue 1 notified
         0x1000..=0x1FFF => {
@@ -708,28 +789,40 @@ unsafe fn mmio_write_dev(s: &mut VirtioInputState, off: u64, val: u64, size: u8)
 }
 
 pub fn mmio_read(off: u64, size: u8) -> u64 {
-    unsafe { mmio_read_dev(&mut *core::ptr::addr_of_mut!(VINPUT), off, size) }
+    with_kbd(|s| mmio_read_dev(s, off, size))
 }
 
 pub fn mmio_write(off: u64, val: u64, size: u8) {
-    unsafe { mmio_write_dev(&mut *core::ptr::addr_of_mut!(VINPUT), off, val, size) }
+    with_kbd(|s| unsafe { mmio_write_dev(s, off, val, size) });
 }
 
 pub fn mouse_mmio_read(off: u64, size: u8) -> u64 {
-    unsafe { mmio_read_dev(&mut *core::ptr::addr_of_mut!(VMOUSE), off, size) }
+    with_mouse(|s| mmio_read_dev(s, off, size))
 }
 
 pub fn mouse_mmio_write(off: u64, val: u64, size: u8) {
-    unsafe { mmio_write_dev(&mut *core::ptr::addr_of_mut!(VMOUSE), off, val, size) }
+    with_mouse(|s| unsafe { mmio_write_dev(s, off, val, size) });
+}
+
+#[inline]
+fn valid_qsize(q: &VirtQueueState) -> Option<u16> {
+    let qsize = q.size;
+    if q.enabled && qsize > 0 && qsize.is_power_of_two() && qsize <= QUEUE_SIZE {
+        Some(qsize)
+    } else {
+        None
+    }
 }
 
 /// Acknowledge any guest-submitted LED status events on statusq (queue 1).
 unsafe fn drain_status_queue(s: &mut VirtioInputState) {
     let q = &mut s.queues[1];
-    if !q.enabled
-        || !valid_guest_phys_range(q.desc_addr, (QUEUE_SIZE as u64) * 16)
-        || !valid_guest_phys_range(q.avail_addr, 6 + (QUEUE_SIZE as u64) * 2)
-        || !valid_guest_phys_range(q.used_addr, 6 + (QUEUE_SIZE as u64) * 8)
+    let Some(qsize) = valid_qsize(q) else {
+        return;
+    };
+    if !valid_guest_phys_range(q.desc_addr, (qsize as u64) * 16)
+        || !valid_guest_phys_range(q.avail_addr, 6 + (qsize as u64) * 2)
+        || !valid_guest_phys_range(q.used_addr, 6 + (qsize as u64) * 8)
     {
         return;
     }
@@ -737,16 +830,16 @@ unsafe fn drain_status_queue(s: &mut VirtioInputState) {
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     let mut completed = false;
     let mut steps = 0usize;
-    while q.last_avail_idx != avail_idx && steps < QUEUE_SIZE as usize {
+    while q.last_avail_idx != avail_idx && steps < qsize as usize {
         steps += 1;
-        let ring_slot = (q.last_avail_idx % QUEUE_SIZE) as u64;
+        let ring_slot = (q.last_avail_idx % qsize) as u64;
         let head = unsafe { read_volatile((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
         q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
-        if head >= QUEUE_SIZE {
+        if head >= qsize {
             continue;
         }
 
-        let used_slot = (q.used_idx % QUEUE_SIZE) as u64;
+        let used_slot = (q.used_idx % qsize) as u64;
         let used_elem = q.used_addr + 4 + used_slot * 8;
         unsafe {
             write_volatile(used_elem as *mut u32, head as u32);
@@ -767,21 +860,31 @@ unsafe fn drain_status_queue(s: &mut VirtioInputState) {
 #[inline]
 unsafe fn avail_eventq_slots(s: &VirtioInputState) -> u16 {
     let q = &s.queues[0];
-    if !q.enabled || !valid_guest_phys_range(q.avail_addr, 6 + (QUEUE_SIZE as u64) * 2) {
+    let Some(qsize) = valid_qsize(q) else {
+        return 0;
+    };
+    if !valid_guest_phys_range(q.avail_addr, 6 + (qsize as u64) * 2) {
         return 0;
     }
     let avail_idx = unsafe { read_volatile((q.avail_addr + 2) as *const u16) };
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-    avail_idx.wrapping_sub(q.last_avail_idx)
+    avail_idx.wrapping_sub(q.last_avail_idx).min(qsize)
 }
 
-/// Push a single 8-byte `virtio_input_event` into `eventq` (queue 0).
-unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u32) -> bool {
+unsafe fn push_event_with(
+    s: &mut VirtioInputState,
+    ev_type: u16,
+    code: u16,
+    value: u32,
+    valid_range: impl Fn(u64, u64) -> bool,
+) -> bool {
     let q = &mut s.queues[0];
-    if !q.enabled
-        || !valid_guest_phys_range(q.desc_addr, (QUEUE_SIZE as u64) * 16)
-        || !valid_guest_phys_range(q.avail_addr, 6 + (QUEUE_SIZE as u64) * 2)
-        || !valid_guest_phys_range(q.used_addr, 6 + (QUEUE_SIZE as u64) * 8)
+    let Some(qsize) = valid_qsize(q) else {
+        return false;
+    };
+    if !valid_range(q.desc_addr, (qsize as u64) * 16)
+        || !valid_range(q.avail_addr, 6 + (qsize as u64) * 2)
+        || !valid_range(q.used_addr, 6 + (qsize as u64) * 8)
     {
         return false;
     }
@@ -790,25 +893,47 @@ unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u
     if q.last_avail_idx == avail_idx {
         return false;
     }
-    let ring_slot = (q.last_avail_idx % QUEUE_SIZE) as u64;
+    let ring_slot = (q.last_avail_idx % qsize) as u64;
     let head = unsafe { read_volatile((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
-    if head >= QUEUE_SIZE {
+    if head >= qsize {
         return false;
     }
-    let desc_ptr = q.desc_addr + (head as u64) * 16;
-    let buf_pa = unsafe { read_unaligned(desc_ptr as *const u64) };
-    let buf_len = unsafe { read_unaligned((desc_ptr + 8) as *const u32) };
-    if buf_len < 8 || !valid_guest_phys_range(buf_pa, 8) {
+
+    // Walk up to 4 chained descriptors to find the writable 8-byte event buffer (`VIRTQ_DESC_F_WRITE`).
+    let mut cur_idx = head;
+    let mut target_pa = 0u64;
+    for hop in 0..4usize {
+        if cur_idx >= qsize {
+            return false;
+        }
+        let desc_ptr = q.desc_addr + (cur_idx as u64) * 16;
+        let buf_pa = unsafe { read_unaligned(desc_ptr as *const u64) };
+        let buf_len = unsafe { read_unaligned((desc_ptr + 8) as *const u32) };
+        let flags = unsafe { read_unaligned((desc_ptr + 12) as *const u16) };
+        let next = unsafe { read_unaligned((desc_ptr + 14) as *const u16) };
+        let is_write = (flags & VIRTQ_DESC_F_WRITE) != 0;
+        let has_next = (flags & VIRTQ_DESC_F_NEXT) != 0;
+        if buf_len >= 8 && (is_write || (hop == 0 && !has_next)) && valid_range(buf_pa, 8) {
+            target_pa = buf_pa;
+            break;
+        }
+        if !has_next {
+            break;
+        }
+        cur_idx = next;
+    }
+    if target_pa == 0 {
         return false;
     }
+
     unsafe {
-        write_unaligned(buf_pa as *mut u16, ev_type);
-        write_unaligned((buf_pa + 2) as *mut u16, code);
-        write_unaligned((buf_pa + 4) as *mut u32, value);
+        write_unaligned(target_pa as *mut u16, ev_type);
+        write_unaligned((target_pa + 2) as *mut u16, code);
+        write_unaligned((target_pa + 4) as *mut u32, value);
     }
     q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
 
-    let used_slot = (q.used_idx % QUEUE_SIZE) as u64;
+    let used_slot = (q.used_idx % qsize) as u64;
     let used_elem = q.used_addr + 4 + used_slot * 8;
     unsafe {
         write_volatile(used_elem as *mut u32, head as u32);
@@ -819,6 +944,11 @@ unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u
     unsafe { write_volatile((q.used_addr + 2) as *mut u16, q.used_idx); }
     s.events_sent += 1;
     true
+}
+
+/// Push a single 8-byte `virtio_input_event` into `eventq` (queue 0).
+unsafe fn push_event(s: &mut VirtioInputState, ev_type: u16, code: u16, value: u32) -> bool {
+    unsafe { push_event_with(s, ev_type, code, value, valid_guest_phys_range) }
 }
 
 /// Translate IBM PC AT PS/2 Set 1 scancode to Linux evdev `KEY_*` code (matches VirtIO Input spec).
@@ -855,9 +985,7 @@ fn ps2_set1_to_evdev(sc: u8, e0: bool) -> u16 {
 /// Poll bare-metal x86_64 PS/2 i8042 keyboard & mouse (`0x64`/`0x60`) and inject VirtIO Input events.
 /// Returns `(kbd_irq, mouse_irq)` GIC INTIDs that need to be asserted to macOS.
 pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
-    unsafe {
-        let kbd = &mut *core::ptr::addr_of_mut!(VINPUT);
-        let mouse = &mut *core::ptr::addr_of_mut!(VMOUSE);
+    with_both(|kbd, mouse| unsafe {
         let kbd_ready = kbd.active && (kbd.device_status & VIRTIO_STATUS_DRIVER_OK) != 0 && kbd.queues[0].enabled;
         let mouse_ready = mouse.active && (mouse.device_status & VIRTIO_STATUS_DRIVER_OK) != 0 && mouse.queues[0].enabled;
         if !PS2_PRESENT {
@@ -881,16 +1009,18 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
         let mut mouse_dx: i32 = 0;
         let mut mouse_dy: i32 = 0;
 
-        // When macOS `AppleVirtIOInputMouse` first reaches DRIVER_OK, flush any stale boot bytes
-        // and re-arm AUX data reporting (0xF4) so ThinkPad TrackPoint streaming is guaranteed live.
+        // When macOS `AppleVirtIOInputMouse` first reaches DRIVER_OK, flush stale boot bytes
+        // and only re-issue 0xF4 if init() did not already confirm ACK 0xFA.
         if mouse_ready && !PS2_MOUSE_REARMED {
             PS2_MOUSE_REARMED = true;
             mouse.mouse_idx = 0;
             i8042_flush();
-            if let Some(ack) = ps2_mouse_cmd_retry(0xF4, 3) {
-                PS2_AUX_ACK_EN = ack as u16;
+            if PS2_AUX_ACK_EN != 0xFA {
+                if let Some(ack) = ps2_mouse_cmd_retry(0xF4, 2) {
+                    PS2_AUX_ACK_EN = ack as u16;
+                }
+                i8042_flush();
             }
-            i8042_flush();
         }
         for _ in 0..32 {
             let status = inb(0x64);
@@ -1016,25 +1146,25 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
             }
         }
         (kbd_irq, mouse_irq)
-    }
+    })
 }
 
 /// Reprint a concise 1-line PS/2 TrackPoint/Keyboard init status right before GUI start.
 pub fn log_summary() {
-    unsafe {
+    with_both(|kbd, mouse| unsafe {
         let ps2 = *core::ptr::addr_of!(PS2_PRESENT);
         let cfg = *core::ptr::addr_of!(PS2_CFG_BYTE);
         let ack_def = *core::ptr::addr_of!(PS2_AUX_ACK_DEF);
         let ack_en = *core::ptr::addr_of!(PS2_AUX_ACK_EN);
-        let kbd_ok = ((*core::ptr::addr_of!(VINPUT)).device_status & VIRTIO_STATUS_DRIVER_OK) != 0;
-        let mouse_ok = ((*core::ptr::addr_of!(VMOUSE)).device_status & VIRTIO_STATUS_DRIVER_OK) != 0;
+        let kbd_ok = (kbd.device_status & VIRTIO_STATUS_DRIVER_OK) != 0;
+        let mouse_ok = (mouse.device_status & VIRTIO_STATUS_DRIVER_OK) != 0;
         let mut com = SerialPort;
         let _ = writeln!(
             com,
             "[virtio-input] SUMMARY ps2={} cfg={:#04x} aux_ack=({:#x},{:#x}) kbd_ok={} mouse_ok={}",
             ps2, cfg, ack_def, ack_en, kbd_ok, mouse_ok,
         );
-    }
+    });
 }
 
 /// Raw PS/2 event for the 3-second bare-metal GPU & TrackPoint Fast-Test Mode.
@@ -1046,11 +1176,10 @@ pub enum RawPs2Event {
 
 /// Poll raw i8042 PS/2 keyboard & TrackPoint events without requiring macOS VirtIO queues.
 pub fn poll_raw_ps2() -> Option<RawPs2Event> {
-    unsafe {
+    with_mouse(|mouse| unsafe {
         if !*core::ptr::addr_of!(PS2_PRESENT) {
             return None;
         }
-        let mouse = &mut *core::ptr::addr_of_mut!(VMOUSE);
         for _ in 0..16 {
             let status = inb(0x64);
             if status == 0xFF || (status & 1) == 0 {
@@ -1086,7 +1215,7 @@ pub fn poll_raw_ps2() -> Option<RawPs2Event> {
             }
         }
         None
-    }
+    })
 }
 
 /// Trigger an immediate x86_64 hardware reboot (CF9 PCI reset + i8042 pulse fallback).
@@ -1100,6 +1229,88 @@ pub fn hardware_reboot() -> ! {
         outb(0x64, 0xFE);
         loop {
             core::arch::asm!("cli; hlt", options(nomem, nostack));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(16))]
+    struct MockRingMem {
+        desc: [[u8; 16]; 8],
+        avail_flags_idx: [u16; 2],
+        avail_ring: [u16; 8],
+        avail_guard: [u16; 4],
+        used_flags_idx: [u16; 2],
+        used_ring: [u64; 8],
+        used_sentinel: [u64; 16],
+        bufs: [[u8; 16]; 8],
+    }
+
+    #[test]
+    fn queue_size_8_wraps_cleanly_without_oob_or_prop_bits() {
+        let mut s = VirtioInputState::new(InputKind::Mouse, 0x7803_0000, 68);
+        s.active = true;
+        assert_eq!(build_input_config(InputKind::Mouse, VIRTIO_INPUT_CFG_PROP_BITS, 0).0, 0);
+
+        let mut mem = MockRingMem {
+            desc: [[0; 16]; 8],
+            avail_flags_idx: [0, 0],
+            avail_ring: [0; 8],
+            avail_guard: [0xBEEF; 4],
+            used_flags_idx: [0, 0],
+            used_ring: [0; 8],
+            used_sentinel: [0xA5A5_5A5A_DEAD_BEEFu64; 16],
+            bufs: [[0; 16]; 8],
+        };
+        let lo = &mem as *const MockRingMem as u64;
+        let hi = lo + core::mem::size_of::<MockRingMem>() as u64;
+        let in_mem = |pa: u64, len: u64| pa >= lo && pa.saturating_add(len) <= hi;
+
+        for i in 0..8usize {
+            let bpa = mem.bufs[i].as_ptr() as u64;
+            mem.desc[i][0..8].copy_from_slice(&bpa.to_le_bytes());
+            mem.desc[i][8..12].copy_from_slice(&16u32.to_le_bytes());
+            mem.desc[i][12..14].copy_from_slice(&VIRTQ_DESC_F_WRITE.to_le_bytes());
+            mem.desc[i][14..16].copy_from_slice(&0u16.to_le_bytes());
+        }
+
+        unsafe {
+            mmio_write_dev(&mut s, 0x0016, 0, 2); // queue_select = 0
+            mmio_write_dev(&mut s, 0x0018, 8, 2); // negotiate queue_size = 8
+            assert_eq!(mmio_read_dev(&mut s, 0x0018, 2), 8);
+
+            // 64-bit address writes (size = 8)
+            mmio_write_dev(&mut s, 0x0020, mem.desc.as_ptr() as u64, 8);
+            mmio_write_dev(&mut s, 0x0028, mem.avail_flags_idx.as_ptr() as u64, 8);
+            mmio_write_dev(&mut s, 0x0030, mem.used_flags_idx.as_ptr() as u64, 8);
+            assert_eq!(mmio_read_dev(&mut s, 0x0020, 8), mem.desc.as_ptr() as u64);
+            mmio_write_dev(&mut s, 0x001C, 1, 2); // enable queue 0
+
+            // Push 20 events (2.5 full wraps of the 8-entry ring)
+            for step in 0..20u16 {
+                let slot = (step % 8) as usize;
+                mem.avail_ring[slot] = slot as u16;
+                mem.avail_flags_idx[1] = step + 1;
+                assert!(push_event_with(&mut s, EV_REL, REL_X, (step + 1) as u32, in_mem));
+                assert_eq!(mem.used_flags_idx[1], step + 1);
+                let got_type = u16::from_le_bytes([mem.bufs[slot][0], mem.bufs[slot][1]]);
+                let got_code = u16::from_le_bytes([mem.bufs[slot][2], mem.bufs[slot][3]]);
+                let got_val = u32::from_le_bytes([
+                    mem.bufs[slot][4],
+                    mem.bufs[slot][5],
+                    mem.bufs[slot][6],
+                    mem.bufs[slot][7],
+                ]);
+                assert_eq!((got_type, got_code, got_val), (EV_REL, REL_X, (step + 1) as u32));
+                assert_eq!(mem.used_ring[slot] as u32, slot as u32);
+                assert_eq!((mem.used_ring[slot] >> 32) as u32, 8);
+            }
+
+            // Sentinel immediately past used_ring[7] must be completely untouched
+            assert!(mem.used_sentinel.iter().all(|&x| x == 0xA5A5_5A5A_DEAD_BEEFu64));
         }
     }
 }

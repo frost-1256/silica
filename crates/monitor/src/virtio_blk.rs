@@ -3,7 +3,7 @@
 
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::nvme;
 use crate::serial::SerialPort;
@@ -65,6 +65,31 @@ struct VirtioBlkState {
     io_count: u64,
 }
 
+static BLK_LOCK: AtomicBool = AtomicBool::new(false);
+static BLK_IO_COUNT: AtomicU64 = AtomicU64::new(0);
+static BLK_GIC_INTID: AtomicU32 = AtomicU32::new(97);
+static BLK_ISR_STATUS: AtomicU8 = AtomicU8::new(0);
+
+struct BlkGuard;
+impl BlkGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while BLK_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for BlkGuard {
+    #[inline]
+    fn drop(&mut self) {
+        BLK_LOCK.store(false, Ordering::Release);
+    }
+}
+
 static mut VBLK: VirtioBlkState = VirtioBlkState {
     bar0: VIRTIO_BLK_DEFAULT_BAR0,
     bar0_probing: false,
@@ -88,17 +113,19 @@ static mut VBLK: VirtioBlkState = VirtioBlkState {
 
 #[inline]
 pub fn set_gic_intid(intid: u32) {
+    let _g = BlkGuard::acquire();
+    BLK_GIC_INTID.store(intid, Ordering::Release);
     unsafe { (*core::ptr::addr_of_mut!(VBLK)).gic_intid = intid; }
 }
 
 #[inline]
 pub fn gic_intid() -> u32 {
-    unsafe { (*core::ptr::addr_of!(VBLK)).gic_intid }
+    BLK_GIC_INTID.load(Ordering::Acquire)
 }
 
 #[inline]
 pub fn io_count() -> u64 {
-    unsafe { (*core::ptr::addr_of!(VBLK)).io_count }
+    BLK_IO_COUNT.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -111,6 +138,7 @@ pub fn bar0_range() -> Option<(u64, u64)> {
     if !is_active() {
         return None;
     }
+    let _g = BlkGuard::acquire();
     let st = unsafe { &*core::ptr::addr_of!(VBLK) };
     if st.bar0 == 0 {
         None
@@ -121,6 +149,7 @@ pub fn bar0_range() -> Option<(u64, u64)> {
 
 #[inline]
 pub fn take_irq_pending() -> bool {
+    let _g = BlkGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VBLK) };
     if st.irq_pending {
         st.irq_pending = false;
@@ -133,12 +162,12 @@ pub fn take_irq_pending() -> bool {
 /// Level-triggered PCI INTx assertion state (`isr_status != 0` until guest reads ISR at +0x2000).
 #[inline]
 pub fn is_irq_asserted() -> bool {
-    let st = unsafe { &*core::ptr::addr_of!(VBLK) };
-    st.isr_status != 0
+    BLK_ISR_STATUS.load(Ordering::Acquire) != 0
 }
 
 /// Build the 32-bit aligned PCI configuration space word at `reg` (0..256) for virtual `00:01.0`.
 pub fn pci_read32(reg: u8) -> u32 {
+    let _g = BlkGuard::acquire();
     let st = unsafe { &*core::ptr::addr_of!(VBLK) };
     match reg & !3 {
         0x00 => 0x1042_1AF4, // Modern VirtIO Block Device (vendor 0x1AF4, device 0x1042)
@@ -187,6 +216,7 @@ pub fn pci_read32(reg: u8) -> u32 {
 }
 
 pub fn pci_write32(reg: u8, val: u32) {
+    let _g = BlkGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VBLK) };
     match reg & !3 {
         0x04 => {
@@ -221,6 +251,7 @@ fn device_features(sel: u32) -> u32 {
 
 /// Handle a BAR0 MMIO read at `off` (0..0x4000).
 pub fn mmio_read(off: u64, size: u8) -> u64 {
+    let _g = BlkGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VBLK) };
     match off {
         // Common Config (+0x0000..+0x0100)
@@ -237,17 +268,18 @@ pub fn mmio_read(off: u64, size: u8) -> u64 {
         0x001A => 0xFFFF, // queue_msix_vector = NO_VECTOR
         0x001C => if st.queue_sel == 0 { st.queue_enable as u64 } else { 0 },
         0x001E => 0, // queue_notify_off = 0
-        0x0020 => (st.queue_desc as u32) as u64,
+        0x0020 => if size >= 8 { st.queue_desc } else { (st.queue_desc as u32) as u64 },
         0x0024 => (st.queue_desc >> 32) as u64,
-        0x0028 => (st.queue_avail as u32) as u64,
+        0x0028 => if size >= 8 { st.queue_avail } else { (st.queue_avail as u32) as u64 },
         0x002C => (st.queue_avail >> 32) as u64,
-        0x0030 => (st.queue_used as u32) as u64,
+        0x0030 => if size >= 8 { st.queue_used } else { (st.queue_used as u32) as u64 },
         0x0034 => (st.queue_used >> 32) as u64,
 
         // ISR Status (+0x2000): read-to-clear
         0x2000 => {
             let v = st.isr_status as u64;
             st.isr_status = 0;
+            BLK_ISR_STATUS.store(0, Ordering::Release);
             v
         }
 
@@ -276,7 +308,8 @@ pub fn mmio_read(off: u64, size: u8) -> u64 {
 }
 
 /// Handle a BAR0 MMIO write at `off` (0..0x4000).
-pub fn mmio_write(off: u64, val: u64, _size: u8) {
+pub fn mmio_write(off: u64, val: u64, size: u8) {
+    let _g = BlkGuard::acquire();
     let st = unsafe { &mut *core::ptr::addr_of_mut!(VBLK) };
     match off {
         0x0000 => st.dev_feat_sel = val as u32,
@@ -299,6 +332,7 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
                 st.queue_used = 0;
                 st.last_avail_idx = 0;
                 st.isr_status = 0;
+                BLK_ISR_STATUS.store(0, Ordering::Release);
                 st.irq_pending = false;
             } else {
                 st.status = s;
@@ -329,7 +363,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0020 => {
             if st.queue_sel == 0 {
-                st.queue_desc = (st.queue_desc & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    st.queue_desc = val;
+                } else {
+                    st.queue_desc = (st.queue_desc & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x0024 => {
@@ -339,7 +377,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0028 => {
             if st.queue_sel == 0 {
-                st.queue_avail = (st.queue_avail & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    st.queue_avail = val;
+                } else {
+                    st.queue_avail = (st.queue_avail & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x002C => {
@@ -349,7 +391,11 @@ pub fn mmio_write(off: u64, val: u64, _size: u8) {
         }
         0x0030 => {
             if st.queue_sel == 0 {
-                st.queue_used = (st.queue_used & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                if size >= 8 {
+                    st.queue_used = val;
+                } else {
+                    st.queue_used = (st.queue_used & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                }
             }
         }
         0x0034 => {
@@ -405,6 +451,7 @@ fn process_virtqueue(st: &mut VirtioBlkState) {
         }
         processed = true;
         st.io_count += 1;
+        BLK_IO_COUNT.store(st.io_count, Ordering::Relaxed);
         if st.io_count == 1 || (st.io_count % 2500) == 0 {
             let mut com = SerialPort;
             let _ = writeln!(com, "[virtio-blk] Completed I/O #{} (written={}B)", st.io_count, written);
@@ -413,6 +460,7 @@ fn process_virtqueue(st: &mut VirtioBlkState) {
 
     if processed {
         st.isr_status |= 1;
+        BLK_ISR_STATUS.store(st.isr_status, Ordering::Release);
         st.irq_pending = true;
         crate::idt::schedule_delayed_irq(st.gic_intid, 16);
     }
@@ -455,6 +503,13 @@ fn execute_request(desc_base: u64, qsize: usize, head: u16) -> u32 {
         count += 1;
     }
     if count == 0 || !chain_ok {
+        if count > 0 {
+            let last = chain[count - 1];
+            if (last.flags & VIRTQ_DESC_F_WRITE) != 0 && last.len >= 1 && valid_guest_range(last.addr, 1) {
+                unsafe { write_volatile(last.addr as *mut u8, VIRTIO_BLK_S_IOERR) };
+                return 1;
+            }
+        }
         return 0;
     }
 
