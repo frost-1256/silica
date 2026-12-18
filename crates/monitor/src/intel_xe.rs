@@ -475,7 +475,6 @@ struct BcsEngine {
     fence_seq: u64,
     timed_out: bool,
     initialized: bool,
-    slot: u8,
     gop: u64,
     stride: usize,
     height: usize,
@@ -489,7 +488,6 @@ static mut ENGINE: BcsEngine = BcsEngine {
     fence_seq: 0,
     timed_out: false,
     initialized: false,
-    slot: 0,
     gop: 0,
     stride: 0,
     height: 0,
@@ -633,6 +631,7 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
 }
 
 // Nonzero 10-bit software context IDs. Wrap only after retiring the previous fence.
+#[cfg(test)]
 fn context_id(seq: u64) -> u32 { ((seq - 1) % 1023 + 1) as u32 }
 
 fn xy(x: usize, y: usize) -> u32 {
@@ -1081,25 +1080,13 @@ impl BcsEngine {
             mmio_w32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF, tail);
             let _ = mmio_r32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF);
         }
-        let mut kick_fallback = false;
-        for iter in 0..2_000_000 {
+        for _ in 0..2_000_000 {
             clflush_range(out + 64, 64);
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
                 && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
                 self.tail = tail;
                 return true;
-            }
-            if !kick_fallback && iter == 50_000 {
-                // Fallback if hardware auto-idled the context: update RING_TAIL in the same LRC
-                // and re-submit the same ctx_id=1 (lite-restore) without switching contexts.
-                kick_fallback = true;
-                let reg_state = (lrc_phys + 0x1000) as *mut u32;
-                unsafe {
-                    core::ptr::write_volatile(reg_state.add(7), tail); // RING_TAIL value in LRI
-                }
-                clflush_range(lrc_phys + 0x1000, 128);
-                launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, 1, false);
             }
             core::hint::spin_loop();
         }

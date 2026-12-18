@@ -616,23 +616,13 @@ impl Rcs3dEngine {
             mmio_w32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF, tail);
             let _ = mmio_r32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF);
         }
-        let mut kick_fallback = false;
-        for iter in 0..2_000_000 {
+        for _ in 0..2_000_000 {
             clflush_range(self.dma + FENCE, 64);
             if unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } == self.seq
                 && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
                 self.tail = tail;
                 return true;
-            }
-            if !kick_fallback && iter == 50_000 {
-                kick_fallback = true;
-                let reg_state = (lrc + 0x1000) as *mut u32;
-                unsafe {
-                    core::ptr::write_volatile(reg_state.add(7), tail);
-                }
-                clflush_range(lrc + 0x1000, 128);
-                launch_ctx(self.bar, REG_RCS0_BASE, GGTT, 2, false);
             }
             core::hint::spin_loop()
         }
