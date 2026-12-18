@@ -578,8 +578,8 @@ fn draw_live_hud(el0_eret: u64, _pc: u64) {
         m_avail,
         el0_eret / 1000
     );
-    if let Some((fv, sq, hd, tl, el, fw)) = intel_xe::bcs_timeout_diag() {
-        let _ = write!(hud, " B({}/{} H={:x}/{:x} E={:x} fw={:x})", fv, sq, hd, tl, el, fw);
+    if let Some((fv, sq, hd, tl, el, csb)) = intel_xe::bcs_timeout_diag() {
+        let _ = write!(hud, " B({}/{} H={:x}/{:x} E={:x} C={:x})", fv, sq, hd, tl, el, csb);
     }
     if let Some((fv, sq, hd, tl, el, ip)) = intel_xe::xe2_3d::rcs_timeout_diag() {
         let _ = write!(hud, " R({}/{} H={:x}/{:x} E={:x} I={:x})", fv, sq, hd, tl, el, ip);

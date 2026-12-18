@@ -1017,18 +1017,21 @@ impl BcsEngine {
     }
 
     fn submit(&mut self, cmd: &[u32]) -> bool {
-        // Only one outstanding request. Pad with MI_NOOP so packets never straddle wrap.
+        // Only one outstanding request. Pad trailing ring words with MI_NOOP on wrap so
+        // the persistent execlist context can advance continuously via RING_TAIL MMIO.
         let ring = self.dma + 0x110000;
         let out = self.dma + 0x120000;
         if self.timed_out || cmd.len() > 1000 || cmd.len() % 2 != 0 { return false; }
         self.fence_seq += 1;
         let seq = self.fence_seq;
-        let mut pos = self.tail as usize / 4;
-        let mut head = self.tail;
+        let total_words = 4 + cmd.len() + 6;
+        let mut pos = (self.tail as usize / 4) & 1023;
         unsafe {
-            if pos + cmd.len() + 10 >= 1024 {
+            if pos + total_words >= 1024 {
+                for k in pos..1024 {
+                    core::ptr::write_volatile((ring as *mut u32).add(k), 0); // MI_NOOP
+                }
                 pos = 0;
-                head = 0;
             }
             // Invalidate translations before BLT. Post-sync qword store to GGTT after draining writes.
             for packet in [
@@ -1051,40 +1054,52 @@ impl BcsEngine {
                 pos += packet.len();
             }
         }
-        let tail = (pos * 4) as u32;
+        let tail = ((pos & 1023) * 4) as u32;
         clflush_range(ring, 4096);
-        // Alternate between two 32 KiB LRC slots (A/B) with unique monotonically advancing
-        // SW_CTX_ID and zero+clflush the slot before reuse so prior hardware context-save
-        // data in PPHWSP/RegState never corrupts a reloaded context.
-        let slot = self.slot;
-        self.slot ^= 1;
-        let lrc_off = (slot as u64) * 0x8000;
-        let lrc_phys = self.dma + 0x100000 + lrc_off;
-        let lrc_ggtt = GGTT_BCS_LRC + (lrc_off as u32);
-        let ctx_id = context_id(seq);
-        unsafe {
-            core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000);
+        let lrc_phys = self.dma + 0x100000;
+        let lrc_ggtt = GGTT_BCS_LRC;
+        if !self.initialized {
+            unsafe {
+                core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000);
+            }
+            write_context(
+                lrc_phys,
+                self.dma + ROOT,
+                REG_BCS0_BASE,
+                GGTT_BCS_RING,
+                self.tail,
+                tail,
+            );
+            clflush_range(lrc_phys, 0x8000);
+            self.initialized = true;
+            launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, 1, true);
+        } else {
+            // Fast path: persistent context stays loaded on BCS0; just advance RING_TAIL directly
+            // (0 context switches, 0 CSB entries consumed, 0 LRC flushes).
+            ensure_forcewake(self.bar);
+            fence(Ordering::SeqCst);
+            mmio_w32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF, tail);
+            let _ = mmio_r32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF);
         }
-        write_context(
-            lrc_phys,
-            self.dma + ROOT,
-            REG_BCS0_BASE,
-            GGTT_BCS_RING,
-            head,
-            tail,
-        );
-        clflush_range(lrc_phys, 0x8000);
-        let first_init = !self.initialized;
-        self.initialized = true;
-        launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, ctx_id, first_init);
-        for _ in 0..2_000_000 {
+        let mut kick_fallback = false;
+        for iter in 0..2_000_000 {
             clflush_range(out + 64, 64);
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
                 && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                drain_csb(self.bar, REG_BCS0_BASE);
-                self.tail = tail % 4096;
+                self.tail = tail;
                 return true;
+            }
+            if !kick_fallback && iter == 50_000 {
+                // Fallback if hardware auto-idled the context: update RING_TAIL in the same LRC
+                // and re-submit the same ctx_id=1 (lite-restore) without switching contexts.
+                kick_fallback = true;
+                let reg_state = (lrc_phys + 0x1000) as *mut u32;
+                unsafe {
+                    core::ptr::write_volatile(reg_state.add(7), tail); // RING_TAIL value in LRI
+                }
+                clflush_range(lrc_phys + 0x1000, 128);
+                launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, 1, false);
             }
             core::hint::spin_loop();
         }
@@ -1092,10 +1107,9 @@ impl BcsEngine {
         let fval = unsafe { core::ptr::read_volatile((out + 64) as *const u64) } as u32;
         let head_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF);
         let elst_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_EXECLIST_STATUS_LO);
-        let fw_ack = (mmio_r32(self.bar, REG_FORCEWAKE_ACK_GT_MTL) & 0xFFFF)
-            | ((mmio_r32(self.bar, REG_FORCEWAKE_ACK_RENDER) & 0xFFFF) << 16);
+        let csb_ptr = mmio_r32(self.bar, REG_BCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF);
         BCS_TO_RING.store(((head_now as u64) << 32) | (tail as u64), Ordering::Release);
-        BCS_TO_STAT.store(((fw_ack as u64) << 32) | (elst_now as u64), Ordering::Release);
+        BCS_TO_STAT.store(((csb_ptr as u64) << 32) | (elst_now as u64), Ordering::Release);
         BCS_TO_FENCE.store(((fval as u64) << 32) | ((seq as u32) as u64).max(1), Ordering::Release);
         self.timed_out = true;
         BCS_COPY_READY.store(false, Ordering::Release);

@@ -578,12 +578,13 @@ impl Rcs3dEngine {
         }
         self.seq += 1;
         let ring = self.dma + RING;
-        let mut start = self.tail as usize / 4;
-        let mut head = self.tail;
+        let mut start = (self.tail as usize / 4) & 1023;
         unsafe {
             if start + words.len() >= 1024 {
+                for k in start..1024 {
+                    core::ptr::write_volatile((ring as *mut u32).add(k), 0); // MI_NOOP
+                }
                 start = 0;
-                head = 0;
             }
             core::ptr::copy_nonoverlapping(
                 words.as_ptr(),
@@ -591,38 +592,47 @@ impl Rcs3dEngine {
                 words.len(),
             );
         }
-        let tail = ((start + words.len()) * 4) as u32;
-        let slot = (self.seq & 1) * SLOT as u64;
-        let lrc = self.dma + A + slot;
-        unsafe { core::ptr::write_bytes(lrc as *mut u8, 0, SLOT) }
-        write_context(
-            lrc,
-            self.dma + TABLE,
-            REG_RCS0_BASE,
-            RING_VA,
-            head,
-            tail,
-        );
-        clflush_range(lrc, SLOT);
+        let tail = (((start + words.len()) & 1023) * 4) as u32;
         clflush_range(ring, 4096);
-        let first_init = !self.initialized;
-        self.initialized = true;
-        launch_ctx(
-            self.bar,
-            REG_RCS0_BASE,
-            GGTT + slot as u32,
-            context_id(self.seq),
-            first_init,
-        );
-        for _ in 0..2_000_000 {
+        let lrc = self.dma + A;
+        if !self.initialized {
+            unsafe { core::ptr::write_bytes(lrc as *mut u8, 0, SLOT) }
+            write_context(
+                lrc,
+                self.dma + TABLE,
+                REG_RCS0_BASE,
+                RING_VA,
+                self.tail,
+                tail,
+            );
+            clflush_range(lrc, SLOT);
+            self.initialized = true;
+            // Use ctx_id=2 (distinct from test_rcs ctx_id=1) for the persistent 3D context.
+            launch_ctx(self.bar, REG_RCS0_BASE, GGTT, 2, true);
+        } else {
+            // Fast path: persistent 3D context stays active on RCS0; advance RING_TAIL directly.
+            super::ensure_forcewake(self.bar);
+            fence(Ordering::SeqCst);
+            mmio_w32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF, tail);
+            let _ = mmio_r32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF);
+        }
+        let mut kick_fallback = false;
+        for iter in 0..2_000_000 {
             clflush_range(self.dma + FENCE, 64);
             if unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } == self.seq
                 && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                drain_csb(self.bar, REG_RCS0_BASE);
-                self.tail = tail % 4096;
-
+                self.tail = tail;
                 return true;
+            }
+            if !kick_fallback && iter == 50_000 {
+                kick_fallback = true;
+                let reg_state = (lrc + 0x1000) as *mut u32;
+                unsafe {
+                    core::ptr::write_volatile(reg_state.add(7), tail);
+                }
+                clflush_range(lrc + 0x1000, 128);
+                launch_ctx(self.bar, REG_RCS0_BASE, GGTT, 2, false);
             }
             core::hint::spin_loop()
         }

@@ -81,8 +81,8 @@ fn vsync_interval(st: &PvGpuState) -> u64 {
         // True 60.0 FPS VSync interval (~16.67 ms) once desktop windows have actually appeared!
         (hz / 60).max(5_000_000)
     } else {
-        // Keep ~5 Hz while only the boot beachball spins so launchd / hidd / apps aren't starved on 1 vCPU
-        (hz / 5).max(100_000_000)
+        // ~15 Hz during initial boot bringup so WindowServer advances promptly without starving launchd
+        (hz / 15).max(20_000_000)
     }
 }
 
