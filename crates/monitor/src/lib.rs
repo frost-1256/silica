@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod acpi_arm64;
 pub mod cpuid;
 pub mod e1000;
 pub mod fb;
@@ -10,9 +11,11 @@ pub mod metal_sw;
 pub mod mmu;
 pub mod nvme;
 pub mod pci;
+pub mod pe_arm64;
 pub mod pv_gpu;
 pub mod serial;
 pub mod smp;
+pub mod uefi_arm64;
 pub mod virtio_blk;
 pub mod virtio_input;
 pub mod virtio_net;
@@ -694,6 +697,157 @@ pub fn boot_arm64_linux(
         com,
         "[dbt] Entering ARM64 Linux kernel at PC={:#x} (X0=DTB@{:#x}, MMU=OFF)",
         cpu.pc, cpu.x[0]
+    );
+    run_bsp_vcpu_loop(cpu, cache, &mut com, true)
+}
+
+/// Boot an ARM64 Windows / WinPE UEFI bootloader (`bootaa64.efi` / `bootmgfw.efi`) on bare-metal
+/// x86_64 via Silica's Ring 0 DBT, ARM64 UEFI HVC Shim, and ACPI 6.3 tables.
+pub fn boot_arm64_woa(
+    efi_bytes: &[u8],
+    extra_files: &[(&'static str, &[u8])],
+    boot_args: &Arm64BootArgs,
+    kernel_load_arena: &mut [u8],
+    code_cache: &mut [u8],
+) -> ! {
+    let mut com = SerialPort;
+    com.init();
+    set_guest_ram(kernel_load_arena.as_ptr() as u64, kernel_load_arena.len() as u64);
+    if boot_args.video.v_base_addr != 0 && boot_args.video.v_width > 0 && boot_args.video.v_height > 0 {
+        fb::init(
+            boot_args.video.v_base_addr,
+            boot_args.video.v_width,
+            boot_args.video.v_height,
+            boot_args.video.v_row_bytes,
+        );
+        fb::set_gui_active();
+    }
+
+    idt::init();
+    idt::set_code_cache_range(code_cache.as_ptr() as u64, code_cache.len() as u64);
+    mmu::snapshot_uefi_tables();
+    cpuid::enable_host_simd();
+    let host_isa = dbt_arm64e::host_isa::detect_and_init();
+    smp::init_bsp();
+    let _ = e1000::init();
+    virtio_input::init();
+
+    let _ = writeln!(com, "\n========================================");
+    let _ = writeln!(com, "  Silica — Windows on ARM (WoA) Boot");
+    let _ = writeln!(com, "  ARM64 UEFI + ACPI 6.3 -> Ring 0 DBT");
+    let _ = writeln!(com, "========================================");
+
+    let features = HostCpuFeatures::detect();
+    let pcid_on = mmu::init_pcid(&features);
+    let _ = writeln!(
+        com,
+        "[cpu] x86-64-v3={} PCID={}(CR4.PCIDE={}) INVPCID={}",
+        host_isa.has_v3(),
+        features.pcid,
+        pcid_on,
+        features.invpcid
+    );
+
+    let arena_base = kernel_load_arena.as_ptr() as u64;
+    let arena_len = kernel_load_arena.len() as u64;
+    let ram_base = (arena_base + 0x1F_FFFF) & !0x1F_FFFF;
+    let ram_skip = (ram_base - arena_base) as usize;
+    let ram_size = arena_len.saturating_sub(ram_skip as u64) & !0x1F_FFFF;
+    let ram_end = ram_base + ram_size;
+
+    let acpi_off = ram_skip + 0x0020_0000;
+    let img_off = ram_skip + 0x0040_0000;
+    let fw_phys = ram_base + 0x0010_0000;
+    let acpi_phys = ram_base + 0x0020_0000;
+    let stack_top = ram_base + 0x003F_F000;
+    let img_phys = ram_base + 0x0040_0000;
+
+    let pe_info = match pe_arm64::load_pe_image(
+        efi_bytes,
+        &mut kernel_load_arena[img_off..img_off + 0x0100_0000],
+        img_phys,
+    ) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = writeln!(com, "[woa] ERROR: failed to load ARM64 PE32+ image: {:?}", e);
+            halt_forever();
+        }
+    };
+
+    let acpi_cfg = acpi_arm64::AcpiConfig::silica_default(acpi_phys);
+    let Some(acpi_res) = acpi_arm64::build_arm64_acpi(
+        &acpi_cfg,
+        &mut kernel_load_arena[acpi_off..acpi_off + 0x10000],
+    ) else {
+        let _ = writeln!(com, "[woa] ERROR: failed to build ARM64 ACPI tables");
+        halt_forever();
+    };
+
+    uefi_arm64::reset_files();
+    let mut file_cursor = ram_skip + 0x0140_0000;
+    for &(path, bytes) in extra_files {
+        file_cursor = (file_cursor + 0xFFF) & !0xFFF;
+        if file_cursor + bytes.len() <= kernel_load_arena.len() {
+            kernel_load_arena[file_cursor..file_cursor + bytes.len()].copy_from_slice(bytes);
+            let phys = arena_base + file_cursor as u64;
+            uefi_arm64::register_file(path, phys, bytes.len());
+            file_cursor += bytes.len();
+        }
+    }
+    let alloc_start = (arena_base + file_cursor as u64 + 0xFFFFF) & !0xFFFFF;
+
+    let (img_handle, sys_table) = unsafe {
+        uefi_arm64::init(
+            fw_phys,
+            ram_base,
+            ram_end,
+            alloc_start,
+            pe_info.image_base,
+            pe_info.size_of_image as u64,
+            acpi_res.rsdp_phys,
+            boot_args.video.v_base_addr,
+            boot_args.video.v_width as u32,
+            boot_args.video.v_height as u32,
+            boot_args.video.v_row_bytes as u32,
+        )
+    };
+
+    let _ = writeln!(
+        com,
+        "[woa] PE32+ loaded @ {:#x} (size={}KB, entry={:#x}, relocs={}, subsys={})",
+        pe_info.image_base,
+        pe_info.size_of_image / 1024,
+        pe_info.entry_point,
+        pe_info.relocs_applied,
+        pe_info.subsystem
+    );
+    let _ = writeln!(
+        com,
+        "[woa] ACPI RSDP @ {:#x} ({}B) | UEFI SystemTable @ {:#x} | RAM={:#x}..{:#x}",
+        acpi_res.rsdp_phys, acpi_res.total_bytes, sys_table, ram_base, ram_end
+    );
+
+    let mut cpu = CpuState::new();
+    cpu.pc = pe_info.entry_point;
+    cpu.sp = stack_top;
+    cpu.sp_el1 = stack_top;
+    cpu.daif = 0x3C0;
+    cpu.sctlr_el1 = 0;
+    cpu.x[0] = img_handle;
+    cpu.x[1] = sys_table;
+    cpu.x[30] = fw_phys + 29 * 8;
+    idt::set_active_cpu_ptr(&mut cpu as *mut CpuState);
+
+    let static_code_cache: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(code_cache.as_mut_ptr(), code_cache.len()) };
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_CACHE) };
+    cache.init_buffer(static_code_cache);
+    cpu.indirect_cache = cache.indirect_table_ptr();
+
+    let _ = writeln!(
+        com,
+        "[dbt] Entering ARM64 bootaa64.efi at PC={:#x} (X0=ImgHandle, X1=SysTable@{:#x})",
+        cpu.pc, cpu.x[1]
     );
     run_bsp_vcpu_loop(cpu, cache, &mut com, true)
 }
@@ -1450,6 +1604,9 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                 }
             }
             ExitReason::Hvc => {
+                if uefi_arm64::handle_hvc(cpu.exit_arg as u16, &mut cpu) {
+                    continue;
+                }
                 let fn_id = cpu.x[0];
                 let ret = if (fn_id & 0xFFFF_0000) == 0xC100_0000 {
                     // Apple vma2 PV/hypercall (e.g. 0xc1000000) expects 0 (success)
@@ -2083,6 +2240,9 @@ pub fn run_ap_vcpu(
                 halt_forever();
             }
             ExitReason::Hvc => {
+                if uefi_arm64::handle_hvc(cpu.exit_arg as u16, &mut cpu) {
+                    continue;
+                }
                 let fn_id = cpu.x[0];
                 cpu.x[0] = if (fn_id & 0xFFFF_0000) == 0xC100_0000 || fn_id == 0x8400_000A {
                     0

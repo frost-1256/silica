@@ -1140,6 +1140,123 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             return EFI_INVALID_PARAMETER;
         }
 
+        if action == BootAction::WindowsArm64 {
+            uefi_print(con_out, "[Silica] Booting Windows on ARM (\\EFI\\Silica\\woa\\bootaa64.efi)...\n");
+            let mut cc_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let cc_pages: usize = 32768; // 128 MiB
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_CODE, cc_pages, &mut cc_addr)
+                != EFI_SUCCESS
+            {
+                uefi_print(con_out, "[Silica] Failed to allocate WoA JIT CodeCache\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            let cc_slice = core::slice::from_raw_parts_mut(cc_addr as *mut u8, cc_pages * 4096);
+
+            let ram_pages: usize = (settings.linux_ram_mb * 1024 * 1024) / 4096;
+            let mut ram_addr: EfiPhysicalAddress = 0;
+            let mut ram_ok = false;
+            for cand in [0x2_0000_0000u64, 0x1_8000_0000u64, 0x1_0000_0000u64, 0x8000_0000u64] {
+                let mut a = cand;
+                if ((*bs).allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, ram_pages, &mut a)
+                    == EFI_SUCCESS
+                {
+                    ram_addr = a;
+                    ram_ok = true;
+                    break;
+                }
+            }
+            if !ram_ok
+                && ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                    == EFI_SUCCESS
+            {
+                ram_ok = true;
+            }
+            if !ram_ok {
+                uefi_print(con_out, "[Silica] Failed to allocate WoA guest RAM\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            let ram_slice = core::slice::from_raw_parts_mut(ram_addr as *mut u8, ram_pages * 4096);
+
+            let mut mmu_pool_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let mmu_pool_pages: usize = 4096;
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, mmu_pool_pages, &mut mmu_pool_addr)
+                != EFI_SUCCESS
+            {
+                uefi_print(con_out, "[Silica] Failed to allocate WoA Shadow MMU pool\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            monitor::mmu::init_shadow_pool(mmu_pool_addr, mmu_pool_pages);
+
+            // Load \EFI\Silica\woa\bootaa64.efi (up to 16 MiB)
+            let mut efi_addr: EfiPhysicalAddress = 0;
+            let efi_pages: usize = 4096;
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, efi_pages, &mut efi_addr)
+                != EFI_SUCCESS
+            {
+                return EFI_INVALID_PARAMETER;
+            }
+            let efi_buf = core::slice::from_raw_parts_mut(efi_addr as *mut u8, efi_pages * 4096);
+            let Some(efi_len) = load_esp_file(bs, image_handle, "woa\\bootaa64.efi", efi_buf) else {
+                uefi_print(con_out, "[Silica] ERROR: \\EFI\\Silica\\woa\\bootaa64.efi not found!\n");
+                return EFI_INVALID_PARAMETER;
+            };
+            uefi_print(con_out, "[Silica] Loaded \\EFI\\Silica\\woa\\bootaa64.efi\n");
+
+            // Load optional companion files (BCD, boot.sdi, bootres.dll) into a 16 MiB staging buffer
+            let mut stage_addr: EfiPhysicalAddress = 0;
+            let stage_pages: usize = 4096;
+            let mut extra_files: [(&'static str, &[u8]); 4] = [("", &[]); 4];
+            let mut n_extra = 0usize;
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, stage_pages, &mut stage_addr)
+                == EFI_SUCCESS
+            {
+                let mut cur = stage_addr as usize;
+                let end = cur + stage_pages * 4096;
+                for &(esp_rel, virt_path) in &[
+                    ("woa\\bcd", "\\EFI\\Microsoft\\Boot\\BCD"),
+                    ("woa\\boot.sdi", "\\boot\\boot.sdi"),
+                    ("woa\\bootres.dll", "\\boot\\resources\\bootres.dll"),
+                ] {
+                    if cur < end && n_extra < extra_files.len() {
+                        let slice = core::slice::from_raw_parts_mut(cur as *mut u8, end - cur);
+                        if let Some(len) = load_esp_file(bs, image_handle, esp_rel, slice) {
+                            extra_files[n_extra] = (virt_path, core::slice::from_raw_parts(cur as *const u8, len));
+                            n_extra += 1;
+                            cur = (cur + len + 4095) & !4095;
+                        }
+                    }
+                }
+            }
+
+            let mut map_key: usize = 0;
+            let mut desc_size: usize = 0;
+            let mut desc_version: u32 = 0;
+            for _ in 0..8 {
+                let mut map_size: usize = core::mem::size_of_val(&*core::ptr::addr_of!(MEM_MAP_BUF));
+                if ((*bs).get_memory_map)(
+                    &mut map_size,
+                    core::ptr::addr_of_mut!(MEM_MAP_BUF) as *mut u8,
+                    &mut map_key,
+                    &mut desc_size,
+                    &mut desc_version,
+                ) != EFI_SUCCESS
+                {
+                    return EFI_INVALID_PARAMETER;
+                }
+                if ((*bs).exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                    monitor::boot_arm64_woa(
+                        &efi_buf[..efi_len],
+                        &extra_files[..n_extra],
+                        &boot_args,
+                        ram_slice,
+                        cc_slice,
+                    );
+                }
+            }
+            return EFI_INVALID_PARAMETER;
+        }
+
         if gpu_fast_test {
             // Load ONLY lnl_guc.bin (345 KB) + 4 MiB DMA arena -> ExitBootServices in <0.2s!
             let mut guc_buf_addr: EfiPhysicalAddress = 0x7FFF_FFFF;

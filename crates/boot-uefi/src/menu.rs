@@ -57,6 +57,7 @@ const COL_TRACK: u32 = 0x001E_293B;
 pub enum BootAction {
     Linux,
     MacOs,
+    WindowsArm64,
     GpuFastTest,
     Reboot,
 }
@@ -534,7 +535,7 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
 
     c.draw_text(cx, start_y - 30, "BOOTABLE ENTRIES", COL_ACCENT, 2);
 
-    let items: [(&str, &str, &str, u32); 4] = [
+    let items: [(&str, &str, &str, u32); 5] = [
         (
             "ARM64 Linux (Alpine 6.12)",
             "aarch64 Kernel + simpledrm GOP + VirtIO Kbd/Mouse/Net + fastfetch + bash",
@@ -545,6 +546,12 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
             "macOS 15.5 (VirtualMac2,1)",
             "ARM64e XNU Kernel + AppleParavirtGPU + Intel Arc 130V Xe2 Acceleration",
             "ARM64E",
+            COL_ACCENT,
+        ),
+        (
+            "Windows on ARM (WoA / WinPE)",
+            "ARM64 UEFI bootaa64.efi + ACPI 6.3 + GOP + Ring 0 DBT (Experimental)",
+            "WOA64",
             COL_ACCENT,
         ),
         (
@@ -561,8 +568,8 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
         ),
     ];
 
-    let card_h = 82;
-    let gap = 14;
+    let card_h = 70;
+    let gap = 10;
     for (idx, (title, desc, tag, tag_col)) in items.iter().enumerate() {
         let y = start_y + idx * (card_h + gap);
         let is_sel = idx == selected;
@@ -570,17 +577,17 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
         let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
         c.draw_round_card(cx, y, card_w, card_h, bg, border, if is_sel { 2 } else { 1 });
         if is_sel {
-            c.fill_rect(cx + 2, y + 10, 6, card_h - 20, COL_ACCENT);
+            c.fill_rect(cx + 2, y + 8, 6, card_h - 16, COL_ACCENT);
         }
-        c.draw_text(cx + 28, y + 16, title, COL_TEXT, 2);
-        c.draw_text(cx + 28, y + 48, desc, COL_MUTED, 1);
+        c.draw_text(cx + 28, y + 12, title, COL_TEXT, 2);
+        c.draw_text(cx + 28, y + 42, desc, COL_MUTED, 1);
 
         let pw = tag.len() * 8 + 24;
-        c.draw_pill(cx + card_w - pw - 24, y + 26, tag, COL_BADGE_BG, *tag_col, 1);
+        c.draw_pill(cx + card_w - pw - 24, y + 20, tag, COL_BADGE_BG, *tag_col, 1);
     }
 
     // Active Linux summary strip
-    let sy = start_y + 4 * (card_h + gap) + 12;
+    let sy = start_y + 5 * (card_h + gap) + 10;
     if sy + 20 < c.h - 50 {
         let mut mb = [0u8; 16];
         let mbs = fmt_u32(settings.linux_ram_mb as u32, &mut mb);
@@ -766,12 +773,12 @@ pub unsafe fn run_boot_menu(
                             draw_main_page(c, main_sel, None, &settings);
                         }
                     } else if sc == 0x01 {
-                        boot_sel = if boot_sel == 0 { 3 } else { boot_sel - 1 };
+                        boot_sel = if boot_sel == 0 { 4 } else { boot_sel - 1 };
                         if let Some(ref c) = canvas {
                             draw_boot_manager_page(c, boot_sel, &settings);
                         }
                     } else if sc == 0x02 {
-                        boot_sel = (boot_sel + 1) % 4;
+                        boot_sel = (boot_sel + 1) % 5;
                         if let Some(ref c) = canvas {
                             draw_boot_manager_page(c, boot_sel, &settings);
                         }
@@ -786,6 +793,10 @@ pub unsafe fn run_boot_menu(
                                 return (BootAction::MacOs, settings);
                             }
                             2 => {
+                                clear_to_dark(&canvas);
+                                return (BootAction::WindowsArm64, settings);
+                            }
+                            3 => {
                                 clear_to_dark(&canvas);
                                 return (BootAction::GpuFastTest, settings);
                             }
