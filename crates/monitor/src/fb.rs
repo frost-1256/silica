@@ -753,7 +753,9 @@ pub fn draw_hud_line(text: &str, fatal: bool) {
         let bg = if fatal { 0x00A0_1010u32 } else { 0x0008_121Eu32 };
         let fg = if fatal { 0x00FF_FFFFu32 } else { 0x0055_EEFFu32 };
         let bar_h = if fatal { 14usize } else { 10usize };
-        let bar_y0 = if fatal { 0usize } else { fb.height - bar_h };
+        // Keep the HUD at the top edge during boot console so it never overwrites the latest
+        // kernel log / panic line at the bottom; move to the bottom edge once macOS GUI swaps.
+        let bar_y0 = if fatal || !fb.cleared_for_gui { 0usize } else { fb.height - bar_h };
         let max_chars = (fb.width / 8).min(text.len() + 2);
         let bar_w = (max_chars * 8).min(fb.width);
         let y_off = bar_y0 + if fatal { 3usize } else { 1usize };
