@@ -17,7 +17,7 @@ use core::ffi::c_void;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use macho_adt::{Arm64BootArgs, BootConfig, apply_kernel_patches};
-use menu::{BootAction, SimpleTextInputProtocol, SimpleTextOutputProtocol};
+use menu::{BootAction, BootSettings, SaveStatus, SimpleTextInputProtocol, SimpleTextOutputProtocol};
 
 type EfiHandle = *mut c_void;
 type EfiStatus = usize;
@@ -32,6 +32,23 @@ const EFI_LOADER_CODE: u32 = 1;
 const EFI_LOADER_DATA: u32 = 2;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
 const EFI_FILE_MODE_READ: u64 = 1;
+const EFI_FILE_MODE_WRITE: u64 = 2;
+const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
+const EFI_VARIABLE_NV_BS_RT: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+// Silica UEFI Vendor GUID: {53494C49-4341-5545-4649-534554555031} ("SILICAUEFISETUP1")
+const SILICA_VENDOR_GUID: EfiGuid = EfiGuid {
+    data1: 0x5349_4C49,
+    data2: 0x4341,
+    data3: 0x5545,
+    data4: [0x46, 0x49, 0x53, 0x45, 0x54, 0x55, 0x50, 0x31],
+};
+
+// "SilicaSetup\0" in UTF-16LE
+const SILICA_SETUP_VAR: [u16; 12] = [
+    b'S' as u16, b'i' as u16, b'l' as u16, b'i' as u16, b'c' as u16, b'a' as u16,
+    b'S' as u16, b'e' as u16, b't' as u16, b'u' as u16, b'p' as u16, 0,
+];
 
 #[repr(C)]
 struct EfiMemoryDescriptor {
@@ -129,11 +146,36 @@ struct FileProtocol {
     revision: u64,
     open: extern "efiapi" fn(*mut Self, *mut *mut FileProtocol, *const u16, u64, u64) -> EfiStatus,
     close: extern "efiapi" fn(*mut Self) -> EfiStatus,
-    delete: *const c_void,
+    delete: extern "efiapi" fn(*mut Self) -> EfiStatus,
     read: extern "efiapi" fn(*mut Self, *mut usize, *mut c_void) -> EfiStatus,
-    write: *const c_void,
+    write: extern "efiapi" fn(*mut Self, *mut usize, *const c_void) -> EfiStatus,
     get_position: extern "efiapi" fn(*mut Self, *mut u64) -> EfiStatus,
     set_position: extern "efiapi" fn(*mut Self, u64) -> EfiStatus,
+    get_info: *const c_void,
+    set_info: *const c_void,
+    flush: extern "efiapi" fn(*mut Self) -> EfiStatus,
+}
+
+#[repr(C)]
+struct EfiRuntimeServices {
+    hdr: EfiTableHeader,
+    _time: [*const c_void; 4],
+    _vm: [*const c_void; 2],
+    get_variable: extern "efiapi" fn(
+        *const u16,
+        *const EfiGuid,
+        *mut u32,
+        *mut usize,
+        *mut c_void,
+    ) -> EfiStatus,
+    _get_next_variable_name: *const c_void,
+    set_variable: extern "efiapi" fn(
+        *const u16,
+        *const EfiGuid,
+        u32,
+        usize,
+        *const c_void,
+    ) -> EfiStatus,
 }
 
 #[repr(C)]
@@ -219,7 +261,7 @@ struct EfiSystemTable {
     con_out: *mut SimpleTextOutputProtocol,
     standard_error_handle: EfiHandle,
     std_err: *mut SimpleTextOutputProtocol,
-    runtime_services: *const c_void,
+    runtime_services: *mut EfiRuntimeServices,
     boot_services: *mut EfiBootServices,
     number_of_table_entries: usize,
     configuration_table: *const EfiConfigurationTable,
@@ -242,6 +284,140 @@ fn build_utf16_path<'a>(buf: &'a mut [u16; 96], prefix: &str, rel: &str) -> &'a 
     }
     buf[n] = 0;
     &buf[..=n]
+}
+
+/// Open the root directory of the boot ESP volume (`SimpleFileSystemProtocol`).
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn open_esp_root(image_handle: EfiHandle, bs: *mut EfiBootServices) -> *mut FileProtocol {
+    let mut loaded_img_ptr: *mut c_void = core::ptr::null_mut();
+    if ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_PROTOCOL_GUID, &mut loaded_img_ptr) != EFI_SUCCESS
+        || loaded_img_ptr.is_null()
+    {
+        return core::ptr::null_mut();
+    }
+    let dev_handle = (*(loaded_img_ptr as *mut LoadedImageProtocol)).device_handle;
+    let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+    if ((*bs).handle_protocol)(dev_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut sfs_ptr) != EFI_SUCCESS
+        || sfs_ptr.is_null()
+    {
+        return core::ptr::null_mut();
+    }
+    let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+    let mut root: *mut FileProtocol = core::ptr::null_mut();
+    if ((*sfs).open_volume)(sfs, &mut root) != EFI_SUCCESS || root.is_null() {
+        return core::ptr::null_mut();
+    }
+    root
+}
+
+/// Load persisted UEFI Setup settings from ESP `\EFI\Silica\setup.cfg` or UEFI NVRAM `SilicaSetup`.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn load_boot_settings(
+    image_handle: EfiHandle,
+    bs: *mut EfiBootServices,
+    rt: *mut EfiRuntimeServices,
+    com: &mut monitor::serial::SerialPort,
+) -> (BootSettings, &'static str) {
+    let mut buf = [0u8; 256];
+    // 1. Try ESP \EFI\Silica\setup.cfg first (portable across USB sticks)
+    let root = open_esp_root(image_handle, bs);
+    if !root.is_null() {
+        let f = open_esp_rel(root, "setup.cfg");
+        if !f.is_null() {
+            let mut n = buf.len();
+            let st = ((*f).read)(f, &mut n, buf.as_mut_ptr() as *mut c_void);
+            let _ = ((*f).close)(f);
+            let _ = ((*root).close)(root);
+            if st == EFI_SUCCESS && n > 0 {
+                let s = BootSettings::parse(&buf[..n]);
+                let _ = writeln!(com, "[setup] Loaded settings from ESP \\EFI\\Silica\\setup.cfg ({}B)", n);
+                return (s, "Loaded from ESP");
+            }
+        } else {
+            let _ = ((*root).close)(root);
+        }
+    }
+    // 2. Fallback to UEFI NVRAM variable `SilicaSetup` (persists in OVMF_VARS & ThinkPad NVRAM)
+    if !rt.is_null() {
+        let mut attrs = 0u32;
+        let mut n = buf.len();
+        let st = ((*rt).get_variable)(
+            SILICA_SETUP_VAR.as_ptr(),
+            &SILICA_VENDOR_GUID,
+            &mut attrs,
+            &mut n,
+            buf.as_mut_ptr() as *mut c_void,
+        );
+        if st == EFI_SUCCESS && n > 0 {
+            let s = BootSettings::parse(&buf[..n]);
+            let _ = writeln!(com, "[setup] Loaded settings from UEFI NVRAM ({}B)", n);
+            return (s, "Loaded from NVRAM");
+        }
+    }
+    (BootSettings::default_settings(), "Default Settings")
+}
+
+/// Persist UEFI Setup settings to both UEFI NVRAM (`SilicaSetup`) and ESP `\EFI\Silica\setup.cfg`.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn save_boot_settings(
+    image_handle: EfiHandle,
+    bs: *mut EfiBootServices,
+    rt: *mut EfiRuntimeServices,
+    settings: &BootSettings,
+    com: &mut monitor::serial::SerialPort,
+) -> SaveStatus {
+    let mut buf = [0u8; 256];
+    let data = settings.serialize(&mut buf);
+
+    // 1. Save to UEFI NVRAM (works on QEMU OVMF_VARS and bare-metal UEFI firmware)
+    let mut nvram_ok = false;
+    if !rt.is_null() {
+        let st = ((*rt).set_variable)(
+            SILICA_SETUP_VAR.as_ptr(),
+            &SILICA_VENDOR_GUID,
+            EFI_VARIABLE_NV_BS_RT,
+            data.len(),
+            data.as_ptr() as *const c_void,
+        );
+        nvram_ok = st == EFI_SUCCESS;
+    }
+
+    // 2. Save to ESP \EFI\Silica\setup.cfg (portable on real FAT32 USB sticks)
+    let mut esp_ok = false;
+    let root = open_esp_root(image_handle, bs);
+    if !root.is_null() {
+        let mut path_buf = [0u16; 96];
+        let path = build_utf16_path(&mut path_buf, "\\EFI\\Silica\\", "setup.cfg");
+        // Delete existing file first so shorter configs don't leave trailing garbage
+        let mut old: *mut FileProtocol = core::ptr::null_mut();
+        if ((*root).open)(root, &mut old, path.as_ptr(), EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)
+            == EFI_SUCCESS
+            && !old.is_null()
+        {
+            let _ = ((*old).delete)(old);
+        }
+        let mut f: *mut FileProtocol = core::ptr::null_mut();
+        if ((*root).open)(
+            root,
+            &mut f,
+            path.as_ptr(),
+            EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+            0,
+        ) == EFI_SUCCESS
+            && !f.is_null()
+        {
+            let mut n = data.len();
+            if ((*f).write)(f, &mut n, data.as_ptr() as *const c_void) == EFI_SUCCESS && n == data.len() {
+                let _ = ((*f).flush)(f);
+                esp_ok = true;
+            }
+            let _ = ((*f).close)(f);
+        }
+        let _ = ((*root).close)(root);
+    }
+
+    let _ = writeln!(com, "[setup] Saved settings (esp={}, nvram={})", esp_ok, nvram_ok);
+    SaveStatus { esp: esp_ok, nvram: nvram_ok }
 }
 
 /// Open `\EFI\Silica\<rel>` on the ESP, falling back to legacy `\EFI\HackedSilicon\<rel>`.
@@ -791,7 +967,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         discover_gop(bs, &mut boot_args);
         discover_madt_apic_ids(system_table, &mut com);
 
-        // 1.5. Modern GOP Pixel-Drawn UEFI Firmware & Boot Manager UI
+        // 1.5. Load persisted Setup settings & run modern GOP Pixel-Drawn UEFI UI
+        let rt = (*system_table).runtime_services;
+        let (init_settings, loaded_from) = load_boot_settings(image_handle, bs, rt, &mut com);
         let (action, settings) = menu::run_boot_menu(
             con_in,
             con_out,
@@ -800,6 +978,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             boot_args.video.v_width as u32,
             boot_args.video.v_height as u32,
             boot_args.video.v_row_bytes as u32,
+            init_settings,
+            loaded_from,
+            |s| save_boot_settings(image_handle, bs, rt, s, &mut com),
         );
         if action == BootAction::Reboot {
             core::arch::asm!(

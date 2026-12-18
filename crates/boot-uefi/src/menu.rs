@@ -61,7 +61,24 @@ pub enum BootAction {
     Reboot,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SaveStatus {
+    pub esp: bool,
+    pub nvram: bool,
+}
+
+impl SaveStatus {
+    pub fn label(&self) -> &'static str {
+        match (self.esp, self.nvram) {
+            (true, true) => "Saved to ESP + NVRAM",
+            (true, false) => "Saved to ESP (setup.cfg)",
+            (false, true) => "Saved to UEFI NVRAM",
+            (false, false) => "Save failed (read-only)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BootSettings {
     pub default_linux: bool,
     pub linux_ram_mb: usize,    // 512, 1024, or 2048
@@ -79,6 +96,71 @@ impl BootSettings {
             linux_kpti_off: true,
             linux_direct_sh: false,
         }
+    }
+
+    pub fn serialize<'a>(&self, buf: &'a mut [u8; 256]) -> &'a [u8] {
+        let mut pos = 0usize;
+        let mut push = |s: &str| {
+            let b = s.as_bytes();
+            let n = b.len().min(buf.len().saturating_sub(pos));
+            buf[pos..pos + n].copy_from_slice(&b[..n]);
+            pos += n;
+        };
+        push("# Silica UEFI Setup Configuration\n");
+        push("default_os=");
+        push(if self.default_linux { "linux\n" } else { "macos\n" });
+        push("linux_ram_mb=");
+        push(match self.linux_ram_mb {
+            512 => "512\n",
+            2048 => "2048\n",
+            _ => "1024\n",
+        });
+        push("linux_fb_console=");
+        push(if self.linux_fb_console { "1\n" } else { "0\n" });
+        push("linux_kpti_off=");
+        push(if self.linux_kpti_off { "1\n" } else { "0\n" });
+        push("linux_direct_sh=");
+        push(if self.linux_direct_sh { "1\n" } else { "0\n" });
+        &buf[..pos]
+    }
+
+    pub fn parse(data: &[u8]) -> Self {
+        let mut s = Self::default_settings();
+        let Ok(text) = core::str::from_utf8(data) else {
+            return s;
+        };
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "default_os" => {
+                    if v == "linux" {
+                        s.default_linux = true;
+                    } else if v == "macos" {
+                        s.default_linux = false;
+                    }
+                }
+                "linux_ram_mb" => {
+                    s.linux_ram_mb = match v {
+                        "512" => 512,
+                        "2048" => 2048,
+                        _ => 1024,
+                    };
+                }
+                "linux_fb_console" => s.linux_fb_console = v != "0" && v != "false",
+                "linux_kpti_off" => s.linux_kpti_off = v != "0" && v != "false",
+                "linux_direct_sh" => s.linux_direct_sh = v == "1" || v == "true",
+                _ => {}
+            }
+        }
+        s
     }
 
     pub fn format_linux_cmdline<'a>(&self, buf: &'a mut [u8; 256]) -> &'a str {
@@ -509,11 +591,17 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
     }
 }
 
-unsafe fn draw_setup_page(c: &GopCanvas, selected: usize, settings: &BootSettings) {
+unsafe fn draw_setup_page(
+    c: &GopCanvas,
+    selected: usize,
+    settings: &BootSettings,
+    status_note: &str,
+    dirty: bool,
+) {
     draw_chrome(
         c,
         "Silica Setup Utility  |  Firmware & Guest Hardware Parameters",
-        "Up/Down: Select   Enter/Space/Left/Right: Toggle   ESC: Save & Back",
+        "Up/Down: Select   Enter/Space: Toggle   F10/ESC: Save & Back",
     );
 
     let card_w = (c.w.saturating_sub(120)).min(840);
@@ -521,6 +609,12 @@ unsafe fn draw_setup_page(c: &GopCanvas, selected: usize, settings: &BootSetting
     let start_y = 132;
 
     c.draw_text(cx, start_y - 30, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
+    let badge_text = if dirty { "Modified (F10/ESC to Save)" } else { status_note };
+    let badge_col = if dirty { COL_BADGE_WARN } else { COL_BADGE_ON };
+    let bw = badge_text.len() * 8 + 16;
+    if bw < card_w {
+        c.draw_pill(cx + card_w - bw, start_y - 32, badge_text, COL_BADGE_BG, badge_col, 1);
+    }
 
     let rows: [(&str, &str, bool); 6] = [
         (
@@ -583,8 +677,13 @@ pub unsafe fn run_boot_menu(
     gop_w: u32,
     gop_h: u32,
     gop_row_bytes: u32,
+    initial_settings: BootSettings,
+    loaded_from: &'static str,
+    mut on_save: impl FnMut(&BootSettings) -> SaveStatus,
 ) -> (BootAction, BootSettings) {
-    let mut settings = BootSettings::default_settings();
+    let mut settings = initial_settings;
+    let mut setup_status: &'static str = loaded_from;
+    let mut setup_dirty = false;
     if con_in.is_null() {
         return (BootAction::MacOs, settings);
     }
@@ -653,7 +752,7 @@ pub unsafe fn run_boot_menu(
                         page = MenuPage::Setup;
                         setup_sel = 0;
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                         continue;
                     }
@@ -683,7 +782,7 @@ pub unsafe fn run_boot_menu(
                                 page = MenuPage::Setup;
                                 setup_sel = 0;
                                 if let Some(ref c) = canvas {
-                                    draw_setup_page(c, setup_sel, &settings);
+                                    draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                                 }
                             }
                             _ => return (BootAction::Reboot, settings),
@@ -734,7 +833,13 @@ pub unsafe fn run_boot_menu(
                     }
                 }
                 MenuPage::Setup => {
-                    if sc == 0x17 {
+                    // ESC (0x17) or F10 (0x14): Save & Return to Main Menu
+                    if sc == 0x17 || sc == 0x14 {
+                        if setup_dirty {
+                            let st = on_save(&settings);
+                            setup_status = st.label();
+                            setup_dirty = false;
+                        }
                         page = MenuPage::Main;
                         if let Some(ref c) = canvas {
                             draw_main_page(c, main_sel, None, &settings);
@@ -742,27 +847,45 @@ pub unsafe fn run_boot_menu(
                     } else if sc == 0x01 {
                         setup_sel = if setup_sel == 0 { 5 } else { setup_sel - 1 };
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                     } else if sc == 0x02 {
                         setup_sel = (setup_sel + 1) % 6;
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                     } else if sc == 0x03 || sc == 0x04 || ch == b' ' as u16 || ch == b'\r' as u16 || ch == b'\n' as u16 {
                         match setup_sel {
-                            0 => settings.default_linux = !settings.default_linux,
+                            0 => {
+                                settings.default_linux = !settings.default_linux;
+                                setup_dirty = true;
+                            }
                             1 => {
                                 settings.linux_ram_mb = match settings.linux_ram_mb {
                                     512 => 1024,
                                     1024 => 2048,
                                     _ => 512,
                                 };
+                                setup_dirty = true;
                             }
-                            2 => settings.linux_fb_console = !settings.linux_fb_console,
-                            3 => settings.linux_kpti_off = !settings.linux_kpti_off,
-                            4 => settings.linux_direct_sh = !settings.linux_direct_sh,
+                            2 => {
+                                settings.linux_fb_console = !settings.linux_fb_console;
+                                setup_dirty = true;
+                            }
+                            3 => {
+                                settings.linux_kpti_off = !settings.linux_kpti_off;
+                                setup_dirty = true;
+                            }
+                            4 => {
+                                settings.linux_direct_sh = !settings.linux_direct_sh;
+                                setup_dirty = true;
+                            }
                             _ => {
+                                if setup_dirty {
+                                    let st = on_save(&settings);
+                                    setup_status = st.label();
+                                    setup_dirty = false;
+                                }
                                 page = MenuPage::Main;
                                 if let Some(ref c) = canvas {
                                     draw_main_page(c, main_sel, None, &settings);
@@ -771,7 +894,7 @@ pub unsafe fn run_boot_menu(
                             }
                         }
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                     }
                 }
