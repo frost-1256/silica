@@ -329,9 +329,14 @@ unsafe fn load_boot_settings(
             let _ = ((*f).close)(f);
             let _ = ((*root).close)(root);
             if st == EFI_SUCCESS && n > 0 {
-                let s = BootSettings::parse(&buf[..n]);
-                let _ = writeln!(com, "[setup] Loaded settings from ESP \\EFI\\Silica\\setup.cfg ({}B)", n);
-                return (s, "Loaded from ESP");
+                if let Some(s) = BootSettings::parse(&buf[..n]) {
+                    let _ = writeln!(
+                        com,
+                        "[setup] Loaded from ESP \\EFI\\Silica\\setup.cfg ({}B, default_linux={}, ram={}MiB)",
+                        n, s.default_linux, s.linux_ram_mb
+                    );
+                    return (s, "Loaded from ESP");
+                }
             }
         } else {
             let _ = ((*root).close)(root);
@@ -349,9 +354,14 @@ unsafe fn load_boot_settings(
             buf.as_mut_ptr() as *mut c_void,
         );
         if st == EFI_SUCCESS && n > 0 {
-            let s = BootSettings::parse(&buf[..n]);
-            let _ = writeln!(com, "[setup] Loaded settings from UEFI NVRAM ({}B)", n);
-            return (s, "Loaded from NVRAM");
+            if let Some(s) = BootSettings::parse(&buf[..n]) {
+                let _ = writeln!(
+                    com,
+                    "[setup] Loaded from UEFI NVRAM ({}B, default_linux={}, ram={}MiB)",
+                    n, s.default_linux, s.linux_ram_mb
+                );
+                return (s, "Loaded from NVRAM");
+            }
         }
     }
     (BootSettings::default_settings(), "Default Settings")

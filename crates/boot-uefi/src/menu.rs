@@ -124,11 +124,12 @@ impl BootSettings {
         &buf[..pos]
     }
 
-    pub fn parse(data: &[u8]) -> Self {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let text = core::str::from_utf8(data).ok()?;
+        if !text.contains("default_os=") && !text.contains("linux_ram_mb=") {
+            return None;
+        }
         let mut s = Self::default_settings();
-        let Ok(text) = core::str::from_utf8(data) else {
-            return s;
-        };
         for raw_line in text.split('\n') {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -160,7 +161,7 @@ impl BootSettings {
                 _ => {}
             }
         }
-        s
+        Some(s)
     }
 
     pub fn format_linux_cmdline<'a>(&self, buf: &'a mut [u8; 256]) -> &'a str {
