@@ -1474,8 +1474,15 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
                 break;
             }
         }
-        let csb_ptr = mmio_r32(bar, REG_BCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF);
-        let _ = writeln!(SerialPort, "[intel-xe]   BCS0 csb12=(ok={}, ptr={:#x})", csb12_ok, csb_ptr);
+        let (pre_elst, pre_ptr) = bcs_timeout_diag().map(|d| (d.4, d.5)).unwrap_or((
+            mmio_r32(bar, REG_BCS0_BASE + RING_EXECLIST_STATUS_LO),
+            mmio_r32(bar, REG_BCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF),
+        ));
+        let _ = writeln!(
+            SerialPort,
+            "[intel-xe]   BCS0 csb12=(ok={}, pre_ptr={:#x}, pre_elst={:#x})",
+            csb12_ok, pre_ptr, pre_elst
+        );
     }
 
     let mut gop_draw_ok = false;
