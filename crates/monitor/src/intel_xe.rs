@@ -1557,7 +1557,7 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
         pdp0_hi, pdp0_lo, flt_reg, flt_d0, flt_d1, ipehr, acthd, elst, pat0
     );
     let air = xe2_airc::self_test().ok().filter(|k| k.valid_eot());
-    let rcs = air.as_ref().is_some_and(|ps| xe2_3d::init(bar, dma, ps));
+    let rcs = air.as_ref().is_some_and(|ps| xe2_3d::init(bar, dma, ps, fast));
     if fast && rcs && e.gop != 0 && copy && !e.timed_out {
         let (w,h) = crate::fb::dims();
         if w >= 384 && h >= 48 && xe2_3d::badge(dma + SCRATCH) {

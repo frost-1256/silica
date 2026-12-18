@@ -984,7 +984,7 @@ fn disjoint(rt: &[u64], src: &[u64], keys: &mut [u64]) -> bool {
             .step_by(4)
             .all(|p| keys.binary_search(p).is_err())
 }
-pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob) -> bool {
+pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob, fast: bool) -> bool {
     let e = unsafe { &mut *core::ptr::addr_of_mut!(RCS) };
     e.bar = bar;
     e.dma = dma;
@@ -1056,6 +1056,26 @@ pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob) -> bool {
     }
     e.rt_pt_used = 0;
     e.tex_pt_used = 0;
+    if fast && solid && !e.timed_out {
+        let mut pass = 0u32;
+        for _ in 0..12 {
+            if !e.test(Program::Magenta).0 {
+                break;
+            }
+            pass += 1;
+        }
+        let ptr = mmio_r32(bar, REG_RCS0_BASE + RING_CONTEXT_STATUS_PTR_OFF);
+        let elst = mmio_r32(bar, REG_RCS0_BASE + RING_EXECLIST_STATUS_LO);
+        let _ = writeln!(
+            SerialPort,
+            "[intel-xe] RCS0 rcs12=(ok={}, pass={}/12, seq={}, ptr={:#x}, elst={:#x})",
+            pass == 12,
+            pass,
+            e.seq,
+            ptr,
+            elst
+        );
+    }
     let live = solid && !e.timed_out;
     RCS_TEX_READY.store(tex && live, Ordering::Release);
     RCS_BLEND_READY.store(blend && live, Ordering::Release);

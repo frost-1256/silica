@@ -2138,12 +2138,12 @@ unsafe fn exec_draw(
                 || src_tex.is_rg8()
                 || target.width != src_tex.width
                 || target.height != src_tex.height;
-            let default_vb1_tint = if is_screen && src_tex.is_a8() && src_tex.width >= 64 && src_tex.height >= 64 {
-                [0.0, 0.0, 0.0, 0.5]
-            } else {
-                [1.0; 4]
-            };
+            let is_screen_shadow_a8 =
+                is_screen && src_tex.is_a8() && src_tex.width >= 64 && src_tex.height >= 64;
             let vb1_tint_for = |verts: &[u32]| -> [f32; 4] {
+                if is_screen_shadow_a8 {
+                    return [0.0, 0.0, 0.0, 0.5];
+                }
                 if pos_off == 0 && uv_off != Some(4) {
                     let color = |idx: u32| {
                         let p = vb_base + idx as u64 * 48 + 16;
@@ -2158,7 +2158,7 @@ unsafe fn exec_draw(
                         return c;
                     }
                 }
-                default_vb1_tint
+                [1.0; 4]
             };
             let mut t = 0usize;
             while t < tri_count {
@@ -2453,7 +2453,10 @@ unsafe fn exec_draw(
     };
 
     let a8_screen_tint: Option<[f32; 4]> = if is_screen && src_tex.is_a8() {
-        let frag_rgba = if frag_buf[0].0 != 0 {
+        if src_tex.width >= 64 && src_tex.height >= 64 {
+            // SkyLight 9-slice window drop-shadow mask (e.g. 249x249 A8): always render dark shadow, not white box
+            Some([0.0, 0.0, 0.0, 1.0])
+        } else if frag_buf[0].0 != 0 {
             unsafe { resolve_buffer(root, depth, res_table, frag_buf[0].0) }.and_then(|(bgva, blen)| {
                 let boff = frag_buf[0].1;
                 if blen == 0 || boff.saturating_add(16) <= blen {
@@ -2468,14 +2471,6 @@ unsafe fn exec_draw(
                 }
                 None
             })
-        } else {
-            None
-        };
-        if let Some(c) = frag_rgba {
-            Some(c)
-        } else if src_tex.width >= 64 && src_tex.height >= 64 {
-            // SkyLight 9-slice window drop-shadow mask (e.g. 249x249 A8): render dark shadow, not white box
-            Some([0.0, 0.0, 0.0, 1.0])
         } else {
             None
         }
