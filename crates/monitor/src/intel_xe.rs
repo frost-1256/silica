@@ -1226,10 +1226,10 @@ impl BcsEngine {
         if extent(p, x, y, w, h).is_none() {
             return false;
         }
-        // Xe2 DW4:5 = address, DW6[31] = target memory, DW7:10 = fill color.
+        // Xe2 DW1 = MOCS[28:22] (0 -> PAT0 WB) | pitch-1, DW4:5 = address, DW6[31] = target memory, DW7:10 = fill color.
         self.submit(&[
             (2 << 29) | (0x44 << 22) | (2 << 19) | 14,
-            (3 << 24) | (p as u32 - 1),
+            p as u32 - 1,
             xy(x, y),
             xy(x + w, y + h),
             d as u32,
@@ -1457,14 +1457,9 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     let copy_h = mmio_r32(bar, REG_BCS0_BASE + RING_HEAD_OFF);
     let copy = copy_sub && verify(16384, 0x0022aa77);
 
-    // Stage 4: Independent XY_FAST_COLOR_BLT test (GPU fills SCRATCH+0 with 0x0011cc55)
-    let fill_sub = sub2_ok && sub2_val == 0x55aa130f
-        && e.bcs_fill_rect_ppgtt(0, 256, 0, 0, 64, 64, 0x0011cc55, false);
-    let fill_px0 = read_px0(0);
-    let fill_h = mmio_r32(bar, REG_BCS0_BASE + RING_HEAD_OFF);
-    let fill = fill_sub && verify(0, 0x0011cc55) && (!copy || verify(16384, 0x0022aa77));
-
-    if fast && fill && !e.timed_out {
+    // Stage 4: Probe GOP & 12-submit ring endurance using proven XY_FAST_COPY_BLT first,
+    // then test XY_FAST_COLOR_BLT in isolation so a fill timeout never poisons BCS_COPY_READY!
+    if fast && copy && !e.timed_out {
         let mut csb12_ok = true;
         for k in 0..12u32 {
             let expect = 0x7000_0000 | k;
@@ -1483,9 +1478,25 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
         let _ = writeln!(SerialPort, "[intel-xe]   BCS0 csb12=(ok={}, ptr={:#x})", csb12_ok, csb_ptr);
     }
 
-    RESULTS.store(fill as u64 | ((copy as u64) << 1), Ordering::Release);
     let mut gop_draw_ok = false;
     let probe = if copy && !e.timed_out { e.map_gop() } else { GopProbe::default() };
+
+    // Stage 5: Independent XY_FAST_COLOR_BLT test (GPU fills SCRATCH+0 with 0x0011cc55).
+    // If fill times out, BCS0 is engine-reset and restored for copy-only operation.
+    let fill_sub = sub2_ok && sub2_val == 0x55aa130f && !e.timed_out
+        && e.bcs_fill_rect_ppgtt(0, 256, 0, 0, 64, 64, 0x0011cc55, false);
+    let fill_px0 = read_px0(0);
+    let fill_h = mmio_r32(bar, REG_BCS0_BASE + RING_HEAD_OFF);
+    let fill = fill_sub && verify(0, 0x0011cc55) && (!copy || verify(16384, 0x0022aa77));
+    if !fill && copy && e.timed_out {
+        // Recover BCS0 after isolated XY_FAST_COLOR_BLT timeout so proven XY_FAST_COPY_BLT stays live
+        e.timed_out = false;
+        e.initialized = false;
+        e.tail = 0;
+        let _ = e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT, 0, 0xcafe130f]);
+    }
+
+    RESULTS.store(fill as u64 | ((copy as u64) << 1), Ordering::Release);
     if fast {
         let p = probe.plane;
         let _ = writeln!(SerialPort,"[intel-xe] GOP plane_surf={:#x} plane_ctl={:#x} live={:#x} stride={:#x} offset={:#x} surf_pte0={:#x} off_pte0={:#x} surf_stage={} page={} entry={:#x} surf_rd={:#x} token={:#x} selected={:#x} rd={:#x} px={:#x} ok={}",
