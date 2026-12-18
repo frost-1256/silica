@@ -543,6 +543,8 @@ pub fn boot_arm64_linux(
             boot_args.video.v_height,
             boot_args.video.v_row_bytes,
         );
+        // Let Linux simpledrm/fbcon own the GOP framebuffer cleanly without serial console overlap
+        fb::set_gui_active();
     }
 
     idt::init();
@@ -858,6 +860,31 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                         cpu.pending_spi_hi |= 1u64 << (intid - 64);
                     }
                 }
+            }
+        }
+        // For ARM64 Linux (`timer_via_gic_irq`), evaluate Virtual Timer PPI 27 BEFORE
+        // checking `pending_sgi`/`pending_spi_hi` so continuous PCIe/UART IRQs can never starve the timer!
+        if timer_via_gic_irq
+            && (cpu.exit_arg == 0xD503_207F || (loop_iters & 0xF) == 0)
+            && (cpu.cntv_ctl_el0 & 3) == 1
+            && cpu.vbar_el1 != 0
+        {
+            if cpu.exit_arg == 0xD503_207F {
+                cpu.exit_arg = 0;
+            }
+            let now: u64 = unsafe {
+                let lo: u32;
+                let hi: u32;
+                core::arch::asm!(
+                    "rdtsc",
+                    out("eax") lo,
+                    out("edx") hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+                (((hi as u64) << 32) | (lo as u64)) >> 7
+            };
+            if now >= cpu.cntv_cval_el0 {
+                cpu.pending_sgi |= 1u64 << 27;
             }
         }
         if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {

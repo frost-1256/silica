@@ -246,14 +246,18 @@ mount -t tmpfs tmpfs /run 2>/dev/null
 
 hostname silica-arm64
 
-# Load VirtIO Keyboard/Mouse/Net/Blk first (fast!), then GOP simpledrm framebuffer
-for m in virtio_input virtio_net virtio_blk evdev simpledrm; do
-    echo "[init] modprobe $m" >/dev/kmsg 2>/dev/null
+# Load VirtIO Keyboard/Mouse/Net/Blk drivers
+for m in virtio_input virtio_net virtio_blk evdev; do
     modprobe "$m" 2>/dev/null
 done
-echo "[init] drivers loaded" >/dev/kmsg 2>/dev/null
+# Load simpledrm in background so init never blocks on DRM workqueues
+modprobe simpledrm 2>/dev/null &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -c /dev/fb0 ] && break
+    usleep 50000 2>/dev/null || break
+done
 
-# Bring up loopback & eth0 in background so boot never blocks without wired e1000
+# Bring up loopback & eth0 in background so boot never blocks
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null
 if [ -d /sys/class/net/eth0 ]; then
     (
@@ -262,7 +266,7 @@ if [ -d /sys/class/net/eth0 ]; then
     ) &
 fi
 
-# Print welcome banner + fastfetch to GOP tty0 (and serial /dev/console)
+# Print welcome banner + fastfetch directly to /dev/tty0 and /dev/console
 show_banner() {
     echo ""
     echo "=================================================================="
@@ -280,31 +284,20 @@ show_banner() {
     echo "Input devices:"
     grep -H "" /sys/class/input/input*/name 2>/dev/null || true
     echo ""
-    echo "Network interfaces:"
-    ip -br addr 2>/dev/null || ifconfig -a 2>/dev/null | grep -E "^[a-z]|inet " || true
-    echo ""
-    echo "Type 'poweroff -f' or 'reboot -f' to restart ThinkPad."
+    echo "Type 'poweroff -f' or 'reboot -f' to restart."
     echo ""
 }
 
-echo "[init] running fastfetch banner" >/dev/kmsg 2>/dev/null
-if [ -c /dev/tty0 ]; then
-    clear >/dev/tty0 2>/dev/null
-    show_banner | tee /dev/tty0 /dev/kmsg >/dev/null 2>&1
-else
-    show_banner >/dev/kmsg 2>&1
-fi
-echo "[init] launching interactive bash shell" >/dev/kmsg 2>/dev/null
+echo "<6>[init] banner start" >/dev/kmsg
+show_banner >/dev/tty0 2>&1
+echo "<6>[init] banner done, launching bash on tty0" >/dev/kmsg
 
 SHELL_BIN=/bin/bash
 [ -x "$SHELL_BIN" ] || SHELL_BIN=/bin/sh
 
 while true; do
-    if [ -c /dev/tty0 ]; then
-        setsid cttyhack "$SHELL_BIN" -i </dev/tty0 >/dev/tty0 2>&1
-    else
-        setsid cttyhack "$SHELL_BIN" -i
-    fi
+    exec </dev/tty0 >/dev/tty0 2>&1
+    setsid cttyhack "$SHELL_BIN" -i
     sleep 1
 done
 """

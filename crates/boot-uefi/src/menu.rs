@@ -1,9 +1,11 @@
-//! Interactive UEFI / BIOS-style Boot Manager & Setup Utility for Silica.
+//! Modern GOP Pixel-Drawn UEFI Firmware & Boot Manager UI for Silica.
 //!
-//! Renders a clean color-highlighted TUI directly on UEFI `SimpleTextOutputProtocol`
-//! with arrow-key navigation, hotkey shortcuts, countdown timer, and live hardware settings.
+//! Renders a crisp dark-mode graphical interface directly to the UEFI GOP 32-bit
+//! linear framebuffer (with smooth gradient backdrop, geometric Silica crystal emblem,
+//! rounded cards, glowing selection border, toggle badges, and animated countdown bar).
 
 use core::ffi::c_void;
+use monitor::fb::FONT8X8;
 
 pub type EfiStatus = usize;
 pub const EFI_SUCCESS: EfiStatus = 0;
@@ -34,14 +36,22 @@ pub struct SimpleTextOutputProtocol {
     pub enable_cursor: extern "efiapi" fn(*mut Self, bool) -> EfiStatus,
 }
 
-// UEFI foreground / background color attributes: (bg << 4) | fg
-const ATTR_HEADER: usize = 0x1F; // White on Blue
-const ATTR_TITLE: usize = 0x0B;  // Light Cyan on Black
-const ATTR_NORMAL: usize = 0x07; // Light Gray on Black
-const ATTR_DIM: usize = 0x08;    // Dark Gray on Black
-const ATTR_SEL: usize = 0x30;    // Black on Cyan
-const ATTR_VALUE: usize = 0x0E;  // Yellow on Black
-const ATTR_FOOTER: usize = 0x1E; // Yellow on Blue
+// Modern dark theme palette (0x00RRGGBB)
+const COL_BG_TOP: u32 = 0x000A_0E1A;
+const COL_BG_BOT: u32 = 0x0013_1C31;
+const COL_HEADER: u32 = 0x000F_172A;
+const COL_DIVIDER: u32 = 0x001E_293B;
+const COL_CARD: u32 = 0x0016_2036;
+const COL_CARD_BORDER: u32 = 0x0026_3652;
+const COL_CARD_SEL: u32 = 0x001C_2E4A;
+const COL_ACCENT: u32 = 0x0038_BDF8;     // Sky cyan
+const COL_ACCENT_DIM: u32 = 0x000E_A5E9; // Deep cyan
+const COL_TEXT: u32 = 0x00F8_FAFC;       // Crisp white
+const COL_MUTED: u32 = 0x0094_A3B8;      // Slate gray
+const COL_BADGE_BG: u32 = 0x001E_293B;
+const COL_BADGE_ON: u32 = 0x0010_B981;   // Emerald
+const COL_BADGE_WARN: u32 = 0x00F5_9E0B; // Amber
+const COL_TRACK: u32 = 0x001E_293B;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BootAction {
@@ -71,7 +81,6 @@ impl BootSettings {
         }
     }
 
-    /// Build the Linux kernel command line from current BIOS settings.
     pub fn format_linux_cmdline<'a>(&self, buf: &'a mut [u8; 256]) -> &'a str {
         let mut pos = 0usize;
         let mut push = |s: &str| {
@@ -98,19 +107,195 @@ impl BootSettings {
     }
 }
 
-unsafe fn set_attr(out: *mut SimpleTextOutputProtocol, attr: usize) {
-    if !out.is_null() {
-        let _ = ((*out).set_attribute)(out, attr);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPage {
+    Main,
+    BootManager,
+    Setup,
+}
+
+/// Direct 32-bit UEFI GOP pixel canvas.
+struct GopCanvas {
+    base: *mut u32,
+    w: usize,
+    h: usize,
+    stride: usize, // in pixels
+}
+
+impl GopCanvas {
+    fn new(base_addr: u64, w: u32, h: u32, row_bytes: u32) -> Option<Self> {
+        if base_addr == 0 || w < 320 || h < 240 || row_bytes < w * 4 {
+            return None;
+        }
+        Some(Self {
+            base: base_addr as *mut u32,
+            w: w as usize,
+            h: h as usize,
+            stride: (row_bytes / 4) as usize,
+        })
+    }
+
+    #[inline]
+    unsafe fn put_px(&self, x: usize, y: usize, col: u32) {
+        if x < self.w && y < self.h {
+            core::ptr::write_volatile(self.base.add(y * self.stride + x), col);
+        }
+    }
+
+    unsafe fn fill_rect(&self, x0: usize, y0: usize, w: usize, h: usize, col: u32) {
+        let x1 = x0.saturating_add(w).min(self.w);
+        let y1 = y0.saturating_add(h).min(self.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let col64 = ((col as u64) << 32) | (col as u64);
+        for y in y0..y1 {
+            let row = self.base.add(y * self.stride);
+            let mut x = x0;
+            if (x & 1) != 0 && x < x1 {
+                core::ptr::write_volatile(row.add(x), col);
+                x += 1;
+            }
+            let row64 = row as *mut u64;
+            while x + 2 <= x1 {
+                core::ptr::write_volatile(row64.add(x >> 1), col64);
+                x += 2;
+            }
+            if x < x1 {
+                core::ptr::write_volatile(row.add(x), col);
+            }
+        }
+    }
+
+    unsafe fn fill_vgrad(&self, y0: usize, y1: usize, top: u32, bot: u32) {
+        let y1 = y1.min(self.h);
+        let span = y1.saturating_sub(y0).max(1);
+        let (r0, g0, b0) = ((top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF);
+        let (r1, g1, b1) = ((bot >> 16) & 0xFF, (bot >> 8) & 0xFF, bot & 0xFF);
+        for y in y0..y1 {
+            let t = y - y0;
+            let r = (r0 as i32 + ((r1 as i32 - r0 as i32) * t as i32) / span as i32) as u32;
+            let g = (g0 as i32 + ((g1 as i32 - g0 as i32) * t as i32) / span as i32) as u32;
+            let b = (b0 as i32 + ((b1 as i32 - b0 as i32) * t as i32) / span as i32) as u32;
+            let col = (r << 16) | (g << 8) | b;
+            self.fill_rect(0, y, self.w, 1, col);
+        }
+    }
+
+    /// Rounded rectangle (4px corner chamfer for crisp modern look without slow sqrt).
+    unsafe fn draw_round_card(
+        &self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        bg: u32,
+        border: u32,
+        border_w: usize,
+    ) {
+        if w < 12 || h < 12 {
+            return;
+        }
+        // Fill interior with chamfered 4px corners
+        self.fill_rect(x + 4, y, w - 8, h, bg);
+        self.fill_rect(x + 2, y + 1, w - 4, h - 2, bg);
+        self.fill_rect(x + 1, y + 2, w - 2, h - 4, bg);
+        self.fill_rect(x, y + 4, w, h - 8, bg);
+
+        // Top & bottom borders
+        self.fill_rect(x + 4, y, w - 8, border_w, border);
+        self.fill_rect(x + 4, y + h - border_w, w - 8, border_w, border);
+        // Left & right borders
+        self.fill_rect(x, y + 4, border_w, h - 8, border);
+        self.fill_rect(x + w - border_w, y + 4, border_w, h - 8, border);
+        // Corner pixels
+        for &(cx, cy) in &[
+            (x + 2, y + 1), (x + 3, y + 1), (x + 1, y + 2), (x + 1, y + 3),
+            (x + w - 3, y + 1), (x + w - 4, y + 1), (x + w - 2, y + 2), (x + w - 2, y + 3),
+            (x + 2, y + h - 2), (x + 3, y + h - 2), (x + 1, y + h - 3), (x + 1, y + h - 4),
+            (x + w - 3, y + h - 2), (x + w - 4, y + h - 2), (x + w - 2, y + h - 3), (x + w - 2, y + h - 4),
+        ] {
+            self.fill_rect(cx, cy, border_w, border_w, border);
+        }
+    }
+
+    /// Draw a clean geometric diamond/crystal Silica emblem.
+    unsafe fn draw_logo(&self, cx: usize, cy: usize, r: usize) {
+        for dy in -(r as isize)..=(r as isize) {
+            let span = (r as isize - dy.abs()) as usize;
+            let y = (cy as isize + dy) as usize;
+            let x0 = cx.saturating_sub(span);
+            let col = if dy < 0 { COL_ACCENT } else { COL_ACCENT_DIM };
+            self.fill_rect(x0, y, span * 2 + 1, 1, col);
+        }
+        // Inner bright core diamond
+        let ir = r / 2;
+        for dy in -(ir as isize)..=(ir as isize) {
+            let span = (ir as isize - dy.abs()) as usize;
+            let y = (cy as isize + dy) as usize;
+            let x0 = cx.saturating_sub(span);
+            self.fill_rect(x0, y, span * 2 + 1, 1, COL_TEXT);
+        }
+    }
+
+    unsafe fn draw_text(&self, x: usize, y: usize, s: &str, col: u32, scale: usize) {
+        let step = 8 * scale;
+        for (i, b) in s.bytes().enumerate() {
+            let idx = if (0x20..=0x7E).contains(&b) {
+                (b - 0x20) as usize
+            } else {
+                0
+            };
+            let glyph = FONT8X8[idx];
+            let gx0 = x + i * step;
+            if gx0 + step > self.w {
+                break;
+            }
+            for (gy, bits) in glyph.iter().enumerate() {
+                if *bits == 0 {
+                    continue;
+                }
+                let py = y + gy * scale;
+                for gx in 0..8usize {
+                    if (bits & (0x80 >> gx)) != 0 {
+                        if scale == 1 {
+                            self.put_px(gx0 + gx, py, col);
+                        } else {
+                            self.fill_rect(gx0 + gx * scale, py, scale, scale, col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_pill(&self, x: usize, y: usize, text: &str, bg: u32, fg: u32, scale: usize) {
+        let tw = text.len() * 8 * scale;
+        let pw = tw + 24;
+        let ph = 8 * scale + 14;
+        self.draw_round_card(x, y, pw, ph, bg, bg, 1);
+        self.draw_text(x + 12, y + 7, text, fg, scale);
     }
 }
 
-unsafe fn set_pos(out: *mut SimpleTextOutputProtocol, col: usize, row: usize) {
-    if !out.is_null() {
-        let _ = ((*out).set_cursor_position)(out, col, row);
+fn fmt_u32<'a>(mut v: u32, buf: &'a mut [u8; 16]) -> &'a str {
+    if v == 0 {
+        return "0";
     }
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    while v > 0 && len < 16 {
+        tmp[len] = b'0' + (v % 10) as u8;
+        v /= 10;
+        len += 1;
+    }
+    for i in 0..len {
+        buf[i] = tmp[len - 1 - i];
+    }
+    core::str::from_utf8(&buf[..len]).unwrap_or("0")
 }
 
-unsafe fn print_ascii(out: *mut SimpleTextOutputProtocol, s: &str) {
+unsafe fn print_ascii_serial(out: *mut SimpleTextOutputProtocol, s: &str) {
     if out.is_null() {
         return;
     }
@@ -142,291 +327,294 @@ unsafe fn print_ascii(out: *mut SimpleTextOutputProtocol, s: &str) {
     }
 }
 
-unsafe fn print_u32(out: *mut SimpleTextOutputProtocol, mut v: u32) {
-    let mut tmp = [0u8; 16];
-    let mut len = 0usize;
-    if v == 0 {
-        print_ascii(out, "0");
-        return;
+unsafe fn draw_chrome(c: &GopCanvas, subtitle: &str, footer: &str) {
+    // Smooth dark gradient background
+    c.fill_vgrad(0, c.h, COL_BG_TOP, COL_BG_BOT);
+
+    // Top bar
+    let bar_h = 84;
+    c.fill_rect(0, 0, c.w, bar_h, COL_HEADER);
+    c.fill_rect(0, bar_h, c.w, 2, COL_DIVIDER);
+
+    // Crystal logo + SILICA title
+    c.draw_logo(48, bar_h / 2, 18);
+    c.draw_text(82, 20, "SILICA", COL_TEXT, 3);
+    c.draw_text(84, 50, subtitle, COL_MUTED, 1);
+
+    // Right-side hardware pill
+    let mut res_buf = [0u8; 32];
+    let mut w_b = [0u8; 16];
+    let mut h_b = [0u8; 16];
+    let ws = fmt_u32(c.w as u32, &mut w_b);
+    let hs = fmt_u32(c.h as u32, &mut h_b);
+    let mut p = 0usize;
+    for part in ["x86_64 -> ARM64  |  ", ws, "x", hs] {
+        let pb = part.as_bytes();
+        let n = pb.len().min(res_buf.len() - p);
+        res_buf[p..p + n].copy_from_slice(&pb[..n]);
+        p += n;
     }
-    while v > 0 && len < tmp.len() {
-        tmp[len] = b'0' + (v % 10) as u8;
-        v /= 10;
-        len += 1;
+    let res_str = core::str::from_utf8(&res_buf[..p]).unwrap_or("x86_64 -> ARM64");
+    let pill_w = res_str.len() * 8 + 24;
+    if c.w > pill_w + 32 {
+        c.draw_pill(c.w - pill_w - 32, 26, res_str, COL_BADGE_BG, COL_ACCENT, 1);
     }
-    let mut rev = [0u8; 16];
-    for k in 0..len {
-        rev[k] = tmp[len - 1 - k];
-    }
-    if let Ok(s) = core::str::from_utf8(&rev[..len]) {
-        print_ascii(out, s);
-    }
+
+    // Bottom footer bar
+    let foot_h = 46;
+    c.fill_rect(0, c.h - foot_h, c.w, foot_h, COL_HEADER);
+    c.fill_rect(0, c.h - foot_h, c.w, 1, COL_DIVIDER);
+    c.draw_text(36, c.h - foot_h + 15, footer, COL_MUTED, 2);
 }
 
-unsafe fn draw_frame(
-    out: *mut SimpleTextOutputProtocol,
-    title: &str,
-    footer: &str,
-    gop_w: u32,
-    gop_h: u32,
-) {
-    set_attr(out, ATTR_NORMAL);
-    let _ = ((*out).clear_screen)(out);
-    let _ = ((*out).enable_cursor)(out, false);
+unsafe fn draw_countdown_bar(c: &GopCanvas, ticks: Option<u32>, max_ticks: u32, settings: &BootSettings) {
+    let card_w = (c.w.saturating_sub(120)).min(840);
+    let cx = (c.w - card_w) / 2;
+    let y = c.h.saturating_sub(112);
 
-    // Top banner bar
-    set_pos(out, 0, 0);
-    set_attr(out, ATTR_HEADER);
-    print_ascii(out, "                                                                                ");
-    set_pos(out, 2, 0);
-    print_ascii(out, title);
+    // Clear strip
+    c.fill_rect(cx, y - 4, card_w, 54, COL_BG_BOT);
 
-    // Sub-header hardware line
-    set_pos(out, 2, 2);
-    set_attr(out, ATTR_TITLE);
-    print_ascii(out, "Silica Bare-Metal Ring 0 Multi-ISA Firmware  |  x86_64 Host -> ARM64 Guest");
-    set_pos(out, 2, 3);
-    set_attr(out, ATTR_DIM);
-    print_ascii(out, "Display GOP: ");
-    print_u32(out, gop_w);
-    print_ascii(out, "x");
-    print_u32(out, gop_h);
-    print_ascii(out, "   |   MMU: Hardware Shadow 4KB/16KB   |   ISA: x86_64-v3+JIT");
+    if let Some(t) = ticks {
+        let mut s_buf = [0u8; 16];
+        let secs = (t + 19) / 20;
+        let ss = fmt_u32(secs, &mut s_buf);
+        let target = if settings.default_linux { "ARM64 Linux" } else { "macOS 15.5" };
+        c.draw_text(cx, y, "Auto-booting ", COL_MUTED, 2);
+        c.draw_text(cx + 13 * 16, y, target, COL_ACCENT, 2);
+        c.draw_text(cx + (13 + target.len()) * 16, y, " in ", COL_MUTED, 2);
+        c.draw_text(cx + (17 + target.len()) * 16, y, ss, COL_BADGE_WARN, 2);
+        c.draw_text(cx + (17 + target.len() + ss.len()) * 16, y, "s", COL_BADGE_WARN, 2);
 
-    // Box border
-    set_attr(out, ATTR_TITLE);
-    set_pos(out, 2, 5);
-    print_ascii(out, "+----------------------------------------------------------------------------+");
-    for row in 6..18 {
-        set_pos(out, 2, row);
-        print_ascii(out, "|                                                                            |");
-    }
-    set_pos(out, 2, 18);
-    print_ascii(out, "+----------------------------------------------------------------------------+");
-
-    // Footer bar
-    set_pos(out, 0, 21);
-    set_attr(out, ATTR_FOOTER);
-    print_ascii(out, "                                                                                ");
-    set_pos(out, 1, 21);
-    print_ascii(out, footer);
-    set_attr(out, ATTR_NORMAL);
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MenuPage {
-    Main,
-    BootManager,
-    Setup,
-}
-
-unsafe fn draw_main_menu(
-    out: *mut SimpleTextOutputProtocol,
-    selected: usize,
-    countdown: Option<u32>,
-    settings: &BootSettings,
-    gop_w: u32,
-    gop_h: u32,
-) {
-    draw_frame(
-        out,
-        "SILICA UEFI FIRMWARE v0.2  (Multi-ISA Ring 0 Platform)",
-        " [Up/Down] Move    [Enter] Open    [B] Boot Manager    [S] Setup    [R] Reboot ",
-        gop_w,
-        gop_h,
-    );
-
-    let items: [&str; 3] = [
-        "  > Boot Manager          (Select OS: ARM64 Linux / macOS / GPU Test)       ",
-        "  > Silica Setup Utility  (RAM / Console / KPTI / Default Boot Settings)    ",
-        "  > Reboot System         (Hardware Reset)                                  ",
-    ];
-
-    set_pos(out, 4, 6);
-    set_attr(out, ATTR_TITLE);
-    print_ascii(out, "Main Menu:");
-
-    for (idx, label) in items.iter().enumerate() {
-        set_pos(out, 3, 8 + idx * 2);
-        if idx == selected {
-            set_attr(out, ATTR_SEL);
-        } else {
-            set_attr(out, ATTR_NORMAL);
-        }
-        print_ascii(out, label);
-    }
-
-    set_pos(out, 4, 15);
-    set_attr(out, ATTR_DIM);
-    print_ascii(out, "Default: ");
-    print_ascii(out, if settings.default_linux { "ARM64 Linux" } else { "macOS 15.5" });
-    print_ascii(out, "  |  RAM=");
-    print_u32(out, settings.linux_ram_mb as u32);
-    print_ascii(out, "MiB  KPTI=");
-    print_ascii(out, if settings.linux_kpti_off { "OFF" } else { "ON" });
-    print_ascii(out, "  Console=");
-    print_ascii(out, if settings.linux_fb_console { "GOP+UART" } else { "UART" });
-
-    set_pos(out, 4, 16);
-    if let Some(secs) = countdown {
-        set_attr(out, ATTR_VALUE);
-        print_ascii(out, "Auto-booting default OS in ");
-        print_u32(out, secs);
-        print_ascii(out, "s... (press any key for UEFI menu)      ");
+        // Progress bar track + smooth fill
+        let bar_y = y + 26;
+        c.fill_rect(cx, bar_y, card_w, 8, COL_TRACK);
+        let fill_w = (card_w * (t as usize)) / (max_ticks as usize).max(1);
+        c.fill_rect(cx, bar_y, fill_w, 8, COL_ACCENT);
     } else {
-        set_attr(out, ATTR_DIM);
-        print_ascii(out, "Auto-boot paused. Open Boot Manager or Setup Utility.            ");
+        c.draw_text(cx, y + 6, "Auto-boot paused  -  Use Arrow Keys & Enter", COL_MUTED, 2);
     }
-    set_attr(out, ATTR_NORMAL);
 }
 
-unsafe fn draw_boot_manager(
-    out: *mut SimpleTextOutputProtocol,
-    selected: usize,
-    settings: &BootSettings,
-    gop_w: u32,
-    gop_h: u32,
-) {
-    draw_frame(
-        out,
-        "SILICA BOOT MANAGER  (Select Bootable OS or Diagnostic)",
-        " [Up/Down] Select      [Enter] Boot Entry      [ESC] Back to Main Menu        ",
-        gop_w,
-        gop_h,
+unsafe fn draw_main_page(c: &GopCanvas, selected: usize, ticks: Option<u32>, settings: &BootSettings) {
+    draw_chrome(
+        c,
+        "UEFI Firmware v0.3  |  Bare-Metal Ring 0 Multi-ISA Platform",
+        "Up/Down: Navigate   Enter: Open   B: Boot Manager   S: Setup   R: Reboot",
     );
 
-    let items: [&str; 4] = [
-        "  1. ARM64 Linux (Alpine 6.12 aarch64 + fastfetch + bash)                   ",
-        "  2. macOS 15.5  (ARM64e Apple Silicon VirtualMac + Xe2 GPU)                ",
-        "  3. Intel Arc 130V GPU & TrackPoint 3-Second Fast-Test                     ",
-        "  <  Back to Main Menu                                                      ",
+    let card_w = (c.w.saturating_sub(120)).min(840);
+    let cx = (c.w - card_w) / 2;
+    let start_y = 136;
+
+    c.draw_text(cx, start_y - 30, "FIRMWARE MENU", COL_ACCENT, 2);
+
+    let items: [(&str, &str, &str); 3] = [
+        ("Boot Manager", "Launch ARM64 Linux, macOS 15.5, or Arc 130V GPU Fast-Test", "ENTER"),
+        ("Silica Setup Utility", "Configure Guest RAM, Display Console, KPTI, and Default OS", "SETUP"),
+        ("Reboot System", "Perform immediate x86_64 hardware reset", "RESET"),
     ];
 
-    set_pos(out, 4, 6);
-    set_attr(out, ATTR_TITLE);
-    print_ascii(out, "Boot Entries:");
-
-    for (idx, label) in items.iter().enumerate() {
-        set_pos(out, 3, 8 + idx);
-        if idx == selected {
-            set_attr(out, ATTR_SEL);
-        } else {
-            set_attr(out, ATTR_NORMAL);
+    let card_h = 92;
+    let gap = 18;
+    for (idx, (title, desc, tag)) in items.iter().enumerate() {
+        let y = start_y + idx * (card_h + gap);
+        let is_sel = idx == selected;
+        let bg = if is_sel { COL_CARD_SEL } else { COL_CARD };
+        let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
+        c.draw_round_card(cx, y, card_w, card_h, bg, border, if is_sel { 2 } else { 1 });
+        if is_sel {
+            c.fill_rect(cx + 2, y + 10, 6, card_h - 20, COL_ACCENT);
         }
-        print_ascii(out, label);
+        c.draw_text(cx + 28, y + 18, title, COL_TEXT, 2);
+        c.draw_text(cx + 28, y + 52, desc, COL_MUTED, 1);
+
+        let pill_bg = if is_sel { COL_ACCENT_DIM } else { COL_BADGE_BG };
+        let pill_fg = if is_sel { COL_TEXT } else { COL_MUTED };
+        let pw = tag.len() * 8 + 24;
+        c.draw_pill(cx + card_w - pw - 24, y + 30, tag, pill_bg, pill_fg, 1);
     }
 
-    set_pos(out, 4, 15);
-    set_attr(out, ATTR_DIM);
-    print_ascii(out, "Linux RAM=");
-    print_u32(out, settings.linux_ram_mb as u32);
-    print_ascii(out, "MiB  Console=");
-    print_ascii(out, if settings.linux_fb_console { "GOP+UART" } else { "UART" });
-    print_ascii(out, "  Init=");
-    print_ascii(out, if settings.linux_direct_sh { "/bin/sh" } else { "/init" });
-    set_attr(out, ATTR_NORMAL);
+    draw_countdown_bar(c, ticks, 60, settings);
 }
 
-unsafe fn draw_setup_menu(
-    out: *mut SimpleTextOutputProtocol,
-    selected: usize,
-    settings: &BootSettings,
-    gop_w: u32,
-    gop_h: u32,
-) {
-    draw_frame(
-        out,
-        "SILICA SETUP UTILITY  (Firmware & Guest Hardware Configuration)",
-        " [Up/Down] Select   [Enter/Space/Left/Right] Change Value   [ESC] Save & Back ",
-        gop_w,
-        gop_h,
+unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &BootSettings) {
+    draw_chrome(
+        c,
+        "Boot Manager  |  Select Guest Operating System or Hardware Diagnostic",
+        "Up/Down: Select   Enter: Boot   ESC: Back to Main Menu",
     );
 
-    set_pos(out, 4, 6);
-    set_attr(out, ATTR_TITLE);
-    print_ascii(out, "System & Guest Boot Parameters:");
+    let card_w = (c.w.saturating_sub(120)).min(840);
+    let cx = (c.w - card_w) / 2;
+    let start_y = 132;
 
-    let rows: [(&str, &str); 6] = [
+    c.draw_text(cx, start_y - 30, "BOOTABLE ENTRIES", COL_ACCENT, 2);
+
+    let items: [(&str, &str, &str, u32); 4] = [
         (
-            "Default Boot Entry      ",
-            if settings.default_linux { "[ARM64 Linux]" } else { "[macOS 15.5 ]" },
+            "ARM64 Linux (Alpine 6.12)",
+            "aarch64 Kernel + simpledrm GOP + VirtIO Kbd/Mouse/Net + fastfetch + bash",
+            "AARCH64",
+            COL_BADGE_ON,
         ),
         (
-            "Linux Guest RAM Size    ",
+            "macOS 15.5 (VirtualMac2,1)",
+            "ARM64e XNU Kernel + AppleParavirtGPU + Intel Arc 130V Xe2 Acceleration",
+            "ARM64E",
+            COL_ACCENT,
+        ),
+        (
+            "Arc 130V GPU & Input Fast-Test",
+            "3-Second Bare-Metal Xe2 Execlist BCS0/RCS0 & TrackPoint Hardware Check",
+            "DIAG",
+            COL_BADGE_WARN,
+        ),
+        (
+            "Back to Main Menu",
+            "Return to Silica UEFI Firmware top screen",
+            "ESC",
+            COL_MUTED,
+        ),
+    ];
+
+    let card_h = 82;
+    let gap = 14;
+    for (idx, (title, desc, tag, tag_col)) in items.iter().enumerate() {
+        let y = start_y + idx * (card_h + gap);
+        let is_sel = idx == selected;
+        let bg = if is_sel { COL_CARD_SEL } else { COL_CARD };
+        let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
+        c.draw_round_card(cx, y, card_w, card_h, bg, border, if is_sel { 2 } else { 1 });
+        if is_sel {
+            c.fill_rect(cx + 2, y + 10, 6, card_h - 20, COL_ACCENT);
+        }
+        c.draw_text(cx + 28, y + 16, title, COL_TEXT, 2);
+        c.draw_text(cx + 28, y + 48, desc, COL_MUTED, 1);
+
+        let pw = tag.len() * 8 + 24;
+        c.draw_pill(cx + card_w - pw - 24, y + 26, tag, COL_BADGE_BG, *tag_col, 1);
+    }
+
+    // Active Linux summary strip
+    let sy = start_y + 4 * (card_h + gap) + 12;
+    if sy + 20 < c.h - 50 {
+        let mut mb = [0u8; 16];
+        let mbs = fmt_u32(settings.linux_ram_mb as u32, &mut mb);
+        c.draw_text(cx, sy, "Linux Config: RAM=", COL_MUTED, 1);
+        c.draw_text(cx + 18 * 8, sy, mbs, COL_TEXT, 1);
+        c.draw_text(cx + (18 + mbs.len()) * 8, sy, " MiB  |  KPTI=", COL_MUTED, 1);
+        let kpti = if settings.linux_kpti_off { "OFF (Fast)" } else { "ON" };
+        c.draw_text(cx + (32 + mbs.len()) * 8, sy, kpti, COL_BADGE_ON, 1);
+    }
+}
+
+unsafe fn draw_setup_page(c: &GopCanvas, selected: usize, settings: &BootSettings) {
+    draw_chrome(
+        c,
+        "Silica Setup Utility  |  Firmware & Guest Hardware Parameters",
+        "Up/Down: Select   Enter/Space/Left/Right: Toggle   ESC: Save & Back",
+    );
+
+    let card_w = (c.w.saturating_sub(120)).min(840);
+    let cx = (c.w - card_w) / 2;
+    let start_y = 132;
+
+    c.draw_text(cx, start_y - 30, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
+
+    let rows: [(&str, &str, bool); 6] = [
+        (
+            "Default Boot OS",
+            if settings.default_linux { "ARM64 Linux" } else { "macOS 15.5" },
+            true,
+        ),
+        (
+            "Linux Guest RAM",
             match settings.linux_ram_mb {
-                512 => "[ 512 MiB   ]",
-                2048 => "[ 2048 MiB  ]",
-                _ => "[ 1024 MiB  ]",
+                512 => "512 MiB",
+                2048 => "2048 MiB",
+                _ => "1024 MiB",
             },
+            true,
         ),
         (
-            "Linux Display Console   ",
-            if settings.linux_fb_console { "[GOP + UART ]" } else { "[UART Only  ]" },
+            "Linux Display Console",
+            if settings.linux_fb_console { "GOP + Serial" } else { "Serial Only" },
+            settings.linux_fb_console,
         ),
         (
-            "Linux KPTI Isolation    ",
-            if settings.linux_kpti_off { "[OFF (Fast) ]" } else { "[ON         ]" },
+            "Linux KPTI Isolation",
+            if settings.linux_kpti_off { "OFF (Fast)" } else { "ON" },
+            settings.linux_kpti_off,
         ),
         (
-            "Linux Init Entrypoint   ",
-            if settings.linux_direct_sh { "[/bin/sh    ]" } else { "[/init      ]" },
+            "Linux Init Entrypoint",
+            if settings.linux_direct_sh { "/bin/sh" } else { "/init (Full)" },
+            !settings.linux_direct_sh,
         ),
-        ("Save & Return to Menu   ", "[   DONE    ]"),
+        ("Save & Return to Main Menu", "DONE", true),
     ];
 
-    for (idx, (k, v)) in rows.iter().enumerate() {
-        set_pos(out, 4, 8 + idx);
-        if idx == selected {
-            set_attr(out, ATTR_SEL);
-            print_ascii(out, " > ");
-            print_ascii(out, k);
-            print_ascii(out, " : ");
-            print_ascii(out, v);
-            print_ascii(out, "                         ");
-        } else {
-            set_attr(out, ATTR_NORMAL);
-            print_ascii(out, "   ");
-            print_ascii(out, k);
-            print_ascii(out, " : ");
-            set_attr(out, ATTR_VALUE);
-            print_ascii(out, v);
+    let row_h = 58;
+    let gap = 10;
+    for (idx, (label, val, highlight)) in rows.iter().enumerate() {
+        let y = start_y + idx * (row_h + gap);
+        let is_sel = idx == selected;
+        let bg = if is_sel { COL_CARD_SEL } else { COL_CARD };
+        let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
+        c.draw_round_card(cx, y, card_w, row_h, bg, border, if is_sel { 2 } else { 1 });
+        if is_sel {
+            c.fill_rect(cx + 2, y + 8, 6, row_h - 16, COL_ACCENT);
         }
-    }
+        c.draw_text(cx + 28, y + 20, label, COL_TEXT, 2);
 
-    set_pos(out, 4, 16);
-    set_attr(out, ATTR_DIM);
-    print_ascii(out, "Changes apply immediately to this boot session.");
-    set_attr(out, ATTR_NORMAL);
+        let vcol = if *highlight { COL_BADGE_ON } else { COL_BADGE_WARN };
+        let pw = val.len() * 16 + 24;
+        c.draw_pill(cx + card_w - pw - 20, y + 14, val, COL_BADGE_BG, vcol, 2);
+    }
 }
 
-/// Run the interactive UEFI/BIOS Boot Manager & Setup Utility.
-/// Returns the selected `BootAction` along with the active `BootSettings`.
+/// Run the modern GOP pixel-drawn UEFI Boot Manager & Setup Utility.
 pub unsafe fn run_boot_menu(
     con_in: *mut SimpleTextInputProtocol,
     con_out: *mut SimpleTextOutputProtocol,
     stall: extern "efiapi" fn(usize) -> EfiStatus,
+    gop_base: u64,
     gop_w: u32,
     gop_h: u32,
+    gop_row_bytes: u32,
 ) -> (BootAction, BootSettings) {
     let mut settings = BootSettings::default_settings();
     if con_in.is_null() {
         return (BootAction::MacOs, settings);
     }
 
-    // Print a single-line serial/console tag so automated QEMU tests can also match `[L]=ARM64 Linux`
-    print_ascii(
+    // Emit single-line serial marker so headless QEMU automation can send `[L]` cleanly
+    print_ascii_serial(
         con_out,
-        "[Silica] [L]=ARM64 Linux | [SPACE]/[G]=GPU Fast-Test | [ENTER]=macOS (2s)...\n",
+        "[Silica] [L]=ARM64 Linux | [M]=macOS | [G]=GPU Fast-Test | [B]=Boot Manager\n",
     );
+
+    let canvas = GopCanvas::new(gop_base, gop_w, gop_h, gop_row_bytes);
+    if !con_out.is_null() {
+        let _ = ((*con_out).enable_cursor)(con_out, false);
+    }
 
     let mut page = MenuPage::Main;
     let mut main_sel: usize = 0;
     let mut boot_sel: usize = if settings.default_linux { 0 } else { 1 };
     let mut setup_sel: usize = 0;
-    let mut countdown_ticks: Option<u32> = Some(60); // 60 * 50ms = 3.0 seconds
-    let mut last_secs: u32 = 3;
+    let mut countdown_ticks: Option<u32> = Some(60); // 3.0 seconds
 
-    draw_main_menu(con_out, main_sel, Some(3), &settings, gop_w, gop_h);
+    if let Some(ref c) = canvas {
+        draw_main_page(c, main_sel, countdown_ticks, &settings);
+    }
+
+    let clear_to_dark = |canvas: &Option<GopCanvas>| {
+        if let Some(c) = canvas {
+            c.fill_rect(0, 0, c.w, c.h, 0x0000_0000);
+        }
+    };
 
     loop {
         let mut key = EfiInputKey {
@@ -434,38 +622,39 @@ pub unsafe fn run_boot_menu(
             unicode_char: 0,
         };
         if ((*con_in).read_key_stroke)(con_in, &mut key) == EFI_SUCCESS {
-            countdown_ticks = None; // Any keypress pauses countdown
+            let was_counting = countdown_ticks.is_some();
+            countdown_ticks = None;
             let sc = key.scan_code;
             let ch = key.unicode_char;
 
             match page {
                 MenuPage::Main => {
-                    // Direct hidden hotkeys (still convenient for automated tests)
                     if ch == b'l' as u16 || ch == b'L' as u16 {
-                        set_attr(con_out, ATTR_NORMAL);
-                        let _ = ((*con_out).clear_screen)(con_out);
+                        clear_to_dark(&canvas);
                         return (BootAction::Linux, settings);
                     }
                     if ch == b'm' as u16 || ch == b'M' as u16 {
-                        set_attr(con_out, ATTR_NORMAL);
-                        let _ = ((*con_out).clear_screen)(con_out);
+                        clear_to_dark(&canvas);
                         return (BootAction::MacOs, settings);
                     }
                     if ch == b'g' as u16 || ch == b'G' as u16 {
-                        set_attr(con_out, ATTR_NORMAL);
-                        let _ = ((*con_out).clear_screen)(con_out);
+                        clear_to_dark(&canvas);
                         return (BootAction::GpuFastTest, settings);
                     }
                     if ch == b'b' as u16 || ch == b'B' as u16 {
                         page = MenuPage::BootManager;
                         boot_sel = if settings.default_linux { 0 } else { 1 };
-                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_boot_manager_page(c, boot_sel, &settings);
+                        }
                         continue;
                     }
                     if ch == b's' as u16 || ch == b'S' as u16 {
                         page = MenuPage::Setup;
                         setup_sel = 0;
-                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_setup_page(c, setup_sel, &settings);
+                        }
                         continue;
                     }
                     if ch == b'r' as u16 || ch == b'R' as u16 {
@@ -473,72 +662,93 @@ pub unsafe fn run_boot_menu(
                     }
                     if sc == 0x01 {
                         main_sel = if main_sel == 0 { 2 } else { main_sel - 1 };
-                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_main_page(c, main_sel, None, &settings);
+                        }
                     } else if sc == 0x02 {
                         main_sel = (main_sel + 1) % 3;
-                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_main_page(c, main_sel, None, &settings);
+                        }
                     } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
                         match main_sel {
                             0 => {
                                 page = MenuPage::BootManager;
                                 boot_sel = if settings.default_linux { 0 } else { 1 };
-                                draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                                if let Some(ref c) = canvas {
+                                    draw_boot_manager_page(c, boot_sel, &settings);
+                                }
                             }
                             1 => {
                                 page = MenuPage::Setup;
                                 setup_sel = 0;
-                                draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                                if let Some(ref c) = canvas {
+                                    draw_setup_page(c, setup_sel, &settings);
+                                }
                             }
                             _ => return (BootAction::Reboot, settings),
+                        }
+                    } else if was_counting {
+                        if let Some(ref c) = canvas {
+                            draw_countdown_bar(c, None, 60, &settings);
                         }
                     }
                 }
                 MenuPage::BootManager => {
                     if sc == 0x17 {
-                        // ESC -> back to Main Menu
                         page = MenuPage::Main;
-                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_main_page(c, main_sel, None, &settings);
+                        }
                     } else if sc == 0x01 {
                         boot_sel = if boot_sel == 0 { 3 } else { boot_sel - 1 };
-                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_boot_manager_page(c, boot_sel, &settings);
+                        }
                     } else if sc == 0x02 {
                         boot_sel = (boot_sel + 1) % 4;
-                        draw_boot_manager(con_out, boot_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_boot_manager_page(c, boot_sel, &settings);
+                        }
                     } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
                         match boot_sel {
                             0 => {
-                                set_attr(con_out, ATTR_NORMAL);
-                                let _ = ((*con_out).clear_screen)(con_out);
+                                clear_to_dark(&canvas);
                                 return (BootAction::Linux, settings);
                             }
                             1 => {
-                                set_attr(con_out, ATTR_NORMAL);
-                                let _ = ((*con_out).clear_screen)(con_out);
+                                clear_to_dark(&canvas);
                                 return (BootAction::MacOs, settings);
                             }
                             2 => {
-                                set_attr(con_out, ATTR_NORMAL);
-                                let _ = ((*con_out).clear_screen)(con_out);
+                                clear_to_dark(&canvas);
                                 return (BootAction::GpuFastTest, settings);
                             }
                             _ => {
                                 page = MenuPage::Main;
-                                draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                                if let Some(ref c) = canvas {
+                                    draw_main_page(c, main_sel, None, &settings);
+                                }
                             }
                         }
                     }
                 }
                 MenuPage::Setup => {
                     if sc == 0x17 {
-                        // ESC -> save & back to Main Menu
                         page = MenuPage::Main;
-                        draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_main_page(c, main_sel, None, &settings);
+                        }
                     } else if sc == 0x01 {
                         setup_sel = if setup_sel == 0 { 5 } else { setup_sel - 1 };
-                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_setup_page(c, setup_sel, &settings);
+                        }
                     } else if sc == 0x02 {
                         setup_sel = (setup_sel + 1) % 6;
-                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_setup_page(c, setup_sel, &settings);
+                        }
                     } else if sc == 0x03 || sc == 0x04 || ch == b' ' as u16 || ch == b'\r' as u16 || ch == b'\n' as u16 {
                         match setup_sel {
                             0 => settings.default_linux = !settings.default_linux,
@@ -554,18 +764,21 @@ pub unsafe fn run_boot_menu(
                             4 => settings.linux_direct_sh = !settings.linux_direct_sh,
                             _ => {
                                 page = MenuPage::Main;
-                                draw_main_menu(con_out, main_sel, None, &settings, gop_w, gop_h);
+                                if let Some(ref c) = canvas {
+                                    draw_main_page(c, main_sel, None, &settings);
+                                }
                                 continue;
                             }
                         }
-                        draw_setup_menu(con_out, setup_sel, &settings, gop_w, gop_h);
+                        if let Some(ref c) = canvas {
+                            draw_setup_page(c, setup_sel, &settings);
+                        }
                     }
                 }
             }
         } else if let Some(ticks) = countdown_ticks {
             if ticks == 0 {
-                set_attr(con_out, ATTR_NORMAL);
-                let _ = ((*con_out).clear_screen)(con_out);
+                clear_to_dark(&canvas);
                 let act = if settings.default_linux {
                     BootAction::Linux
                 } else {
@@ -575,12 +788,10 @@ pub unsafe fn run_boot_menu(
             }
             let next_ticks = ticks - 1;
             countdown_ticks = Some(next_ticks);
-            let secs = (next_ticks + 19) / 20;
-            if secs != last_secs {
-                last_secs = secs;
-                draw_main_menu(con_out, main_sel, Some(secs), &settings, gop_w, gop_h);
+            if let Some(ref c) = canvas {
+                draw_countdown_bar(c, Some(next_ticks), 60, &settings);
             }
         }
-        let _ = stall(50_000); // 50ms
+        let _ = stall(50_000); // 50ms -> smooth 20 FPS progress bar
     }
 }

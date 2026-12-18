@@ -791,13 +791,15 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         discover_gop(bs, &mut boot_args);
         discover_madt_apic_ids(system_table, &mut com);
 
-        // 1.5. Interactive UEFI / BIOS Boot Manager & Setup Utility
+        // 1.5. Modern GOP Pixel-Drawn UEFI Firmware & Boot Manager UI
         let (action, settings) = menu::run_boot_menu(
             con_in,
             con_out,
             (*bs).stall,
+            boot_args.video.v_base_addr,
             boot_args.video.v_width as u32,
             boot_args.video.v_height as u32,
+            boot_args.video.v_row_bytes as u32,
         );
         if action == BootAction::Reboot {
             core::arch::asm!(
