@@ -333,6 +333,24 @@ pub fn mouse_gic_intid() -> u32 {
     unsafe { (*core::ptr::addr_of!(VMOUSE)).gic_intid }
 }
 
+#[inline]
+pub fn is_irq_asserted() -> bool {
+    unsafe { (*core::ptr::addr_of!(VINPUT)).isr_status != 0 }
+}
+
+#[inline]
+pub fn is_mouse_irq_asserted() -> bool {
+    unsafe { (*core::ptr::addr_of!(VMOUSE)).isr_status != 0 }
+}
+
+/// Snapshot `(mouse_events_sent, avail_eventq_slots)` for live HUD telemetry.
+pub fn mouse_stats() -> (u64, u16) {
+    unsafe {
+        let m = &*core::ptr::addr_of!(VMOUSE);
+        (m.events_sent, avail_eventq_slots(m))
+    }
+}
+
 pub fn take_irq_pending() -> bool {
     unsafe {
         let s = &mut *core::ptr::addr_of_mut!(VINPUT);
@@ -813,7 +831,19 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
         let mouse = &mut *core::ptr::addr_of_mut!(VMOUSE);
         let kbd_ready = kbd.active && (kbd.device_status & VIRTIO_STATUS_DRIVER_OK) != 0 && kbd.queues[0].enabled;
         let mouse_ready = mouse.active && (mouse.device_status & VIRTIO_STATUS_DRIVER_OK) != 0 && mouse.queues[0].enabled;
+        if !PS2_PRESENT {
+            return (None, None);
+        }
         if !kbd_ready && !mouse_ready {
+            // Drain any stale boot-time keystrokes / TrackPoint bytes so the ThinkPad i8042 EC
+            // output buffer never stays full and stalls AUX streaming while macOS boots.
+            for _ in 0..8 {
+                let st = inb(0x64);
+                if st == 0xFF || (st & 1) == 0 {
+                    break;
+                }
+                let _ = inb(0x60);
+            }
             return (None, None);
         }
 
@@ -824,19 +854,16 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
         let mut mouse_btn_dirty = false;
         let mut mouse_btn_new = mouse.mouse_buttons;
 
-        if !PS2_PRESENT {
-            return (None, None);
-        }
-        // If mouse just became DRIVER_OK and early init didn't get 0xFA ACK on 0xF4,
-        // re-enable AUX streaming once now that the ThinkPad EC has finished settling.
+        // When macOS `AppleVirtIOInputMouse` first reaches DRIVER_OK, flush any stale boot bytes
+        // and re-arm AUX data reporting (0xF4) so ThinkPad TrackPoint streaming is guaranteed live.
         if mouse_ready && !PS2_MOUSE_REARMED {
             PS2_MOUSE_REARMED = true;
-            if PS2_AUX_ACK_EN != 0xFA {
-                if let Some(ack) = ps2_mouse_cmd_retry(0xF4, 3) {
-                    PS2_AUX_ACK_EN = ack as u16;
-                }
-                i8042_flush();
+            mouse.mouse_idx = 0;
+            i8042_flush();
+            if let Some(ack) = ps2_mouse_cmd_retry(0xF4, 3) {
+                PS2_AUX_ACK_EN = ack as u16;
             }
+            i8042_flush();
         }
         for _ in 0..32 {
             let status = inb(0x64);
@@ -907,10 +934,10 @@ pub fn poll_ps2() -> (Option<u32>, Option<u32>) {
             if avail_eventq_slots(mouse) >= needed {
                 let mut sent = false;
                 if mouse_dx != 0 {
-                    sent |= push_event(mouse, EV_REL, REL_X, mouse_dx as u32);
+                    sent |= push_event(mouse, EV_REL, REL_X, mouse_dx.clamp(-127, 127) as u32);
                 }
                 if mouse_dy != 0 {
-                    sent |= push_event(mouse, EV_REL, REL_Y, mouse_dy as u32);
+                    sent |= push_event(mouse, EV_REL, REL_Y, mouse_dy.clamp(-127, 127) as u32);
                 }
                 if mouse_btn_dirty {
                     let diff = mouse_btn_new ^ mouse.mouse_buttons;

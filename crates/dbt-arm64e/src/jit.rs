@@ -335,6 +335,37 @@ fn emit_shift_imm(asm: &mut X64Emitter, reg: Reg64, shift: ShiftOp, amount: u8, 
     }
 }
 
+/// Inline ARM64 TBI0 (Top Byte Ignore) strip for EL0 user data pointers (`guest_pc >> 63 == 0`).
+/// Clears bits `[63:56]` in 2 cycles without touching `SP` (rn == 31), eliminating hundreds of
+/// thousands of Ring 0 `#GP` traps per second on Objective-C / libmalloc tagged pointers while
+/// preserving bit 55 (so invalid kernel-space dereferences from EL0 still stay non-canonical and trap!).
+#[inline]
+fn emit_strip_tbi0_el0(asm: &mut X64Emitter, reg: Reg64, rn: u8, is_el0: bool) {
+    if is_el0 && rn != 31 {
+        asm.shl_ri(reg, 8);
+        asm.shr_ri(reg, 8);
+    }
+}
+
+/// Prepare an EL0 TBI0-stripped effective address register without clobbering `base` when
+/// `has_writeback` is true (preserving the architectural TBI0 top byte in written-back `Rn`).
+#[inline]
+fn emit_mem_base(asm: &mut X64Emitter, base: Reg64, rn: u8, is_el0: bool, has_writeback: bool) -> Reg64 {
+    if !is_el0 || rn == 31 {
+        return base;
+    }
+    if has_writeback {
+        asm.mov_rr(Reg64::R10, base);
+        asm.shl_ri(Reg64::R10, 8);
+        asm.shr_ri(Reg64::R10, 8);
+        Reg64::R10
+    } else {
+        asm.shl_ri(base, 8);
+        asm.shr_ri(base, 8);
+        base
+    }
+}
+
 /// Fast-stub PAC canonicalization respecting ARM64e TBI0=1 (Top Byte Ignore for EL0 data):
 /// - If bit 55 == 0 (user pointer): strip PAC bits [55:48] while preserving TBI top byte [63:56].
 /// - If bit 55 == 1 (kernel pointer): restore canonical upper bits [63:48] = 0xFFFF.
@@ -383,6 +414,7 @@ where
     asm.mov_rr(Reg64::Rbx, Reg64::Rdi);
     let body_offset = asm.len();
 
+    let is_el0 = (guest_pc >> 63) == 0;
     let mut cur_pc = guest_pc;
     let mut insn_count = 0usize;
     let mut exit_reason = ExitReason::NextBlock;
@@ -456,16 +488,17 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 let step = if is_64 { 8 } else { 4 };
                 if is_64 {
-                    asm.mov_rm(Reg64::Rax, Reg64::Rcx, mem_disp);
-                    asm.mov_rm(Reg64::R8, Reg64::Rcx, mem_disp + step);
+                    asm.mov_rm(Reg64::Rax, mem_reg, mem_disp);
+                    asm.mov_rm(Reg64::R8, mem_reg, mem_disp + step);
                 } else if signed_word {
-                    asm.movsxd_rm(Reg64::Rax, Reg64::Rcx, mem_disp);
-                    asm.movsxd_rm(Reg64::R8, Reg64::Rcx, mem_disp + step);
+                    asm.movsxd_rm(Reg64::Rax, mem_reg, mem_disp);
+                    asm.movsxd_rm(Reg64::R8, mem_reg, mem_disp + step);
                 } else {
-                    asm.mov32_rm(Reg64::Rax, Reg64::Rcx, mem_disp);
-                    asm.mov32_rm(Reg64::R8, Reg64::Rcx, mem_disp + step);
+                    asm.mov32_rm(Reg64::Rax, mem_reg, mem_disp);
+                    asm.mov32_rm(Reg64::R8, mem_reg, mem_disp + step);
                 }
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
@@ -489,15 +522,16 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 load_gpr(&mut asm, Reg64::Rax, rt, false);
                 load_gpr(&mut asm, Reg64::R8, rt2, false);
                 let step = if is_64 { 8 } else { 4 };
                 if is_64 {
-                    asm.mov_mr(Reg64::Rcx, mem_disp, Reg64::Rax);
-                    asm.mov_mr(Reg64::Rcx, mem_disp + step, Reg64::R8);
+                    asm.mov_mr(mem_reg, mem_disp, Reg64::Rax);
+                    asm.mov_mr(mem_reg, mem_disp + step, Reg64::R8);
                 } else {
-                    asm.mov32_mr(Reg64::Rcx, mem_disp, Reg64::Rax);
-                    asm.mov32_mr(Reg64::Rcx, mem_disp + step, Reg64::R8);
+                    asm.mov32_mr(mem_reg, mem_disp, Reg64::Rax);
+                    asm.mov32_mr(mem_reg, mem_disp + step, Reg64::R8);
                 }
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
@@ -1299,11 +1333,13 @@ where
             }
             Insn::LdrUoff { rt, rn, offset, size_bytes, signed, target_64 } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, offset as i32, size_bytes, signed);
                 store_gpr(&mut asm, rt, Reg64::Rax, false, target_64);
             }
             Insn::StrUoff { rt, rn, offset, size_bytes } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 load_gpr(&mut asm, Reg64::Rax, rt, false);
                 emit_store_mem(&mut asm, Reg64::Rcx, offset as i32, Reg64::Rax, size_bytes);
             }
@@ -1314,7 +1350,8 @@ where
                     asm.mov_ri64(Reg64::Rdx, simm as u64);
                     asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
                 }
-                emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, 8, false);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, writeback);
+                emit_load_mem(&mut asm, Reg64::Rax, mem_reg, 0, 8, false);
                 store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                 if writeback {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
@@ -1322,11 +1359,13 @@ where
             }
             Insn::Ldur { rt, rn, simm, size_bytes, signed, target_64 } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, simm as i32, size_bytes, signed);
                 store_gpr(&mut asm, rt, Reg64::Rax, false, target_64);
             }
             Insn::Stur { rt, rn, simm, size_bytes } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 load_gpr(&mut asm, Reg64::Rax, rt, false);
                 emit_store_mem(&mut asm, Reg64::Rcx, simm as i32, Reg64::Rax, size_bytes);
             }
@@ -1336,7 +1375,8 @@ where
                     asm.mov_ri64(Reg64::Rdx, simm as u64);
                     asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
                 }
-                emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, size_bytes, signed);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, true);
+                emit_load_mem(&mut asm, Reg64::Rax, mem_reg, 0, size_bytes, signed);
                 if pre_index {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -1353,8 +1393,9 @@ where
                     asm.mov_ri64(Reg64::Rdx, simm as u64);
                     asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
                 }
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, true);
                 load_gpr(&mut asm, Reg64::Rax, rt, false);
-                emit_store_mem(&mut asm, Reg64::Rcx, 0, Reg64::Rax, size_bytes);
+                emit_store_mem(&mut asm, mem_reg, 0, Reg64::Rax, size_bytes);
                 if pre_index {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -1379,6 +1420,7 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, size_bytes, signed);
                 store_gpr(&mut asm, rt, Reg64::Rax, false, target_64);
             }
@@ -1397,11 +1439,13 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 load_gpr(&mut asm, Reg64::Rax, rt, false);
                 emit_store_mem(&mut asm, Reg64::Rcx, 0, Reg64::Rax, size_bytes);
             }
             Insn::Ldxr { rt, rn, size_bytes } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, size_bytes, false);
                 asm.mov_mr(Reg64::Rbx, CpuState::OFF_EXCL_ADDR, Reg64::Rcx);
                 asm.mov_mr(Reg64::Rbx, CpuState::OFF_EXCL_VAL, Reg64::Rax);
@@ -1410,6 +1454,7 @@ where
             Insn::Stxr { rs, rt, rn, size_bytes } => {
                 // Verify exclusive reservation address matches Rn, then hardware-atomic LOCK CMPXCHG (1/2/4/8B)
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 asm.mov_rm(Reg64::R8, Reg64::Rbx, CpuState::OFF_EXCL_ADDR);
                 asm.cmp_rr(Reg64::Rcx, Reg64::R8, true);
                 let jne_fail = asm.jcc_rel8_placeholder(0x5); // JNE -> fail (status=1)
@@ -1431,6 +1476,7 @@ where
             }
             Insn::Ldxp { rt, rt2, rn, is_64 } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 if !is_64 {
                     emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, 8, false);
                     asm.mov_mr(Reg64::Rbx, CpuState::OFF_EXCL_ADDR, Reg64::Rcx);
@@ -1452,6 +1498,7 @@ where
             Insn::Stxp { rs, rt, rt2, rn, is_64 } => {
                 if !is_64 {
                     load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                    emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                     asm.mov_rm(Reg64::R8, Reg64::Rbx, CpuState::OFF_EXCL_ADDR);
                     asm.cmp_rr(Reg64::Rcx, Reg64::R8, true);
                     let jne_fail = asm.jcc_rel8_placeholder(0x5);
@@ -1474,6 +1521,7 @@ where
                     store_gpr(&mut asm, rs, Reg64::R8, false, false);
                 } else {
                     load_gpr(&mut asm, Reg64::R8, rn, true);
+                    emit_strip_tbi0_el0(&mut asm, Reg64::R8, rn, is_el0);
                     asm.mov_rm(Reg64::R9, Reg64::Rbx, CpuState::OFF_EXCL_ADDR);
                     asm.cmp_rr(Reg64::R8, Reg64::R9, true);
                     let jne_fail = asm.jcc_rel8_placeholder(0x5);
@@ -1499,6 +1547,7 @@ where
             Insn::Cas { rs, rt, rn, size_bytes } => {
                 // Hardware-atomic LSE Compare-and-Swap (1/2/4/8B) across all SMP cores
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 load_gpr(&mut asm, Reg64::Rax, rs, false);
                 load_gpr(&mut asm, Reg64::Rdx, rt, false);
                 asm.lock_cmpxchg_mr_size(Reg64::Rcx, Reg64::Rdx, size_bytes);
@@ -1516,6 +1565,7 @@ where
                 // - 64-bit pair (is_64=true):  single 128-bit `LOCK CMPXCHG16B [r8]`
                 if !is_64 {
                     load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                    emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                     asm.mov_ri64(Reg64::R10, 0xFFFF_FFFF);
                     load_gpr(&mut asm, Reg64::Rax, rs, false);
                     asm.and_rr(Reg64::Rax, Reg64::R10, true); // zero-extend lo32
@@ -1537,6 +1587,7 @@ where
                 } else {
                     // Save CpuState pointer (RBX) across CMPXCHG16B (which uses RCX:RBX as desired value)
                     load_gpr(&mut asm, Reg64::R8, rn, true);
+                    emit_strip_tbi0_el0(&mut asm, Reg64::R8, rn, is_el0);
                     load_gpr(&mut asm, Reg64::Rax, rs, false);
                     load_gpr(&mut asm, Reg64::Rdx, (rs + 1) & 31, false);
                     load_gpr(&mut asm, Reg64::R9, rt, false);
@@ -1551,6 +1602,7 @@ where
             }
             Insn::LdAtomic { rs, rt, rn, op, size_bytes } => {
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 if op == AtomicOp::Add && (size_bytes == 4 || size_bytes == 8) {
                     load_gpr(&mut asm, Reg64::Rax, rs, false);
                     asm.lock_xadd_mr(Reg64::Rcx, Reg64::Rax, size_bytes == 8);
@@ -1607,6 +1659,7 @@ where
             Insn::Swp { rs, rt, rn, size_bytes } => {
                 // LSE atomic swap -> single native `xchg` (8/16/32/64-bit)!
                 load_gpr(&mut asm, Reg64::Rcx, rn, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 load_gpr(&mut asm, Reg64::Rax, rs, false);
                 asm.xchg_mr_size(Reg64::Rcx, Reg64::Rax, size_bytes);
                 if size_bytes == 1 {
@@ -3392,7 +3445,8 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
-                emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, disp, size_bytes, false);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
+                emit_load_mem(&mut asm, Reg64::Rax, mem_reg, disp, size_bytes, false);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3416,8 +3470,9 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::vreg_offset(vt));
-                emit_store_mem(&mut asm, Reg64::Rcx, disp, Reg64::Rax, size_bytes);
+                emit_store_mem(&mut asm, mem_reg, disp, Reg64::Rax, size_bytes);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3442,6 +3497,7 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, 0, size_bytes, false);
                 asm.xor_rr(Reg64::Rdx, Reg64::Rdx, false);
                 asm.mov_mr(Reg64::Rbx, CpuState::vreg_offset(vt), Reg64::Rax);
@@ -3462,6 +3518,7 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::vreg_offset(vt));
                 emit_store_mem(&mut asm, Reg64::Rcx, 0, Reg64::Rax, size_bytes);
             }
@@ -3480,6 +3537,7 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 asm.movdqu_xm(0, Reg64::Rcx, 0);
                 asm.movdqu_mx(Reg64::Rbx, CpuState::vreg_offset(vt), 0);
             }
@@ -3498,6 +3556,7 @@ where
                     asm.shl_ri(Reg64::Rdx, shift);
                 }
                 asm.add_rr(Reg64::Rcx, Reg64::Rdx, true);
+                emit_strip_tbi0_el0(&mut asm, Reg64::Rcx, rn, is_el0);
                 asm.movdqu_xm(0, Reg64::Rbx, CpuState::vreg_offset(vt));
                 asm.movdqu_mx(Reg64::Rcx, 0, 0);
             }
@@ -3512,7 +3571,8 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
-                asm.movdqu_xm(0, Reg64::Rcx, disp);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
+                asm.movdqu_xm(0, mem_reg, disp);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3534,8 +3594,9 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 asm.movdqu_xm(0, Reg64::Rbx, CpuState::vreg_offset(vt));
-                asm.movdqu_mx(Reg64::Rcx, disp, 0);
+                asm.movdqu_mx(mem_reg, disp, 0);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3556,8 +3617,9 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
-                asm.movdqu_xm(0, Reg64::Rcx, disp);
-                asm.movdqu_xm(1, Reg64::Rcx, disp + 16);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
+                asm.movdqu_xm(0, mem_reg, disp);
+                asm.movdqu_xm(1, mem_reg, disp + 16);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3580,10 +3642,11 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 asm.movdqu_xm(0, Reg64::Rbx, CpuState::vreg_offset(vt));
                 asm.movdqu_xm(1, Reg64::Rbx, CpuState::vreg_offset(vt2));
-                asm.movdqu_mx(Reg64::Rcx, disp, 0);
-                asm.movdqu_mx(Reg64::Rcx, disp + 16, 1);
+                asm.movdqu_mx(mem_reg, disp, 0);
+                asm.movdqu_mx(mem_reg, disp + 16, 1);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3604,8 +3667,9 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
-                emit_load_mem(&mut asm, Reg64::Rax, Reg64::Rcx, disp, size_bytes, false);
-                emit_load_mem(&mut asm, Reg64::R8, Reg64::Rcx, disp + (size_bytes as i32), size_bytes, false);
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
+                emit_load_mem(&mut asm, Reg64::Rax, mem_reg, disp, size_bytes, false);
+                emit_load_mem(&mut asm, Reg64::R8, mem_reg, disp + (size_bytes as i32), size_bytes, false);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }
@@ -3631,10 +3695,11 @@ where
                     }
                     AddrMode::PostIndex => 0,
                 };
+                let mem_reg = emit_mem_base(&mut asm, Reg64::Rcx, rn, is_el0, mode != AddrMode::SignedOffset);
                 asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::vreg_offset(vt));
                 asm.mov_rm(Reg64::R8, Reg64::Rbx, CpuState::vreg_offset(vt2));
-                emit_store_mem(&mut asm, Reg64::Rcx, disp, Reg64::Rax, size_bytes);
-                emit_store_mem(&mut asm, Reg64::Rcx, disp + (size_bytes as i32), Reg64::R8, size_bytes);
+                emit_store_mem(&mut asm, mem_reg, disp, Reg64::Rax, size_bytes);
+                emit_store_mem(&mut asm, mem_reg, disp + (size_bytes as i32), Reg64::R8, size_bytes);
                 if mode == AddrMode::PreIndex {
                     store_gpr(&mut asm, rn, Reg64::Rcx, true, true);
                 }

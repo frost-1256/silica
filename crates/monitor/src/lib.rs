@@ -552,10 +552,12 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
         0 => "-",
         _ => "oth",
     };
+    let b10 = u8::from(intel_xe::xe2_3d::bgr10_ready());
+    let (m_sent, m_avail) = virtio_input::mouse_stats();
     let mut hud = HudBuf::new();
     let _ = write!(
         hud,
-        "[HS] io={} swap={}({}) gpu=(bf:{} bc:{} rs:{} rt:{} ra:{} sw:{}) el0={}k pc={:#x}",
+        "[Silica] io={} swp={}({}) gpu=({},{},{},{},{},{}) b10={} m={}/{} el0={}k pc={:#x}",
         io,
         swaps,
         fmt_tag,
@@ -565,6 +567,9 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
         rt,
         ra,
         sw,
+        b10,
+        m_sent,
+        m_avail,
         el0_eret / 1000,
         pc
     );
@@ -573,7 +578,7 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
 
 fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
     let mut hud = HudBuf::new();
-    let _ = write!(hud, "[HS FATAL] {} PC={:#x} ARG={:#x}", tag, pc, arg);
+    let _ = write!(hud, "[Silica FATAL] {} PC={:#x} ARG={:#x}", tag, pc, arg);
     fb::draw_hud_line(hud.as_str(), true);
 }
 
@@ -612,6 +617,18 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 if id < 64 {
                     cpu.pending_sgi |= 1u64 << id;
                 } else if id < 128 {
+                    pending_spi_hi |= 1u64 << (id - 64);
+                }
+            }
+            if virtio_input::is_irq_asserted() {
+                let id = virtio_input::gic_intid();
+                if id >= 64 && id < 128 {
+                    pending_spi_hi |= 1u64 << (id - 64);
+                }
+            }
+            if virtio_input::is_mouse_irq_asserted() {
+                let id = virtio_input::mouse_gic_intid();
+                if id >= 64 && id < 128 {
                     pending_spi_hi |= 1u64 << (id - 64);
                 }
             }

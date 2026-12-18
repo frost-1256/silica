@@ -907,4 +907,33 @@ mod tests {
             assert_eq!(fp::f32_to_f16_bits_with_isa(f_hw, hw), h, "F32->F16C round-trip mismatch at h={h:#06x}");
         }
     }
+
+    #[test]
+    fn jit_el0_strips_tbi0_inline_and_preserves_writeback_tag() {
+        let mut buf = [0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64, 0, 0];
+        let base_ptr = buf.as_mut_ptr() as u64;
+        assert_eq!(base_ptr >> 56, 0, "host pointer must fit in low 56 bits");
+        let tagged = base_ptr | (0xABu64 << 56);
+
+        // EL0 program (PC < 0x8000_0000_0000_0000):
+        //   LDR X1, [X0, #8]        -> 0xF940_0401
+        //   LDP X2, X3, [X0], #16   -> 0xA8C1_0C02 (post-index: must preserve 0xAB tag in X0!)
+        //   STR X1, [X0, #0]        -> 0xF900_0001 (stores into buf[2] using still-tagged X0!)
+        //   HLT #1                  -> 0xD440_0020
+        let prog: [u32; 4] = [
+            0xF940_0401,
+            0xA8C1_0C02,
+            0xF900_0001,
+            0xD440_0020,
+        ];
+        let mut init = CpuState::new();
+        init.x[0] = tagged;
+
+        let out = run_program_with_isa(&prog, &init, HostIsa::detect_hardware());
+        assert_eq!(out.x[1], 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(out.x[2], 0x1122_3344_5566_7788);
+        assert_eq!(out.x[3], 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(out.x[0], tagged + 16, "post-index writeback must preserve TBI0 tag 0xAB");
+        assert_eq!(buf[2], 0x99AA_BBCC_DDEE_FF00, "STR via tagged pointer must succeed inline");
+    }
 }
