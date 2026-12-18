@@ -804,13 +804,16 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         discover_gop(bs, &mut boot_args);
         discover_madt_apic_ids(system_table, &mut com);
 
-        // 1.5. 2-second boot shortcut: SPACE or G -> Instant 3-Second Arc 130V GPU & TrackPoint Fast-Test
-        //      (skips 1.5 GB disk.img & guest OS completely!). ENTER -> immediate boot.
+        // 1.5. 2-second boot shortcut:
+        //      - [L]: ARM64 Linux (`\EFI\Silica\linux\Image` + optional `\EFI\Silica\linux\initramfs`)
+        //      - [SPACE] or [G]: 3-Second Arc 130V GPU & TrackPoint Fast-Test
+        //      - [ENTER] / timeout: macOS boot
         let mut gpu_fast_test = false;
+        let mut boot_linux = false;
         if !con_in.is_null() {
             uefi_print(
                 con_out,
-                "[Silica] Press [SPACE] or [G] (2s) for GPU Fast-Test, [ENTER] for OS boot...\n",
+                "[Silica] [L]=ARM64 Linux | [SPACE]/[G]=GPU Fast-Test | [ENTER]=macOS (2s)...\n",
             );
             for _ in 0..40 {
                 let mut key = EfiInputKey {
@@ -819,6 +822,11 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 };
                 if ((*con_in).read_key_stroke)(con_in, &mut key) == EFI_SUCCESS {
                     let ch = key.unicode_char;
+                    if ch == b'l' as u16 || ch == b'L' as u16 {
+                        boot_linux = true;
+                        uefi_print(con_out, "[Silica] Booting ARM64 Linux (\\EFI\\Silica\\linux\\Image)...\n");
+                        break;
+                    }
                     if ch == b' ' as u16 || ch == b'g' as u16 || ch == b'G' as u16 {
                         gpu_fast_test = true;
                         uefi_print(con_out, "[Silica] Entering 3-Second GPU & Input Fast-Test!\n");
@@ -830,6 +838,114 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 }
                 let _ = ((*bs).stall)(50_000); // 50ms
             }
+        }
+
+        if boot_linux {
+            // Allocate JIT CodeCache (128 MiB below 4 GiB) + Guest RAM (1 GiB, fallback 512 MiB)
+            let mut cc_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let cc_pages: usize = 32768; // 128 MiB
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_CODE,
+                cc_pages,
+                &mut cc_addr,
+            ) != EFI_SUCCESS
+            {
+                uefi_print(con_out, "[Silica] Failed to allocate Linux JIT CodeCache\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            let cc_slice = core::slice::from_raw_parts_mut(cc_addr as *mut u8, cc_pages * 4096);
+
+            let mut ram_addr: EfiPhysicalAddress = 0;
+            let mut ram_pages: usize = 262144; // 1 GiB
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                != EFI_SUCCESS
+            {
+                ram_pages = 131072; // 512 MiB fallback
+                if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                    != EFI_SUCCESS
+                {
+                    uefi_print(con_out, "[Silica] Failed to allocate Linux guest RAM\n");
+                    return EFI_INVALID_PARAMETER;
+                }
+            }
+            let ram_slice = core::slice::from_raw_parts_mut(ram_addr as *mut u8, ram_pages * 4096);
+
+            // Allocate 16 MiB (4096 pages) below 4 GiB for the Hardware Shadow MMU page-table pool
+            let mut mmu_pool_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let mmu_pool_pages: usize = 4096;
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                mmu_pool_pages,
+                &mut mmu_pool_addr,
+            ) != EFI_SUCCESS
+            {
+                uefi_print(con_out, "[Silica] Failed to allocate Linux Shadow MMU pool\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            monitor::mmu::init_shadow_pool(mmu_pool_addr, mmu_pool_pages);
+
+            // Load \EFI\Silica\linux\Image (up to 64 MiB)
+            let mut img_addr: EfiPhysicalAddress = 0;
+            let img_pages: usize = 16384; // 64 MiB
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, img_pages, &mut img_addr)
+                != EFI_SUCCESS
+            {
+                uefi_print(con_out, "[Silica] Failed to allocate Linux Image buffer\n");
+                return EFI_INVALID_PARAMETER;
+            }
+            let img_buf = core::slice::from_raw_parts_mut(img_addr as *mut u8, img_pages * 4096);
+            let Some(img_len) = load_esp_file(bs, image_handle, "linux\\Image", img_buf) else {
+                uefi_print(
+                    con_out,
+                    "[Silica] ERROR: \\EFI\\Silica\\linux\\Image not found on USB!\n",
+                );
+                return EFI_INVALID_PARAMETER;
+            };
+            uefi_print(con_out, "[Silica] Loaded \\EFI\\Silica\\linux\\Image\n");
+
+            // Load optional \EFI\Silica\linux\initramfs (up to 128 MiB)
+            let mut initrd_opt: Option<&[u8]> = None;
+            let mut rd_addr: EfiPhysicalAddress = 0;
+            let rd_pages: usize = 32768; // 128 MiB
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, rd_pages, &mut rd_addr)
+                == EFI_SUCCESS
+            {
+                let rd_buf = core::slice::from_raw_parts_mut(rd_addr as *mut u8, rd_pages * 4096);
+                if let Some(rd_len) = load_esp_file(bs, image_handle, "linux\\initramfs", rd_buf) {
+                    initrd_opt = Some(&rd_buf[..rd_len]);
+                    uefi_print(con_out, "[Silica] Loaded \\EFI\\Silica\\linux\\initramfs\n");
+                }
+            }
+
+            let mut map_key: usize = 0;
+            let mut desc_size: usize = 0;
+            let mut desc_version: u32 = 0;
+            for _ in 0..8 {
+                let mut map_size: usize = core::mem::size_of_val(&*core::ptr::addr_of!(MEM_MAP_BUF));
+                if ((*bs).get_memory_map)(
+                    &mut map_size,
+                    core::ptr::addr_of_mut!(MEM_MAP_BUF) as *mut u8,
+                    &mut map_key,
+                    &mut desc_size,
+                    &mut desc_version,
+                ) != EFI_SUCCESS
+                {
+                    return 1;
+                }
+                if ((*bs).exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                    monitor::boot_arm64_linux(
+                        &img_buf[..img_len],
+                        initrd_opt,
+                        &boot_args,
+                        ram_slice,
+                        cc_slice,
+                    );
+                }
+            }
+            return EFI_INVALID_PARAMETER;
         }
 
         if gpu_fast_test {

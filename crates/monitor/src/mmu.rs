@@ -4,8 +4,8 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::AtomicBool;
 use mmu_shadow::{
-    DynFrameAlloc, FrameAllocator, GUEST_PAGE_SIZE, HOST_PAGE_SIZE, PageTable, ShadowSpace,
-    walk_arm64_16k, walk_arm64_16k_with_dfsc,
+    DynFrameAlloc, FrameAllocator, GUEST_PAGE_SIZE, HOST_PAGE_SIZE, PageGranule, PageTable,
+    ShadowSpace, granule_from_tcr, walk_arm64_with_dfsc,
 };
 use crate::cpuid::HostCpuFeatures;
 use crate::serial::SerialPort;
@@ -708,8 +708,17 @@ pub fn uefi_cr3() -> u64 {
 pub fn sync_guest_mmu(ttbr0: u64, ttbr1: u64, mair: u64, tcr: u64, enable: bool) -> bool {
     unsafe {
         let state = cur_mmu();
+        // Respect TCR_EL1.A1 (bit 22): when set (ARM64 Linux), ASID lives in TTBR1_EL1[63:48]
+        // instead of TTBR0_EL1[63:48]. Fold it into the effective TTBR0 key so user_slots and
+        // TLBI ASID matching work identically for both XNU (A1=0) and Linux (A1=1).
+        let ttbr0 = if (tcr & (1 << 22)) != 0 {
+            (ttbr1 & 0xFFFF_0000_0000_0000) | (ttbr0 & 0x0000_FFFF_FFFF_FFFF)
+        } else {
+            ttbr0
+        };
         let ttbr0_changed = state.enabled && state.ttbr0_el1 != ttbr0;
-        let ttbr1_changed = state.enabled && state.ttbr1_el1 != ttbr1;
+        let ttbr1_changed = state.enabled
+            && (state.ttbr1_el1 & 0x0000_FFFF_FFFF_F000) != (ttbr1 & 0x0000_FFFF_FFFF_F000);
         state.ttbr0_el1 = ttbr0;
         state.ttbr1_el1 = ttbr1;
         state.mair_el1 = mair;
@@ -940,7 +949,8 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             } else {
                 va_low
             };
-            let page_va = va & !(GUEST_PAGE_SIZE - 1);
+            let va_granule = granule_from_tcr(state.tcr_el1, (va >> 63) != 0);
+            let page_va = va & !va_granule.page_mask();
             let ignores_asid = matches!(op2, 3 | 7);
             let tlbi_asid = rt_val >> 48;
             let cur_asid = state.ttbr0_el1 >> 48;
@@ -966,15 +976,37 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             let cur_s = state.cur_user_slot;
             let kern_alloc = &state.alloc;
             let usr_alloc = &state.user_slots[cur_s].user_alloc;
+            // Map 48-bit ARM64 Linux non-canonical VAs to their x86_64 LA48 shadow alias
+            let shadow_va = if (0xFFFF_0000_0000_0000..0xFFFF_2000_0000_0000).contains(&page_va) {
+                page_va | 0x0000_C000_0000_0000
+            } else if (0x0000_8000_0000_0000..0x0001_0000_0000_0000).contains(&page_va) {
+                page_va ^ (1u64 << 47)
+            } else {
+                page_va
+            };
             if let Some(ref mut space) = state.space {
                 if (page_va >> 63) != 0 || (page_va >= 0x1_0000_0000 && (ignores_asid || tlbi_asid == cur_asid)) {
-                    space.unmap_16k_page_owned(page_va, |pt| {
-                        kern_alloc.owns_table(pt) || usr_alloc.owns_table(pt)
-                    });
+                    match va_granule {
+                        PageGranule::Granule4K => {
+                            space.unmap_4k_page_owned(shadow_va, |pt| {
+                                kern_alloc.owns_table(pt) || usr_alloc.owns_table(pt)
+                            });
+                        }
+                        PageGranule::Granule16K => {
+                            space.unmap_16k_page_owned(shadow_va, |pt| {
+                                kern_alloc.owns_table(pt) || usr_alloc.owns_table(pt)
+                            });
+                        }
+                    }
                 }
             }
-            for i in 0..4u64 {
-                invlpg(page_va + i * HOST_PAGE_SIZE);
+            match va_granule {
+                PageGranule::Granule4K => invlpg(shadow_va),
+                PageGranule::Granule16K => {
+                    for i in 0..4u64 {
+                        invlpg(shadow_va + i * HOST_PAGE_SIZE);
+                    }
+                }
             }
             if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&page_va) {
                 flush_mode = 2;
@@ -1418,16 +1450,27 @@ pub fn handle_page_fault(
             return PfResult::Fatal;
         };
 
-        let ttbr = if (cr2 >> 63) != 0 {
+        // Un-alias 48-bit ARM64 Linux VAs mapped into x86_64 LA48 canonical alias windows:
+        // - High linear map: `0xFFFF_C000..0xFFFF_E000` -> `0xFFFF_0000..0xFFFF_2000`
+        // - Low user space (PIE/stack): `0x0000_2000..0x0000_8000` -> `0x0000_A000..0x0001_0000`
+        let guest_va = if (0xFFFF_C000_0000_0000..0xFFFF_E000_0000_0000).contains(&cr2) {
+            cr2 & !0x0000_C000_0000_0000
+        } else if (0x0000_2000_0000_0000..0x0000_8000_0000_0000).contains(&cr2) {
+            cr2 | (1u64 << 47)
+        } else {
+            cr2
+        };
+
+        let ttbr = if (guest_va >> 63) != 0 {
             state.ttbr1_el1
         } else {
             state.ttbr0_el1
         };
         let is_write = (err_code & 2) != 0;
 
-        let leaf = match walk_arm64_16k_with_dfsc(
+        let (leaf, granule) = match walk_arm64_with_dfsc(
             ttbr,
-            cr2,
+            guest_va,
             state.mair_el1,
             state.tcr_el1,
             |phys| core::ptr::read_unaligned(phys as *const u64),
@@ -1437,10 +1480,11 @@ pub fn handle_page_fault(
             Err(dfsc) => return PfResult::DataAbort { dfsc, is_write },
         };
 
-        let full_phys = leaf.phys_addr + (cr2 & (GUEST_PAGE_SIZE - 1));
+        let page_mask = granule.page_mask();
+        let full_phys = leaf.phys_addr + (cr2 & page_mask);
 
         // Intercept PL011 UART MMIO page -> bridge directly to PC COM1 (0x3F8)!
-        if leaf.phys_addr == state.uart_phys_base {
+        if full_phys >= state.uart_phys_base && full_phys < state.uart_phys_base + 0x1000 {
             let rip = *saved_rip;
             let Some(info) = decode_jit_mov_info(rip) else {
                 return PfResult::Fatal;
@@ -1774,7 +1818,7 @@ pub fn handle_page_fault(
             }
         }
 
-        let page_va = cr2 & !(GUEST_PAGE_SIZE - 1);
+        let page_va = cr2 & !page_mask;
         let mapped = if (cr2 >> 63) == 0 {
             let cur_s = state.cur_user_slot;
             if state.user_slots[cur_s].user_alloc.used() + 12 >= state.user_slots[cur_s].user_alloc.cap() {
@@ -1785,7 +1829,14 @@ pub fn handle_page_fault(
                 let cr3 = read_cr3() & !CR3_NOFLUSH;
                 write_cr3(cr3);
             }
-            space.map_16k_page(page_va, leaf, &mut state.user_slots[cur_s].user_alloc)
+            match granule {
+                PageGranule::Granule4K => {
+                    space.map_4k_page(page_va, leaf, &mut state.user_slots[cur_s].user_alloc)
+                }
+                PageGranule::Granule16K => {
+                    space.map_16k_page(page_va, leaf, &mut state.user_slots[cur_s].user_alloc)
+                }
+            }
         } else {
             if state.alloc.used() + 128 >= state.alloc.cap() && !state.uefi_pml4.is_null() {
                 for i in 256..512 {
@@ -1800,14 +1851,22 @@ pub fn handle_page_fault(
                     write_cr4(cr4);
                 }
             }
-            space.map_16k_page(page_va, leaf, &mut state.alloc)
+            match granule {
+                PageGranule::Granule4K => space.map_4k_page(page_va, leaf, &mut state.alloc),
+                PageGranule::Granule16K => space.map_16k_page(page_va, leaf, &mut state.alloc),
+            }
         };
         if mapped.is_err() {
             return PfResult::Fatal;
         }
 
-        for i in 0..4u64 {
-            invlpg(page_va + i * HOST_PAGE_SIZE);
+        match granule {
+            PageGranule::Granule4K => invlpg(page_va),
+            PageGranule::Granule16K => {
+                for i in 0..4u64 {
+                    invlpg(page_va + i * HOST_PAGE_SIZE);
+                }
+            }
         }
 
         state.pf_resolved += 1;
@@ -1841,10 +1900,15 @@ pub fn translate_at(va: u64, ttbr0: u64, ttbr1: u64, mair: u64, tcr: u64, mmu_on
         return (0xFFu64 << 56) | (va & 0x0000_FFFF_FFFF_F000) | (0b11 << 7);
     }
     let ttbr = if (va >> 63) != 0 { ttbr1 } else { ttbr0 };
-    if let Some(leaf) = walk_arm64_16k(ttbr, va, mair, tcr, |phys| unsafe {
-        core::ptr::read_unaligned(phys as *const u64)
-    }) {
-        let pa = (leaf.phys_addr + (va & (GUEST_PAGE_SIZE - 1))) & 0x0000_FFFF_FFFF_F000;
+    if let Ok((leaf, granule)) = walk_arm64_with_dfsc(
+        ttbr,
+        va,
+        mair,
+        tcr,
+        |phys| unsafe { core::ptr::read_unaligned(phys as *const u64) },
+        |pa| crate::valid_guest_range(pa, 8),
+    ) {
+        let pa = (leaf.phys_addr + (va & granule.page_mask())) & 0x0000_FFFF_FFFF_F000;
         (0xFFu64 << 56) | pa | (0b11 << 7)
     } else {
         0x1 | (0x04 << 1)

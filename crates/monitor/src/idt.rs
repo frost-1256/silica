@@ -272,7 +272,13 @@ extern "sysv64" fn rust_page_fault_handler(
                 if cpu.vbar_el1 != 0 {
                     // Populate architectural ARM64 Data Abort syndrome & return state
                     let from_el0 = cpu.current_el == 0;
-                    cpu.far_el1 = cr2;
+                    cpu.far_el1 = if (0xFFFF_C000_0000_0000..0xFFFF_E000_0000_0000).contains(&cr2) {
+                        cr2 & !0x0000_C000_0000_0000
+                    } else if (0x0000_2000_0000_0000..0x0000_8000_0000_0000).contains(&cr2) {
+                        cr2 | (1u64 << 47)
+                    } else {
+                        cr2
+                    };
                     cpu.elr_el1 = cpu.pc;
                     cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
                         | (cpu.daif & 0x3C0)

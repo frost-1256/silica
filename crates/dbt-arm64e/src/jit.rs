@@ -340,28 +340,62 @@ fn emit_shift_imm(asm: &mut X64Emitter, reg: Reg64, shift: ShiftOp, amount: u8, 
 /// thousands of Ring 0 `#GP` traps per second on Objective-C / libmalloc tagged pointers while
 /// preserving bit 55 (so invalid kernel-space dereferences from EL0 still stay non-canonical and trap!).
 #[inline]
-fn emit_strip_tbi0_el0(asm: &mut X64Emitter, reg: Reg64, rn: u8, is_el0: bool) {
-    if is_el0 && rn != 31 {
-        asm.shl_ri(reg, 8);
-        asm.shr_ri(reg, 8);
-    }
+/// Canonicalize ARM64 48-bit VAs that fall into x86_64 LA48's non-canonical hole:
+/// - Low non-canonical (`bit 63 == 0 && bit 47 == 1`, e.g. Linux PIE `0x0000_AAAA_...` / stack `0x0000_FFFF_...`):
+///   clear bit 47 (`va ^ (1 << 47)`) -> `0x0000_2000_... .. 0x0000_7FFF_...`.
+/// - High non-canonical (`bit 63 == 1 && bit 47 == 0`, e.g. Linux linear map `0xFFFF_0000_...`):
+///   OR `0x0000_C000_0000_0000` -> `0xFFFF_C000_... .. 0xFFFF_DFFF_...`.
+/// Leaves all normal canonical x86_64 VAs (including all XNU/macOS VAs) untouched.
+fn emit_alias_noncanonical_el1(asm: &mut X64Emitter, reg: Reg64) {
+    asm.bt_ri(reg, 63);
+    let j_high = asm.jcc_rel8_placeholder(0x2); // JC -> bit 63 == 1
+    // bit 63 == 0: check bit 47
+    asm.bt_ri(reg, 47);
+    let j_low_ok = asm.jcc_rel8_placeholder(0x3); // JNC -> bit 47 == 0 (canonical)
+    asm.mov_ri64(Reg64::R11, 1u64 << 47);
+    asm.xor_rr(reg, Reg64::R11, true);
+    let j_done = asm.jmp_rel8_placeholder();
+    // bit 63 == 1: check bit 47
+    asm.patch_rel8_here(j_high);
+    asm.bt_ri(reg, 47);
+    let j_high_ok = asm.jcc_rel8_placeholder(0x2); // JC -> bit 47 == 1 (canonical)
+    asm.mov_ri64(Reg64::R11, 0x0000_C000_0000_0000);
+    asm.or_rr(reg, Reg64::R11, true);
+    asm.patch_rel8_here(j_low_ok);
+    asm.patch_rel8_here(j_done);
+    asm.patch_rel8_here(j_high_ok);
 }
 
-/// Prepare an EL0 TBI0-stripped effective address register without clobbering `base` when
-/// `has_writeback` is true (preserving the architectural TBI0 top byte in written-back `Rn`).
+#[inline]
+fn emit_strip_tbi0_el0(asm: &mut X64Emitter, reg: Reg64, rn: u8, is_el0: bool) {
+    if is_el0 && rn != 31 {
+        // Sign-extend from bit 55 (TBI0/TBI1 canonicalization): user pointers (bit 55 == 0)
+        // clear top byte [63:56], while EL1 high-VA pointers accessed from low-VA idmap
+        // (bit 55 == 1) stay canonical 0xFF.. instead of becoming non-canonical 0x00FF..
+        asm.shl_ri(reg, 8);
+        asm.sar_ri(reg, 8);
+    }
+    emit_alias_noncanonical_el1(asm, reg);
+}
+
+/// Prepare an EL0 TBI0-stripped & x86_64-canonicalized effective address register without
+/// clobbering `base` when `has_writeback` is true.
 #[inline]
 fn emit_mem_base(asm: &mut X64Emitter, base: Reg64, rn: u8, is_el0: bool, has_writeback: bool) -> Reg64 {
-    if !is_el0 || rn == 31 {
-        return base;
-    }
     if has_writeback {
         asm.mov_rr(Reg64::R10, base);
-        asm.shl_ri(Reg64::R10, 8);
-        asm.shr_ri(Reg64::R10, 8);
+        if is_el0 && rn != 31 {
+            asm.shl_ri(Reg64::R10, 8);
+            asm.sar_ri(Reg64::R10, 8);
+        }
+        emit_alias_noncanonical_el1(asm, Reg64::R10);
         Reg64::R10
     } else {
-        asm.shl_ri(base, 8);
-        asm.shr_ri(base, 8);
+        if is_el0 && rn != 31 {
+            asm.shl_ri(base, 8);
+            asm.sar_ri(base, 8);
+        }
+        emit_alias_noncanonical_el1(asm, base);
         base
     }
 }

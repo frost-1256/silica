@@ -3307,7 +3307,8 @@ pub fn decode(word: u32) -> Insn {
 
     // Load/Store unscaled signed 9-bit offset (GPR ONLY: V bit 26 == 0):
     // size 111 0(V=0) 00 opc 0 imm9 00 Rn Rt
-    if (word & 0x3F20_0C00) == 0x3800_0000 {
+    // Unscaled LDUR/STUR (bits[11:10] == 00) and Unprivileged LDTR/STTR (bits[11:10] == 10)
+    if (word & 0x3F20_0C00) == 0x3800_0000 || (word & 0x3F20_0C00) == 0x3800_0800 {
         let size = (word >> 30) & 0b11;
         let opc = (word >> 22) & 0b11;
         let imm9 = ((word >> 12) & 0x1FF) as u64;

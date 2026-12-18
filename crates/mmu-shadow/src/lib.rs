@@ -38,7 +38,51 @@ pub const fn device_attr_mask_from_mair(mair_el1: u64) -> u8 {
     mask
 }
 
-/// Decoded ARM64 stage-1 16KB leaf page descriptor.
+/// Active ARM64 stage-1 translation granule (derived from `TCR_EL1.TG0` / `TG1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageGranule {
+    Granule4K,
+    Granule16K,
+}
+
+impl PageGranule {
+    #[inline]
+    pub const fn page_size(self) -> u64 {
+        match self {
+            PageGranule::Granule4K => 4 * 1024,
+            PageGranule::Granule16K => 16 * 1024,
+        }
+    }
+
+    #[inline]
+    pub const fn page_mask(self) -> u64 {
+        self.page_size() - 1
+    }
+}
+
+/// Decode the active ARM64 translation granule from `TCR_EL1` for low (`TTBR0`) or high (`TTBR1`) VAs.
+/// Preserves legacy 16KB default when `tcr_el1 == 0` (used by unit tests and early XNU setup).
+#[inline]
+pub const fn granule_from_tcr(tcr_el1: u64, is_high: bool) -> PageGranule {
+    if tcr_el1 == 0 {
+        return PageGranule::Granule16K;
+    }
+    if is_high {
+        match (tcr_el1 >> 30) & 0b11 {
+            0b10 => PageGranule::Granule4K,
+            0b01 => PageGranule::Granule16K,
+            _ => PageGranule::Granule16K,
+        }
+    } else {
+        match (tcr_el1 >> 14) & 0b11 {
+            0b00 => PageGranule::Granule4K,
+            0b10 => PageGranule::Granule16K,
+            _ => PageGranule::Granule16K,
+        }
+    }
+}
+
+/// Decoded ARM64 stage-1 leaf page descriptor (4KB or 16KB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arm64LeafPte {
     pub phys_addr: u64,
@@ -78,6 +122,30 @@ impl Arm64LeafPte {
             device_memory,
             attr_index,
         })
+    }
+
+    /// Parse a raw ARM64 L3 (4KB page) descriptor (bits [1:0] == 0b11).
+    pub fn from_raw_4k(raw: u64, device_attr_mask: u8) -> Option<Self> {
+        if (raw & 0b11) != 0b11 {
+            return None;
+        }
+        Self::parse_fields(raw, raw & 0x0000_FFFF_FFFF_F000, device_attr_mask)
+    }
+
+    /// Convert this 4KB ARM64 leaf PTE into a single x86_64 4KB PTE.
+    pub fn to_x64_pte_4k(&self) -> u64 {
+        let mut flags = X64_PTE_PRESENT | X64_PTE_ACCESSED;
+        if self.writable {
+            flags |= X64_PTE_WRITABLE | X64_PTE_DIRTY;
+        }
+        if self.user_accessible {
+            flags |= X64_PTE_USER;
+        }
+        if self.device_memory {
+            flags |= X64_PTE_PCD | X64_PTE_PWT;
+        }
+        flags |= X64_PTE_NX;
+        (self.phys_addr & X64_PTE_ADDR_MASK) | flags
     }
 
     /// Convert this 16KB ARM64 leaf PTE into 4 contiguous x86_64 4KB PTEs.
@@ -211,6 +279,135 @@ where
         }
         _ => Err(0x06),
     }
+}
+
+/// Walk an ARM64 4KB stage-1 page table respecting `TCR_EL1` (`T0SZ` / `T1SZ`),
+/// supporting 4-level (48-bit VA, e.g. Linux `T*SZ=16`), 3-level (39-bit VA, `T*SZ=25`),
+/// and 2-level (`va_bits <= 30`), including L1 1 GiB and L2 2 MiB block descriptors.
+pub fn walk_arm64_4k_with_dfsc<F, V>(
+    ttbr_val: u64,
+    va: u64,
+    mair_el1: u64,
+    tcr_el1: u64,
+    mut read_u64: F,
+    mut valid_pa: V,
+) -> Result<Arm64LeafPte, u8>
+where
+    F: FnMut(u64) -> u64,
+    V: FnMut(u64) -> bool,
+{
+    let root_base = ttbr_val & 0x0000_FFFF_FFFF_F000;
+    let is_high = (va >> 63) != 0;
+    let raw_tsz = if is_high {
+        ((tcr_el1 >> 16) & 0x3F) as u32
+    } else {
+        (tcr_el1 & 0x3F) as u32
+    };
+    let tsz = if raw_tsz == 0 { 16 } else { raw_tsz };
+    let va_bits = 64u32.saturating_sub(tsz);
+    let device_mask = device_attr_mask_from_mair(mair_el1);
+
+    let root_dfsc = if va_bits <= 30 {
+        0x06u8 // Level 2
+    } else if va_bits <= 39 {
+        0x05u8 // Level 1
+    } else {
+        0x04u8 // Level 0
+    };
+    if root_base == 0 || !valid_pa(root_base) {
+        return Err(root_dfsc);
+    }
+
+    let (l2_base, l2_mask) = if va_bits <= 30 {
+        let l2_bits = va_bits.saturating_sub(21).min(9);
+        (root_base, (1u64 << l2_bits) - 1)
+    } else {
+        let (l1_base, l1_mask) = if va_bits <= 39 {
+            let l1_bits = (va_bits - 30).min(9);
+            (root_base, (1u64 << l1_bits) - 1)
+        } else {
+            let l0_bits = (va_bits - 39).min(9);
+            let l0_mask = (1u64 << l0_bits) - 1;
+            let l0_idx = (va >> 39) & l0_mask;
+            let addr0 = root_base + l0_idx * 8;
+            if !valid_pa(addr0) {
+                return Err(0x04);
+            }
+            let l0_desc = read_u64(addr0);
+            if (l0_desc & 0b11) != 0b11 {
+                return Err(0x04);
+            }
+            (l0_desc & 0x0000_FFFF_FFFF_F000, 0x1FF)
+        };
+        let l1_idx = (va >> 30) & l1_mask;
+        let addr1 = l1_base + l1_idx * 8;
+        if l1_base == 0 || !valid_pa(addr1) {
+            return Err(0x05);
+        }
+        let l1_desc = read_u64(addr1);
+        match l1_desc & 0b11 {
+            0b01 => {
+                // 1 GiB L1 block descriptor
+                let block_base = l1_desc & 0x0000_FFFF_C000_0000;
+                let page_off = va & 0x3FFF_F000;
+                return Arm64LeafPte::parse_fields(l1_desc, block_base + page_off, device_mask)
+                    .ok_or(0x05);
+            }
+            0b11 => (l1_desc & 0x0000_FFFF_FFFF_F000, 0x1FF),
+            _ => return Err(0x05),
+        }
+    };
+
+    let l2_idx = (va >> 21) & l2_mask;
+    let l2_addr = l2_base + l2_idx * 8;
+    if l2_base == 0 || !valid_pa(l2_addr) {
+        return Err(0x06);
+    }
+    let l2_desc = read_u64(l2_addr);
+    match l2_desc & 0b11 {
+        0b01 => {
+            // 2 MiB L2 block descriptor
+            let block_base = l2_desc & 0x0000_FFFF_FFE0_0000;
+            let page_off = va & 0x001F_F000;
+            Arm64LeafPte::parse_fields(l2_desc, block_base + page_off, device_mask).ok_or(0x06)
+        }
+        0b11 => {
+            let l3_base = l2_desc & 0x0000_FFFF_FFFF_F000;
+            let l3_idx = (va >> 12) & 0x1FF;
+            let l3_addr = l3_base + l3_idx * 8;
+            if l3_base == 0 || !valid_pa(l3_addr) {
+                return Err(0x07);
+            }
+            let l3_desc = read_u64(l3_addr);
+            Arm64LeafPte::from_raw_4k(l3_desc, device_mask).ok_or(0x07)
+        }
+        _ => Err(0x06),
+    }
+}
+
+/// Walk an ARM64 stage-1 page table using the active granule (`4KB` or `16KB`) from `TCR_EL1`.
+pub fn walk_arm64_with_dfsc<F, V>(
+    ttbr_val: u64,
+    va: u64,
+    mair_el1: u64,
+    tcr_el1: u64,
+    read_u64: F,
+    valid_pa: V,
+) -> Result<(Arm64LeafPte, PageGranule), u8>
+where
+    F: FnMut(u64) -> u64,
+    V: FnMut(u64) -> bool,
+{
+    let granule = granule_from_tcr(tcr_el1, (va >> 63) != 0);
+    let leaf = match granule {
+        PageGranule::Granule4K => {
+            walk_arm64_4k_with_dfsc(ttbr_val, va, mair_el1, tcr_el1, read_u64, valid_pa)?
+        }
+        PageGranule::Granule16K => {
+            walk_arm64_16k_with_dfsc(ttbr_val, va, mair_el1, tcr_el1, read_u64, valid_pa)?
+        }
+    };
+    Ok((leaf, granule))
 }
 
 /// Walk an ARM64 16KB stage-1 page table respecting `TCR_EL1` (`T0SZ` / `T1SZ`).
@@ -414,6 +611,79 @@ impl ShadowSpace {
         unsafe {
             (*self.pml4).entries.copy_from_slice(&(*src_pml4).entries);
         }
+    }
+
+    /// Map a single 4KB guest page at `guest_va` (must be 4KB-aligned) into 1 x86_64 4KB PTE.
+    ///
+    /// # Safety
+    /// Assumes identity-mapped (or direct-mapped) physical access to allocated `PageTable`s.
+    pub unsafe fn map_4k_page<A: FrameAllocator>(
+        &mut self,
+        guest_va: u64,
+        leaf: Arm64LeafPte,
+        alloc: &mut A,
+    ) -> Result<(), ()> {
+        if (guest_va & (HOST_PAGE_SIZE - 1)) != 0 {
+            return Err(());
+        }
+        let x64_pte = leaf.to_x64_pte_4k();
+        let global_bit = if (guest_va >> 63) != 0 { 1u64 << 8 } else { 0 };
+        let intermediate_flags = X64_PTE_PRESENT | X64_PTE_WRITABLE | X64_PTE_USER;
+        let (i4, i3, i2, i1) = x64_va_indices(guest_va);
+        let pdpt = unsafe { Self::get_or_alloc(self.pml4, i4, intermediate_flags, alloc, i4 != 0)? };
+        let pd = unsafe { Self::get_or_alloc(pdpt, i3, intermediate_flags, alloc, true)? };
+        let pt = unsafe { Self::get_or_alloc(pd, i2, intermediate_flags, alloc, true)? };
+        unsafe {
+            (*pt).entries[i1] = x64_pte | global_bit;
+        }
+        Ok(())
+    }
+
+    /// Unmap a single 4KB x86_64 shadow PTE at `guest_va`, refusing to modify unowned leaf tables.
+    ///
+    /// # Safety
+    /// Assumes `pml4` and its child tables are valid and writable.
+    pub unsafe fn unmap_4k_page_owned<F: Fn(*const PageTable) -> bool>(
+        &mut self,
+        guest_va: u64,
+        owns_pt: F,
+    ) -> bool {
+        let page_va = guest_va & !(HOST_PAGE_SIZE - 1);
+        let (i4, i3, i2, i1) = x64_va_indices(page_va);
+        let e4 = unsafe { (*self.pml4).entries[i4] };
+        if (e4 & X64_PTE_PRESENT) == 0 || (e4 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pdpt = (e4 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        let e3 = unsafe { (*pdpt).entries[i3] };
+        if (e3 & X64_PTE_PRESENT) == 0 || (e3 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pd = (e3 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        let e2 = unsafe { (*pd).entries[i2] };
+        if (e2 & X64_PTE_PRESENT) == 0 || (e2 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pt = (e2 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        if !owns_pt(pt) {
+            return false;
+        }
+        if (unsafe { (*pt).entries[i1] } & X64_PTE_PRESENT) != 0 {
+            unsafe {
+                (*pt).entries[i1] = 0;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unmap a single 4KB x86_64 shadow PTE at `guest_va`.
+    ///
+    /// # Safety
+    /// Assumes `pml4` and its child tables are valid and writable.
+    pub unsafe fn unmap_4k_page(&mut self, guest_va: u64) -> bool {
+        unsafe { self.unmap_4k_page_owned(guest_va, |_| true) }
     }
 
     /// Map a 16KB guest page at `guest_va` (must be 16KB-aligned) into 4 contiguous 4KB x86_64 PTEs.
@@ -705,5 +975,56 @@ mod tests {
             walk_arm64_16k_with_dfsc(l1_pa, va, 0, tcr_t1sz25, read_u64, |pa| pa < l2_pa || pa >= l2_pa + 4096),
             Err(0x06)
         );
+    }
+
+    #[test]
+    fn walks_arm64_4k_4level_linux_tables_blocks_and_maps_shadow_pte() {
+        let mut l0 = PageTable::empty();
+        let mut l1 = PageTable::empty();
+        let mut l2 = PageTable::empty();
+        let mut l3 = PageTable::empty();
+
+        // Linux 48-bit VA, 4KB granule: T0SZ=16, T1SZ=16, TG0=0b00 (4K), TG1=0b10 (4K)
+        let tcr_linux_4k: u64 = 16 | (16 << 16) | (0b00 << 14) | (0b10 << 30);
+        assert_eq!(granule_from_tcr(tcr_linux_4k, false), PageGranule::Granule4K);
+        assert_eq!(granule_from_tcr(tcr_linux_4k, true), PageGranule::Granule4K);
+
+        let l0_pa = core::ptr::addr_of_mut!(l0) as u64;
+        let l1_pa = core::ptr::addr_of_mut!(l1) as u64;
+        let l2_pa = core::ptr::addr_of_mut!(l2) as u64;
+        let l3_pa = core::ptr::addr_of_mut!(l3) as u64;
+
+        let va_page: u64 = 0xFFFF_8000_8000_3000; // l0=256, l1=2, l2=0, l3=3
+        let va_2m: u64 = 0xFFFF_8000_8020_5000;   // l0=256, l1=2, l2=1 (2 MiB block)
+        let va_1g: u64 = 0xFFFF_8000_C000_7000;   // l0=256, l1=3 (1 GiB block)
+
+        l0.entries[256] = l1_pa | 0b11;
+        l1.entries[2] = l2_pa | 0b11;
+        l1.entries[3] = 0x0000_0002_0000_0000 | 0b01; // 1 GiB block at 0x2_0000_0000
+        l2.entries[0] = l3_pa | 0b11;
+        l2.entries[1] = 0x0000_0002_4020_0000 | 0b01; // 2 MiB block at 0x2_4020_0000
+        l3.entries[3] = 0x0000_0002_1234_5000 | 0b11; // 4 KiB page
+
+        let read_u64 = |addr: u64| unsafe { core::ptr::read_volatile(addr as *const u64) };
+        let (leaf_p, g_p) = walk_arm64_with_dfsc(l0_pa, va_page, 0xFF, tcr_linux_4k, read_u64, |_| true).unwrap();
+        assert_eq!(g_p, PageGranule::Granule4K);
+        assert_eq!(leaf_p.phys_addr, 0x0000_0002_1234_5000);
+
+        let (leaf_2m, _) = walk_arm64_with_dfsc(l0_pa, va_2m, 0xFF, tcr_linux_4k, read_u64, |_| true).unwrap();
+        assert_eq!(leaf_2m.phys_addr, 0x0000_0002_4020_5000);
+
+        let (leaf_1g, _) = walk_arm64_with_dfsc(l0_pa, va_1g, 0xFF, tcr_linux_4k, read_u64, |_| true).unwrap();
+        assert_eq!(leaf_1g.phys_addr, 0x0000_0002_0000_7000);
+
+        let mut alloc: StaticFrameAlloc<16> = StaticFrameAlloc::new();
+        let pml4 = alloc.alloc_table().unwrap();
+        let mut space = ShadowSpace::new(pml4, 1);
+        unsafe {
+            space.map_4k_page(va_page, leaf_p, &mut alloc).unwrap();
+            assert_eq!(space.lookup_4k_pte(va_page).unwrap() & X64_PTE_ADDR_MASK, 0x0000_0002_1234_5000);
+            assert!(space.lookup_4k_pte(va_page + 0x1000).is_none());
+            assert!(space.unmap_4k_page(va_page));
+            assert!(space.lookup_4k_pte(va_page).is_none());
+        }
     }
 }

@@ -3,6 +3,7 @@
 pub mod cpuid;
 pub mod e1000;
 pub mod fb;
+pub mod fdt;
 pub mod idt;
 pub mod intel_xe;
 pub mod metal_sw;
@@ -513,13 +514,194 @@ pub fn boot_macho_kernel(
     let cache = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_CACHE) };
     cache.init_buffer(static_code_cache);
     cpu.indirect_cache = cache.indirect_table_ptr();
-    let mut data_abort_count: u64 = 0;
 
     let _ = writeln!(
         com,
         "[dbt] Entering Arm64e Mach-O kernel at PC={:#x} (X0=boot_args@{:#x})",
         cpu.pc, cpu.x[0]
     );
+    run_bsp_vcpu_loop(cpu, cache, &mut com, false)
+}
+
+/// Boot an uncompressed ARM64 Linux `Image` (+ optional `initramfs`) directly on bare-metal x86_64
+/// via Silica's Ring 0 DBT, 4KB Shadow MMU, GICv3, PL011 UART, and UEFI GOP `simple-framebuffer`.
+pub fn boot_arm64_linux(
+    image_bytes: &[u8],
+    initrd_bytes: Option<&[u8]>,
+    boot_args: &Arm64BootArgs,
+    kernel_load_arena: &mut [u8],
+    code_cache: &mut [u8],
+) -> ! {
+    let mut com = SerialPort;
+    com.init();
+    set_guest_ram(kernel_load_arena.as_ptr() as u64, kernel_load_arena.len() as u64);
+    if boot_args.video.v_base_addr != 0 && boot_args.video.v_width > 0 && boot_args.video.v_height > 0 {
+        fb::init(
+            boot_args.video.v_base_addr,
+            boot_args.video.v_width,
+            boot_args.video.v_height,
+            boot_args.video.v_row_bytes,
+        );
+    }
+
+    idt::init();
+    idt::set_code_cache_range(code_cache.as_ptr() as u64, code_cache.len() as u64);
+    mmu::snapshot_uefi_tables();
+    cpuid::enable_host_simd();
+    let host_isa = dbt_arm64e::host_isa::detect_and_init();
+    smp::init_bsp();
+    virtio_input::init();
+
+    let _ = writeln!(com, "\n========================================");
+    let _ = writeln!(com, "  Silica — ARM64 Linux Bare-Metal Boot");
+    let _ = writeln!(com, "  ARM64 -> x86_64 Ring 0 DBT (4KB MMU)");
+    let _ = writeln!(com, "========================================");
+
+    let features = HostCpuFeatures::detect();
+    let pcid_on = mmu::init_pcid(&features);
+    let _ = writeln!(
+        com,
+        "[cpu] x86-64-v3={} PCID={}(CR4.PCIDE={}) INVPCID={}",
+        host_isa.has_v3(),
+        features.pcid,
+        pcid_on,
+        features.invpcid
+    );
+
+    if fdt::Arm64ImageHeader::is_gzip(image_bytes) {
+        let _ = writeln!(
+            com,
+            "[linux] ERROR: kernel Image is gzip-compressed (vmlinuz); please decompress with `gunzip` / `zcat` to raw ARM64 Image!"
+        );
+        halt_forever();
+    }
+    let Some(hdr) = fdt::Arm64ImageHeader::parse(image_bytes) else {
+        let _ = writeln!(
+            com,
+            "[linux] ERROR: invalid ARM64 Linux Image header (expected magic ARM\\x64 at +0x38, len={})",
+            image_bytes.len()
+        );
+        halt_forever();
+    };
+
+    let arena_base = kernel_load_arena.as_ptr() as u64;
+    let arena_len = kernel_load_arena.len() as u64;
+    // Align guest RAM base up to 2 MiB as required by ARM64 Linux booting.rst
+    let ram_base = (arena_base + 0x1F_FFFF) & !0x1F_FFFF;
+    let ram_skip = (ram_base - arena_base) as usize;
+    let ram_size = arena_len.saturating_sub(ram_skip as u64) & !0x1F_FFFF;
+
+    let text_off = hdr.text_offset as usize;
+    let kernel_entry_pa = ram_base + text_off as u64;
+    let copy_end = ram_skip + text_off + image_bytes.len();
+    if copy_end > kernel_load_arena.len() {
+        let _ = writeln!(com, "[linux] ERROR: kernel Image ({} bytes) exceeds guest RAM arena!", image_bytes.len());
+        halt_forever();
+    }
+    kernel_load_arena[ram_skip + text_off..copy_end].copy_from_slice(image_bytes);
+    // Zero BSS tail up to image_size
+    let img_end = (ram_skip + text_off + hdr.image_size as usize).min(kernel_load_arena.len());
+    if img_end > copy_end {
+        kernel_load_arena[copy_end..img_end].fill(0);
+    }
+
+    // Place DTB at a 2 MiB-aligned address after the kernel image
+    let dtb_rel = (text_off + (hdr.image_size as usize).max(image_bytes.len()) + 0x3F_FFFF) & !0x1F_FFFF;
+    let dtb_off = ram_skip + dtb_rel;
+    let dtb_pa = ram_base + dtb_rel as u64;
+
+    // Place optional initramfs 2 MiB after the DTB
+    let (initrd_start, initrd_end) = if let Some(rd) = initrd_bytes {
+        let rd_rel = dtb_rel + 0x20_0000;
+        let rd_off = ram_skip + rd_rel;
+        if rd_off + rd.len() <= kernel_load_arena.len() {
+            kernel_load_arena[rd_off..rd_off + rd.len()].copy_from_slice(rd);
+            let start = ram_base + rd_rel as u64;
+            (start, start + rd.len() as u64)
+        } else {
+            let _ = writeln!(com, "[linux] WARN: initramfs ({} bytes) too large for RAM arena; skipping", rd.len());
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let dtb_cfg = fdt::LinuxDtbConfig {
+        ram_base,
+        ram_size,
+        initrd_start,
+        initrd_end,
+        bootargs: "console=tty0 console=ttyAMA0 earlycon=pl011,0x09000000 kpti=off rdinit=/init",
+        fb_base: boot_args.video.v_base_addr,
+        fb_width: boot_args.video.v_width as u32,
+        fb_height: boot_args.video.v_height as u32,
+        fb_stride: boot_args.video.v_row_bytes as u32,
+    };
+    let dtb_len = fdt::build_arm64_linux_dtb(&mut kernel_load_arena[dtb_off..dtb_off + 0x10000], &dtb_cfg)
+        .unwrap_or(0);
+    if dtb_len == 0 {
+        let _ = writeln!(com, "[linux] ERROR: failed to build Flattened Device Tree (DTB)!");
+        halt_forever();
+    }
+
+    let _ = writeln!(
+        com,
+        "[linux] Image={}KB (image_size={}KB, text_off={:#x}) entry={:#x}",
+        image_bytes.len() / 1024,
+        hdr.image_size / 1024,
+        hdr.text_offset,
+        kernel_entry_pa
+    );
+    let _ = writeln!(
+        com,
+        "[linux] RAM={:#x}..{:#x} ({}MB) DTB={}B@{:#x} initrd={:#x}..{:#x}",
+        ram_base,
+        ram_base + ram_size,
+        ram_size / (1024 * 1024),
+        dtb_len,
+        dtb_pa,
+        initrd_start,
+        initrd_end
+    );
+
+    let stack_top = unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(GUEST_STACK);
+        s.as_mut_ptr().add(s.len()) as u64
+    };
+    let mut cpu = CpuState::new();
+    cpu.pc = kernel_entry_pa;
+    cpu.sp = stack_top;
+    cpu.sp_el1 = stack_top;
+    cpu.daif = 0x3C0; // IRQs/FIQs masked on entry per ARM64 Linux booting.rst
+    cpu.sctlr_el1 = 0; // MMU OFF on entry; Linux head.S builds 4KB tables and enables MMU
+    cpu.x[0] = dtb_pa;
+    cpu.x[1] = 0;
+    cpu.x[2] = 0;
+    cpu.x[3] = 0;
+    idt::set_active_cpu_ptr(&mut cpu as *mut CpuState);
+
+    let static_code_cache: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(code_cache.as_mut_ptr(), code_cache.len()) };
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_CACHE) };
+    cache.init_buffer(static_code_cache);
+    cpu.indirect_cache = cache.indirect_table_ptr();
+
+    let _ = writeln!(
+        com,
+        "[dbt] Entering ARM64 Linux kernel at PC={:#x} (X0=DTB@{:#x}, MMU=OFF)",
+        cpu.pc, cpu.x[0]
+    );
+    run_bsp_vcpu_loop(cpu, cache, &mut com, true)
+}
+
+fn run_bsp_vcpu_loop(
+    mut cpu: CpuState,
+    cache: &mut BlockCache<'static, 262144>,
+    com: &mut SerialPort,
+    timer_via_gic_irq: bool,
+) -> ! {
+    idt::set_active_cpu_ptr(&mut cpu as *mut CpuState);
+    let mut data_abort_count: u64 = 0;
 
 fn draw_live_hud(el0_eret: u64, pc: u64) {
     static HUD_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -707,7 +889,8 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 );
             }
         } else if (cpu.exit_arg == 0xD503_207F || (loop_iters & 0xF) == 0)
-            && (cpu.daif & 0x40) == 0
+            && ((timer_via_gic_irq && (cpu.daif & 0x80) == 0)
+                || (!timer_via_gic_irq && (cpu.daif & 0x40) == 0))
             && (cpu.cntv_ctl_el0 & 3) == 1
             && cpu.vbar_el1 != 0
         {
@@ -726,34 +909,39 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 (((hi as u64) << 32) | (lo as u64)) >> 7
             };
             if now >= cpu.cntv_cval_el0 {
-                timer_fiq_count += 1;
-                let from_el0 = cpu.current_el == 0;
-                let old_sel = cpu.sp_sel & 1;
-                cpu.elr_el1 = cpu.pc;
-                cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
-                    | (cpu.daif & 0x3C0)
-                    | (cpu.pan & (1 << 22))
-                    | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
-                if (cpu.sctlr_el1 & (1 << 23)) == 0 {
-                    cpu.pan = 1 << 22;
-                }
-                cpu.current_el = 1 << 2;
-                if old_sel == 0 {
-                    cpu.sp_el0 = cpu.sp;
-                    cpu.sp = cpu.sp_el1;
-                    cpu.sp_sel = 1;
-                }
-                cpu.daif |= 0x3C0;
-                cpu.excl_addr = 0;
-                cache.clear_last_slot();
-                let vec_off = if from_el0 { 0x500 } else if old_sel == 1 { 0x300 } else { 0x100 };
-                cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
-                if timer_fiq_count <= 3 || (timer_fiq_count % 50000) == 0 {
-                    let _ = writeln!(
-                        com,
-                        "[irq] ARM Virtual Timer FIQ #{} -> VBAR+{:#x}={:#x} (ELR={:#x})",
-                        timer_fiq_count, vec_off, cpu.pc, cpu.elr_el1
-                    );
+                if timer_via_gic_irq {
+                    // ARM64 Linux expects Virtual Timer as GICv3 PPI 27 (Group 1 NS IRQ)
+                    cpu.pending_sgi |= 1u64 << 27;
+                } else {
+                    timer_fiq_count += 1;
+                    let from_el0 = cpu.current_el == 0;
+                    let old_sel = cpu.sp_sel & 1;
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22))
+                        | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if old_sel == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
+                    cache.clear_last_slot();
+                    let vec_off = if from_el0 { 0x500 } else if old_sel == 1 { 0x300 } else { 0x100 };
+                    cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+                    if timer_fiq_count <= 3 || (timer_fiq_count % 50000) == 0 {
+                        let _ = writeln!(
+                            com,
+                            "[irq] ARM Virtual Timer FIQ #{} -> VBAR+{:#x}={:#x} (ELR={:#x})",
+                            timer_fiq_count, vec_off, cpu.pc, cpu.elr_el1
+                        );
+                    }
                 }
             }
         }
@@ -776,7 +964,11 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 continue;
             }
         }
-        let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+        let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
+            (cpu.ttbr1_el1 >> 48) as u16
+        } else {
+            (cpu.ttbr0_el1 >> 48) as u16
+        };
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
         } else {
@@ -864,8 +1056,19 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                     }
                 }
             }
+#[inline]
+fn shadow_fetch_va(addr: u64) -> u64 {
+    if (0xFFFF_0000_0000_0000..0xFFFF_2000_0000_0000).contains(&addr) {
+        addr | 0x0000_C000_0000_0000
+    } else if (0x0000_8000_0000_0000..0x0001_0000_0000_0000).contains(&addr) {
+        addr ^ (1u64 << 47)
+    } else {
+        addr
+    }
+}
+
             match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
-                core::ptr::read_unaligned(addr as *const u32)
+                core::ptr::read_unaligned(shadow_fetch_va(addr) as *const u32)
             }) {
                 Ok(f) => f,
                 Err(dbt_arm64e::jit::TranslateError::CodeCacheFull) => {
@@ -879,7 +1082,7 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                     );
                     cache.invalidate_all();
                     match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
-                        core::ptr::read_unaligned(addr as *const u32)
+                        core::ptr::read_unaligned(shadow_fetch_va(addr) as *const u32)
                     }) {
                         Ok(f) => f,
                         Err(e) => {
@@ -1022,7 +1225,16 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                         }
                     }
                     sysreg::TTBR1_EL1 => {
-                        let _ = writeln!(com, "[mmu] Guest MSR TTBR1_EL1 = {:#x}", cpu.ttbr1_el1);
+                        static mut LAST_TTBR1_BASE: u64 = 0;
+                        let new_base = cpu.ttbr1_el1 & 0x0000_FFFF_FFFF_F000;
+                        let base_changed = unsafe {
+                            let changed = LAST_TTBR1_BASE != new_base;
+                            LAST_TTBR1_BASE = new_base;
+                            changed
+                        };
+                        if base_changed {
+                            let _ = writeln!(com, "[mmu] Guest MSR TTBR1_EL1 = {:#x}", cpu.ttbr1_el1);
+                        }
                         mmu::sync_guest_mmu(
                             cpu.ttbr0_el1,
                             cpu.ttbr1_el1,
@@ -1030,7 +1242,9 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                             cpu.tcr_el1,
                             (cpu.sctlr_el1 & 1) != 0,
                         );
-                        cache.invalidate_all();
+                        if base_changed {
+                            cache.invalidate_all();
+                        }
                     }
                     sysreg::SCTLR_EL1 => {
                         static mut SCTLR_LOG_COUNT: u32 = 0;
@@ -1080,7 +1294,11 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
                         } else if (va >> 63) == 0 {
-                            let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+                            let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
+            (cpu.ttbr1_el1 >> 48) as u16
+        } else {
+            (cpu.ttbr0_el1 >> 48) as u16
+        };
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
                         }
@@ -1207,9 +1425,28 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 let ret = if (fn_id & 0xFFFF_0000) == 0xC100_0000 {
                     // Apple vma2 PV/hypercall (e.g. 0xc1000000) expects 0 (success)
                     0u64
+                } else if fn_id == 0x8000_0000 {
+                    // SMCCC_VERSION: SMCCC 1.2
+                    0x0001_0002u64
                 } else if fn_id == 0x8400_0000 {
                     // PSCI_VERSION: PSCI 1.0
                     0x0001_0000u64
+                } else if fn_id == 0x8400_0008 {
+                    // PSCI_SYSTEM_OFF
+                    let _ = writeln!(com, "[psci] SYSTEM_OFF requested by guest");
+                    halt_forever();
+                } else if fn_id == 0x8400_0009 {
+                    // PSCI_SYSTEM_RESET -> x86 PCI 0xCF9 hard reset
+                    let _ = writeln!(com, "[psci] SYSTEM_RESET requested by guest");
+                    unsafe {
+                        core::arch::asm!(
+                            "out dx, al",
+                            in("dx") 0xCF9u16,
+                            in("al") 0x06u8,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
+                    halt_forever();
                 } else if fn_id == 0x8400_000A {
                     // PSCI_FEATURES: report supported (0)
                     0u64
@@ -1270,6 +1507,26 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                             cpu.exit_arg, cnt, cpu.elr_el1, cpu.x[30], cpu.sp_el0, cpu.x[0], cpu.x[1]
                         );
                     }
+                } else if timer_via_gic_irq && cpu.vbar_el1 != 0 {
+                    // ARM64 Linux uses EL1 `BRK #imm` (e.g. #0x800) for WARN()/BUG() traps; deliver as EL1 sync exception!
+                    let old_sel = cpu.sp_sel & 1;
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22))
+                        | if old_sel == 1 { 0x5 } else { 0x4 };
+                    cpu.esr_el1 = (0x3Cu64 << 26) | (1u64 << 25) | (cpu.exit_arg & 0xFFFF);
+                    cpu.current_el = 1 << 2;
+                    if old_sel == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
+                    cache.clear_last_slot();
+                    let vec_off = if old_sel == 1 { 0x200 } else { 0x000 };
+                    cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
                 } else {
                     let _ = writeln!(
                         com,
@@ -1488,7 +1745,11 @@ pub fn run_ap_vcpu(
             }
             continue;
         }
-        let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+        let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
+            (cpu.ttbr1_el1 >> 48) as u16
+        } else {
+            (cpu.ttbr0_el1 >> 48) as u16
+        };
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
         } else {
@@ -1677,7 +1938,11 @@ pub fn run_ap_vcpu(
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
                         } else if (va >> 63) == 0 {
-                            let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+                            let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
+            (cpu.ttbr1_el1 >> 48) as u16
+        } else {
+            (cpu.ttbr0_el1 >> 48) as u16
+        };
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
                         }
