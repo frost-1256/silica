@@ -764,6 +764,18 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 loop_iters, cpu.pc, cpu.x[30], cpu.x[0], cpu.x[1], cpu.daif
             );
         }
+        let smp_active = smp::online_cpu_count() > 1;
+        if smp_active {
+            let mode = mmu::enter_guest_check_shootdown(0);
+            if mode != 0 {
+                match mode {
+                    2 => cache.invalidate_all(),
+                    1 => cache.invalidate_user_blocks(),
+                    _ => {}
+                }
+                continue;
+            }
+        }
         let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
@@ -802,6 +814,9 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                         let _ = writeln!(com, "[exc] EL0 Insn Abort: PC={:#x} LR={:#x} SP={:#x}", cpu.pc, cpu.x[30], cpu.sp);
                     }
                     cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                    if smp_active {
+                        mmu::exit_guest(0);
+                    }
                     continue;
                 }
                 // Hardware-exact per-ASID verification for primary immutable dyld_shared_cache
@@ -877,8 +892,11 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
             }
         };
 
-        cpu.chain_budget = 512;
+        cpu.chain_budget = if smp_active { 64 } else { 512 };
         let raw_reason = unsafe { func(&mut cpu) };
+        if smp_active {
+            mmu::exit_guest(0);
+        }
         let reason = ExitReason::from_u64(raw_reason);
         match reason {
             ExitReason::NextBlock => continue,
@@ -1461,6 +1479,15 @@ pub fn run_ap_vcpu(
             }
         }
 
+        let mode = mmu::enter_guest_check_shootdown(cpu_id);
+        if mode != 0 {
+            match mode {
+                2 => cache.invalidate_all(),
+                1 => cache.invalidate_user_blocks(),
+                _ => {}
+            }
+            continue;
+        }
         let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
@@ -1494,6 +1521,7 @@ pub fn run_ap_vcpu(
                     cpu.excl_addr = 0;
                     cache.clear_last_slot();
                     cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                    mmu::exit_guest(cpu_id);
                     continue;
                 }
             }
@@ -1508,6 +1536,7 @@ pub fn run_ap_vcpu(
                     }) {
                         Ok(f) => f,
                         Err(_) => {
+                            mmu::exit_guest(cpu_id);
                             draw_fatal_hud("AP_XLT", cpu.pc, cpu_id as u64);
                             halt_forever();
                         }
@@ -1516,8 +1545,10 @@ pub fn run_ap_vcpu(
             }
         };
 
-        cpu.chain_budget = 512;
-        match ExitReason::from_u64(unsafe { func(&mut cpu) }) {
+        cpu.chain_budget = 64;
+        let ap_reason = ExitReason::from_u64(unsafe { func(&mut cpu) });
+        mmu::exit_guest(cpu_id);
+        match ap_reason {
             ExitReason::NextBlock => continue,
             ExitReason::Svc => {
                 if cpu.current_el == 0 && cpu.vbar_el1 != 0 {
@@ -1703,6 +1734,7 @@ pub fn run_ap_vcpu(
             ExitReason::DataAbort => {
                 let from_el0 = cpu.current_el == 0;
                 let old_sel = cpu.sp_sel & 1;
+                cpu.spsr_el1 |= cpu.pan & (1 << 22);
                 if (cpu.sctlr_el1 & (1 << 23)) == 0 {
                     cpu.pan = 1 << 22;
                 }

@@ -201,7 +201,10 @@ pub fn init_bsp() {
         "[smp] BSP Local APIC ready: base={:#x} apic_id={} x2apic={}",
         base, bsp_apic, x2apic
     );
-    if (x2apic || base != 0) && boot_ap_early(1) {
+    // Temporarily gate AP bringup on bare metal/QEMU until the reproducible SMP=2 EL0
+    // thread-migration bug (`mount-phase-1` SIGSEGV / `launchd` SIGTRAP) is root-caused.
+    const ENABLE_SMP_AP: bool = false;
+    if ENABLE_SMP_AP && (x2apic || base != 0) && boot_ap_early(1) {
         let _ = writeln!(
             com,
             "[smp] Bare-metal SMP verified: {} host x86_64 cores online in Ring 0",

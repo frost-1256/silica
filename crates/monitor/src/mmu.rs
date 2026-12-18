@@ -2,6 +2,7 @@
 
 use core::arch::asm;
 use core::fmt::Write;
+use core::sync::atomic::AtomicBool;
 use mmu_shadow::{
     DynFrameAlloc, FrameAllocator, GUEST_PAGE_SIZE, HOST_PAGE_SIZE, PageTable, ShadowSpace,
     walk_arm64_16k, walk_arm64_16k_with_dfsc,
@@ -347,11 +348,13 @@ pub fn snapshot_uefi_tables() {
 }
 /// Packed SMP shootdown generations: `[31:0]=tlb_gen`, `[47:32]=user_code_gen`, `[63:48]=all_code_gen`.
 static TLB_SHOOTDOWN_PACKED: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU Dekker flag: `true` while a CPU is reading/executing guest code under its shadow CR3.
+static CPU_IN_GUEST: [AtomicBool; SMP_MMU_CPUS] = [const { AtomicBool::new(false) }; SMP_MMU_CPUS];
 static mut LIVE_MMUS: [LiveMmuState; SMP_MMU_CPUS] = [const { LiveMmuState::new() }; SMP_MMU_CPUS];
 
 #[inline]
-fn bump_shootdown(bump_tlb: bool, bump_user: bool, bump_all: bool) -> u64 {
-    let mut cur = TLB_SHOOTDOWN_PACKED.load(Ordering::Relaxed);
+fn bump_shootdown(bump_tlb: bool, bump_user: bool, bump_all: bool) -> (u64, u64) {
+    let mut cur = TLB_SHOOTDOWN_PACKED.load(Ordering::SeqCst);
     loop {
         let tlb = (cur as u32).wrapping_add(u32::from(bump_tlb));
         let usr = (((cur >> 32) & 0xFFFF) as u16).wrapping_add(u16::from(bump_user));
@@ -360,21 +363,75 @@ fn bump_shootdown(bump_tlb: bool, bump_user: bool, bump_all: bool) -> u64 {
         match TLB_SHOOTDOWN_PACKED.compare_exchange_weak(
             cur,
             next,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         ) {
-            Ok(_) => return next,
+            Ok(_) => return (cur, next),
             Err(v) => cur = v,
         }
     }
 }
 
+/// Wait for all peer SMP CPUs currently inside guest JIT execution to exit so they are guaranteed
+/// to observe the bumped `TLB_SHOOTDOWN_PACKED` generation before executing another guest block.
+#[inline]
+fn wait_peers_exit_guest(self_idx: usize) {
+    if crate::smp::online_cpu_count() <= 1 {
+        return;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    for i in 0..SMP_MMU_CPUS {
+        if i == self_idx {
+            continue;
+        }
+        let mut spins = 0u32;
+        while CPU_IN_GUEST[i].load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins >= 2_000_000 {
+                break;
+            }
+        }
+    }
+}
+
+/// Mark `cpu_idx` as entering guest execution (Dekker protocol with `wait_peers_exit_guest`).
+/// Returns `0` when safe to execute with `CPU_IN_GUEST[cpu_idx] == true`, or non-zero (`1`=user,
+/// `2`=all, `3`=tlb-only) after flushing shadow MMU and clearing `CPU_IN_GUEST[cpu_idx]`.
+#[inline]
+pub fn enter_guest_check_shootdown(cpu_idx: usize) -> u8 {
+    let idx = cpu_idx.min(SMP_MMU_CPUS - 1);
+    CPU_IN_GUEST[idx].store(true, Ordering::SeqCst);
+    let cur = TLB_SHOOTDOWN_PACKED.load(Ordering::SeqCst);
+    let need = unsafe {
+        let st = &(*core::ptr::addr_of!(LIVE_MMUS))[idx];
+        st.enabled && st.last_shootdown_packed != cur
+    };
+    if !need {
+        return 0;
+    }
+    CPU_IN_GUEST[idx].store(false, Ordering::Release);
+    let mode = check_tlb_shootdown_cpu(idx);
+    if mode == 0 { 3 } else { mode }
+}
+
+/// Mark `cpu_idx` as having exited guest execution.
+#[inline]
+pub fn exit_guest(cpu_idx: usize) {
+    CPU_IN_GUEST[cpu_idx.min(SMP_MMU_CPUS - 1)].store(false, Ordering::Release);
+}
+
 /// Broadcast an `IC IVAU` / `IC IALLU` JIT code-cache invalidation to peer SMP cores.
 pub fn signal_icache_shootdown(all: bool) {
-    let packed = bump_shootdown(false, !all, all);
+    let (prev, next) = bump_shootdown(false, !all, all);
+    let self_idx = mmu_cpu_idx();
     unsafe {
-        cur_mmu().last_shootdown_packed = packed;
+        let st = &mut (*core::ptr::addr_of_mut!(LIVE_MMUS))[self_idx];
+        if st.last_shootdown_packed == prev {
+            st.last_shootdown_packed = next;
+        }
     }
+    wait_peers_exit_guest(self_idx);
 }
 
 /// Initialize the runtime-allocated shadow page-table pool (below 4 GiB) across all vCPUs and
@@ -1123,9 +1180,14 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             }
         }
 
-        // Atomically broadcast cross-core TLBI + code-cache shootdown generations to peer SMP cores
-        let new_packed = bump_shootdown(true, flush_mode != 0 && flush_mode != 2, flush_mode == 2);
-        state.last_shootdown_packed = new_packed;
+        // Atomically broadcast cross-core TLBI + code-cache shootdown generations to peer SMP cores,
+        // preserving any un-consumed peer shootdown and waiting for peers to exit guest JIT blocks.
+        let (prev_packed, new_packed) =
+            bump_shootdown(true, flush_mode != 0 && flush_mode != 2, flush_mode == 2);
+        if state.last_shootdown_packed == prev_packed {
+            state.last_shootdown_packed = new_packed;
+        }
+        wait_peers_exit_guest(mmu_cpu_idx());
 
         if state.tlbi_count <= 2 || (state.tlbi_count % 20000) == 0 {
             let mut com = SerialPort;
