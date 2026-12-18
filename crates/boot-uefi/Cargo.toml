@@ -1,0 +1,16 @@
+[package]
+name = "boot-uefi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Silica"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+monitor = { path = "../monitor" }
+dbt-arm64e = { path = "../dbt-arm64e" }
+macho-adt = { path = "../macho-adt" }

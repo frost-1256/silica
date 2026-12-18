@@ -1,0 +1,514 @@
+#![no_std]
+
+//! Hardware Shadow MMU: walks ARM64 16KB page tables (`ARM64_16K`) and lazily
+//! materializes 4 contiguous x86_64 4KB PTEs per 16KB guest page in `CR3`.
+
+pub const GUEST_PAGE_SIZE: u64 = 16 * 1024;
+pub const GUEST_PAGE_SHIFT: u32 = 14;
+pub const HOST_PAGE_SIZE: u64 = 4 * 1024;
+pub const HOST_PAGE_SHIFT: u32 = 12;
+pub const HOST_PAGES_PER_GUEST_PAGE: usize = 4;
+
+// x86_64 PTE flags
+pub const X64_PTE_PRESENT: u64 = 1 << 0;
+pub const X64_PTE_WRITABLE: u64 = 1 << 1;
+pub const X64_PTE_USER: u64 = 1 << 2;
+pub const X64_PTE_PWT: u64 = 1 << 3;
+pub const X64_PTE_PCD: u64 = 1 << 4;
+pub const X64_PTE_ACCESSED: u64 = 1 << 5;
+pub const X64_PTE_DIRTY: u64 = 1 << 6;
+pub const X64_PTE_PS: u64 = 1 << 7;
+pub const X64_PTE_GLOBAL: u64 = 1 << 8;
+pub const X64_PTE_NX: u64 = 1 << 63;
+pub const X64_PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Compute an 8-bit mask of which `MAIR_EL1` attribute indices (0..7) represent Device memory.
+#[inline]
+pub const fn device_attr_mask_from_mair(mair_el1: u64) -> u8 {
+    let mut mask = 0u8;
+    let mut i = 0;
+    while i < 8 {
+        let attr = ((mair_el1 >> (i * 8)) & 0xFF) as u8;
+        // In ARM64 MAIR, top nibble == 0b0000 means Device-nGnRnE / nGnRE / nGRE / GRE
+        if (attr & 0xF0) == 0 {
+            mask |= 1 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Decoded ARM64 stage-1 16KB leaf page descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arm64LeafPte {
+    pub phys_addr: u64,
+    pub writable: bool,
+    pub user_accessible: bool,
+    pub exec_el1: bool,
+    pub exec_el0: bool,
+    pub device_memory: bool,
+    pub attr_index: u8,
+}
+
+impl Arm64LeafPte {
+    /// Parse a raw ARM64 L3 (16KB page) descriptor (bits [1:0] == 0b11)
+    /// or L2 block descriptor (bits [1:0] == 0b01, with `is_block = true`).
+    pub fn from_raw(raw: u64, device_attr_mask: u8) -> Option<Self> {
+        if (raw & 0b11) != 0b11 {
+            return None;
+        }
+        Self::parse_fields(raw, raw & 0x0000_FFFF_FFFF_C000, device_attr_mask)
+    }
+
+    fn parse_fields(raw: u64, phys_addr: u64, device_attr_mask: u8) -> Option<Self> {
+        let ap = ((raw >> 6) & 0b11) as u8;
+        let user_accessible = (ap & 0b01) != 0;
+        let writable = (ap & 0b10) == 0;
+        let pxn = ((raw >> 53) & 1) != 0;
+        let uxn = ((raw >> 54) & 1) != 0;
+        let attr_index = ((raw >> 2) & 0b111) as u8;
+        let device_memory = ((device_attr_mask >> attr_index) & 1) != 0;
+
+        Some(Self {
+            phys_addr,
+            writable,
+            user_accessible,
+            exec_el1: !pxn,
+            exec_el0: !uxn,
+            device_memory,
+            attr_index,
+        })
+    }
+
+    /// Convert this 16KB ARM64 leaf PTE into 4 contiguous x86_64 4KB PTEs.
+    pub fn to_x64_ptes(&self) -> [u64; HOST_PAGES_PER_GUEST_PAGE] {
+        let mut flags = X64_PTE_PRESENT | X64_PTE_ACCESSED;
+        if self.writable {
+            flags |= X64_PTE_WRITABLE | X64_PTE_DIRTY;
+        }
+        if self.user_accessible {
+            flags |= X64_PTE_USER;
+        }
+        if self.device_memory {
+            flags |= X64_PTE_PCD | X64_PTE_PWT;
+        }
+        // Guest ARM64 memory is never executed directly as x86_64 instructions
+        flags |= X64_PTE_NX;
+
+        let base = self.phys_addr & X64_PTE_ADDR_MASK;
+        [
+            (base + 0x0000) | flags,
+            (base + 0x1000) | flags,
+            (base + 0x2000) | flags,
+            (base + 0x3000) | flags,
+        ]
+    }
+}
+
+/// Walk an ARM64 16KB stage-1 page table respecting `TCR_EL1` (`T0SZ` / `T1SZ`),
+/// supporting 2-level (`va_bits <= 36`), 3-level (`va_bits <= 47`, e.g. XNU `T1SZ=25` 39-bit VA),
+/// and 4-level (`va_bits == 48`).
+pub fn walk_arm64_16k<F>(
+    ttbr_val: u64,
+    va: u64,
+    mair_el1: u64,
+    tcr_el1: u64,
+    mut read_u64: F,
+) -> Option<Arm64LeafPte>
+where
+    F: FnMut(u64) -> u64,
+{
+    let root_base = ttbr_val & 0x0000_FFFF_FFFF_C000;
+    if root_base == 0 {
+        return None;
+    }
+
+    let is_high = (va >> 63) != 0;
+    let raw_tsz = if is_high {
+        ((tcr_el1 >> 16) & 0x3F) as u32
+    } else {
+        (tcr_el1 & 0x3F) as u32
+    };
+    let tsz = if raw_tsz == 0 { 17 } else { raw_tsz };
+    let va_bits = 64u32.saturating_sub(tsz);
+    let device_mask = device_attr_mask_from_mair(mair_el1);
+
+    // Resolve down to L2 base according to `va_bits`
+    let (l2_base, l2_mask) = if va_bits <= 36 {
+        // 2-level (starts at L2)
+        let l2_bits = va_bits.saturating_sub(25).min(11);
+        (root_base, (1u64 << l2_bits) - 1)
+    } else if va_bits <= 47 {
+        // 3-level (starts at L1): e.g. Apple Silicon XNU T1SZ=25 -> va_bits=39 -> l1_bits=3 (8 entries)
+        let l1_bits = (va_bits - 36).min(11);
+        let l1_mask = (1u64 << l1_bits) - 1;
+        let l1_idx = (va >> 36) & l1_mask;
+        let l1_desc = read_u64(root_base + l1_idx * 8);
+        if (l1_desc & 0b11) != 0b11 {
+            return None;
+        }
+        (l1_desc & 0x0000_FFFF_FFFF_C000, 0x7FF)
+    } else {
+        // 4-level (starts at L0)
+        let l0_idx = (va >> 47) & 0x1;
+        let l0_desc = read_u64(root_base + l0_idx * 8);
+        if (l0_desc & 0b11) != 0b11 {
+            return None;
+        }
+        let l1_base = l0_desc & 0x0000_FFFF_FFFF_C000;
+        let l1_idx = (va >> 36) & 0x7FF;
+        let l1_desc = read_u64(l1_base + l1_idx * 8);
+        if (l1_desc & 0b11) != 0b11 {
+            return None;
+        }
+        (l1_desc & 0x0000_FFFF_FFFF_C000, 0x7FF)
+    };
+
+    let l2_idx = (va >> 25) & l2_mask;
+    let l3_idx = (va >> 14) & 0x7FF;
+
+    let l2_desc = read_u64(l2_base + l2_idx * 8);
+    match l2_desc & 0b11 {
+        0b01 => {
+            // 32MB L2 block descriptor
+            let block_base = l2_desc & 0x0000_FFFF_FE00_0000;
+            let page_off = va & 0x01FF_C000;
+            Arm64LeafPte::parse_fields(l2_desc, block_base + page_off, device_mask)
+        }
+        0b11 => {
+            let l3_base = l2_desc & 0x0000_FFFF_FFFF_C000;
+            let l3_desc = read_u64(l3_base + l3_idx * 8);
+            Arm64LeafPte::from_raw(l3_desc, device_mask)
+        }
+        _ => None,
+    }
+}
+
+/// A 4KB-aligned x86_64 page table (512 entries).
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+pub struct PageTable {
+    pub entries: [u64; 512],
+}
+
+impl PageTable {
+    pub const fn empty() -> Self {
+        Self { entries: [0; 512] }
+    }
+}
+
+/// Extract 9-bit x86_64 4-level paging indices from a canonical virtual address.
+#[inline]
+pub const fn x64_va_indices(va: u64) -> (usize, usize, usize, usize) {
+    let pml4 = ((va >> 39) & 0x1FF) as usize;
+    let pdpt = ((va >> 30) & 0x1FF) as usize;
+    let pd = ((va >> 21) & 0x1FF) as usize;
+    let pt = ((va >> 12) & 0x1FF) as usize;
+    (pml4, pdpt, pd, pt)
+}
+
+/// Frame allocator interface for shadow page table pages.
+pub trait FrameAllocator {
+    fn alloc_table(&mut self) -> Option<*mut PageTable>;
+}
+
+/// Fixed-capacity `no_std` bump allocator for Ring 0 shadow page tables.
+pub struct StaticFrameAlloc<const N: usize> {
+    pool: [PageTable; N],
+    next: usize,
+}
+
+impl<const N: usize> StaticFrameAlloc<N> {
+    pub const fn new() -> Self {
+        Self {
+            pool: [PageTable::empty(); N],
+            next: 0,
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.next
+    }
+
+    /// Reclaim all allocated child page tables while preserving slot 0 (the root PML4).
+    pub fn reset_keeping_root(&mut self) {
+        if self.next > 1 {
+            self.next = 1;
+        }
+    }
+
+    /// Reclaim all allocated page tables (used for dedicated user-space allocator).
+    pub fn reset_all(&mut self) {
+        self.next = 0;
+    }
+}
+
+impl<const N: usize> FrameAllocator for StaticFrameAlloc<N> {
+    fn alloc_table(&mut self) -> Option<*mut PageTable> {
+        if self.next >= N {
+            return None;
+        }
+        let idx = self.next;
+        self.next += 1;
+        self.pool[idx] = PageTable::empty();
+        Some(&mut self.pool[idx] as *mut PageTable)
+    }
+}
+
+/// Runtime-backed `no_std` bump allocator for Ring 0 shadow page tables (allocated via UEFI
+/// `AllocatePages` below 4 GiB to keep `BOOTX64.EFI` tiny while scaling to 64+ ASID slots).
+pub struct DynFrameAlloc {
+    base: *mut PageTable,
+    cap: usize,
+    next: usize,
+}
+
+impl DynFrameAlloc {
+    pub const fn empty() -> Self {
+        Self {
+            base: core::ptr::null_mut(),
+            cap: 0,
+            next: 0,
+        }
+    }
+
+    pub fn init(&mut self, base: *mut PageTable, cap: usize) {
+        self.base = base;
+        self.cap = cap;
+        self.next = 0;
+    }
+
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.next
+    }
+
+    #[inline]
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn reset_keeping_root(&mut self) {
+        if self.next > 1 {
+            self.next = 1;
+        }
+    }
+
+    #[inline]
+    pub fn reset_all(&mut self) {
+        self.next = 0;
+    }
+}
+
+impl FrameAllocator for DynFrameAlloc {
+    fn alloc_table(&mut self) -> Option<*mut PageTable> {
+        if self.base.is_null() || self.next >= self.cap {
+            return None;
+        }
+        let idx = self.next;
+        self.next += 1;
+        unsafe {
+            let p = self.base.add(idx);
+            core::ptr::write_bytes(p as *mut u8, 0, core::mem::size_of::<PageTable>());
+            Some(p)
+        }
+    }
+}
+
+/// Hardware shadow page table manager for a single guest address space (ASID -> PCID).
+pub struct ShadowSpace {
+    pub pml4: *mut PageTable,
+    pub pcid: u16,
+}
+
+impl ShadowSpace {
+    pub fn new(pml4: *mut PageTable, pcid: u16) -> Self {
+        Self {
+            pml4,
+            pcid: pcid & 0x0FFF,
+        }
+    }
+
+    /// Copy existing PML4 entries (e.g. UEFI identity map) into this shadow PML4 so
+    /// the Ring 0 monitor remains mapped after switching `CR3`.
+    ///
+    /// # Safety
+    /// `src_pml4` must point to a valid, readable 4KB-aligned PML4 table.
+    pub unsafe fn copy_pml4_from(&mut self, src_pml4: *const PageTable) {
+        unsafe {
+            (*self.pml4).entries.copy_from_slice(&(*src_pml4).entries);
+        }
+    }
+
+    /// Map a 16KB guest page at `guest_va` (must be 16KB-aligned) into 4 contiguous 4KB x86_64 PTEs.
+    ///
+    /// # Safety
+    /// Assumes identity-mapped (or direct-mapped) physical access to allocated `PageTable`s.
+    pub unsafe fn map_16k_page<A: FrameAllocator>(
+        &mut self,
+        guest_va: u64,
+        leaf: Arm64LeafPte,
+        alloc: &mut A,
+    ) -> Result<(), ()> {
+        if (guest_va & (GUEST_PAGE_SIZE - 1)) != 0 {
+            return Err(());
+        }
+        let x64_ptes = leaf.to_x64_ptes();
+        let global_bit = if (guest_va >> 63) != 0 { 1u64 << 8 } else { 0 };
+        let intermediate_flags = X64_PTE_PRESENT | X64_PTE_WRITABLE | X64_PTE_USER;
+        let (i4, i3, i2, i1) = x64_va_indices(guest_va);
+        let pdpt = unsafe { Self::get_or_alloc(self.pml4, i4, intermediate_flags, alloc)? };
+        let pd = unsafe { Self::get_or_alloc(pdpt, i3, intermediate_flags, alloc)? };
+        let pt = unsafe { Self::get_or_alloc(pd, i2, intermediate_flags, alloc)? };
+        unsafe {
+            (*pt).entries[i1] = x64_ptes[0] | global_bit;
+            (*pt).entries[i1 + 1] = x64_ptes[1] | global_bit;
+            (*pt).entries[i1 + 2] = x64_ptes[2] | global_bit;
+            (*pt).entries[i1 + 3] = x64_ptes[3] | global_bit;
+        }
+        Ok(())
+    }
+
+    /// Unmap the 4 contiguous 4KB x86_64 shadow PTEs backing a 16KB guest page at `guest_va`.
+    /// Returns `true` if any shadow PTE was present and cleared.
+    ///
+    /// # Safety
+    /// Assumes `pml4` and its child tables are valid and writable.
+    pub unsafe fn unmap_16k_page(&mut self, guest_va: u64) -> bool {
+        let page_va = guest_va & !(GUEST_PAGE_SIZE - 1);
+        let (i4, i3, i2, i1) = x64_va_indices(page_va);
+        let e4 = unsafe { (*self.pml4).entries[i4] };
+        if (e4 & X64_PTE_PRESENT) == 0 || (e4 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pdpt = (e4 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        let e3 = unsafe { (*pdpt).entries[i3] };
+        if (e3 & X64_PTE_PRESENT) == 0 || (e3 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pd = (e3 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        let e2 = unsafe { (*pd).entries[i2] };
+        if (e2 & X64_PTE_PRESENT) == 0 || (e2 & X64_PTE_PS) != 0 {
+            return false;
+        }
+        let pt = (e2 & X64_PTE_ADDR_MASK) as *mut PageTable;
+        let mut cleared = false;
+        for d in 0..4 {
+            if (unsafe { (*pt).entries[i1 + d] } & X64_PTE_PRESENT) != 0 {
+                unsafe {
+                    (*pt).entries[i1 + d] = 0;
+                }
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
+    /// Look up the 4KB x86_64 PTE for a given virtual address.
+    ///
+    /// # Safety
+    /// Assumes `pml4` and its child tables are valid and readable.
+    pub unsafe fn lookup_4k_pte(&self, va: u64) -> Option<u64> {
+        let (i4, i3, i2, i1) = x64_va_indices(va);
+        let e4 = unsafe { (*self.pml4).entries[i4] };
+        if (e4 & X64_PTE_PRESENT) == 0 {
+            return None;
+        }
+        let pdpt = (e4 & X64_PTE_ADDR_MASK) as *const PageTable;
+        let e3 = unsafe { (*pdpt).entries[i3] };
+        if (e3 & X64_PTE_PRESENT) == 0 {
+            return None;
+        }
+        let pd = (e3 & X64_PTE_ADDR_MASK) as *const PageTable;
+        let e2 = unsafe { (*pd).entries[i2] };
+        if (e2 & X64_PTE_PRESENT) == 0 {
+            return None;
+        }
+        let pt = (e2 & X64_PTE_ADDR_MASK) as *const PageTable;
+        let e1 = unsafe { (*pt).entries[i1] };
+        if (e1 & X64_PTE_PRESENT) == 0 {
+            return None;
+        }
+        Some(e1)
+    }
+
+    unsafe fn get_or_alloc<A: FrameAllocator>(
+        table: *mut PageTable,
+        index: usize,
+        flags: u64,
+        alloc: &mut A,
+    ) -> Result<*mut PageTable, ()> {
+        let entry = unsafe { (*table).entries[index] };
+        if (entry & X64_PTE_PRESENT) != 0 {
+            // Never treat a 2MB/1GB huge-page leaf (PS=1) as a child page table!
+            if (entry & X64_PTE_PS) != 0 {
+                return Err(());
+            }
+            return Ok((entry & X64_PTE_ADDR_MASK) as *mut PageTable);
+        }
+        let child = alloc.alloc_table().ok_or(())?;
+        unsafe {
+            (*table).entries[index] = ((child as u64) & X64_PTE_ADDR_MASK) | flags;
+        }
+        Ok(child)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(16384))]
+    struct Arm16kTable([u64; 2048]);
+
+    #[test]
+    fn walks_arm64_16k_3level_table_and_maps_shadow_ptes() {
+        let mut l1 = Arm16kTable([0; 2048]);
+        let mut l2 = Arm16kTable([0; 2048]);
+        let mut l3 = Arm16kTable([0; 2048]);
+
+        let guest_va: u64 = 0xFFFF_FE00_0800_4000;
+        let target_pa: u64 = 0x0000_0000_1234_4000;
+
+        let l1_idx = ((guest_va >> 36) & 0x7FF) as usize;
+        let l2_idx = ((guest_va >> 25) & 0x7FF) as usize;
+        let l3_idx = ((guest_va >> 14) & 0x7FF) as usize;
+
+        l1.0[l1_idx] = (l2.0.as_ptr() as u64) | 0b11;
+        l2.0[l2_idx] = (l3.0.as_ptr() as u64) | 0b11;
+        // AttrIdx 0 = Normal WB (0xFF), AttrIdx 1 = Device-nGnRnE (0x00)
+        l3.0[l3_idx] = target_pa | (0 << 2) | (0b00 << 6) | 0b11;
+
+        let mair = 0x0000_0000_0000_00FFu64;
+        let leaf = walk_arm64_16k(l1.0.as_ptr() as u64, guest_va, mair, 0, |addr| unsafe {
+            core::ptr::read_unaligned(addr as *const u64)
+        })
+        .expect("walk should succeed");
+        let _ = (&l2.0[0], &l3.0[0]);
+
+        assert_eq!(leaf.phys_addr, target_pa);
+        assert!(leaf.writable);
+        assert!(!leaf.user_accessible);
+        assert!(!leaf.device_memory);
+
+        let mut alloc: StaticFrameAlloc<8> = StaticFrameAlloc::new();
+        let pml4 = alloc.alloc_table().unwrap();
+        let mut space = ShadowSpace::new(pml4, 1);
+
+        unsafe {
+            space.map_16k_page(guest_va, leaf, &mut alloc).unwrap();
+            for i in 0..4u64 {
+                let pte = space.lookup_4k_pte(guest_va + i * 0x1000).unwrap();
+                assert_eq!(pte & X64_PTE_ADDR_MASK, target_pa + i * 0x1000);
+                assert_ne!(pte & X64_PTE_PRESENT, 0);
+                assert_ne!(pte & X64_PTE_WRITABLE, 0);
+                assert_eq!(pte & X64_PTE_PCD, 0);
+            }
+            assert!(space.unmap_16k_page(guest_va));
+            for i in 0..4u64 {
+                assert!(space.lookup_4k_pte(guest_va + i * 0x1000).is_none());
+            }
+        }
+    }
+}

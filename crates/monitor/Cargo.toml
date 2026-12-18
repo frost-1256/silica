@@ -1,0 +1,11 @@
+[package]
+name = "monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dbt-arm64e = { path = "../dbt-arm64e" }
+mmu-shadow = { path = "../mmu-shadow" }
+macho-adt = { path = "../macho-adt" }
+xe2-airc = { path = "../xe2-airc" }

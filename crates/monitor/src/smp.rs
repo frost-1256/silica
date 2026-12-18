@@ -1,0 +1,337 @@
+//! Bare-metal x86_64 SMP bringup (Local APIC INIT-SIPI-SIPI) & PSCI 1.0 backend (`no_std`, zero hypervisor).
+//! Brings up physical Application Processors (APs) in Ring 0 Long Mode at `0x8000` and routes
+//! ARM64 `PSCI_CPU_ON_64` + GICv3 cross-core SGIs (`ICC_SGI1R_EL1`) directly across host CPU cores.
+
+use core::arch::asm;
+use core::fmt::Write;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::serial::SerialPort;
+
+pub const MAX_CPUS: usize = 2;
+const AP_TRAMPOLINE_ADDR: u64 = 0x8000; // SIPI vector 0x08 (4KB-aligned low RAM < 1 MiB)
+const AP_STACK_SIZE: usize = 64 * 1024;
+const AP_CODE_CACHE_SIZE: usize = 4 * 1024 * 1024; // 4 MiB per AP core
+
+#[repr(C, align(4096))]
+struct ApStack([u8; AP_STACK_SIZE]);
+
+#[repr(C, align(4096))]
+struct ApCodeCache([u8; AP_CODE_CACHE_SIZE]);
+
+static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0; AP_STACK_SIZE]) }; MAX_CPUS];
+static mut AP_CODE_CACHES: [ApCodeCache; MAX_CPUS] =
+    [const { ApCodeCache([0; AP_CODE_CACHE_SIZE]) }; MAX_CPUS];
+
+static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
+static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1); // BSP = CPU 0
+
+/// Per-CPU pending GICv3 SGI/SPI bitmasks (written cross-core by `ICC_SGI1R_EL1`).
+pub static PER_CPU_PENDING_SGI: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-CPU PSCI_CPU_ON wakeup mailbox.
+struct ApStartReq {
+    started: AtomicBool,  // Host x86_64 AP booted into Ring 0 Long Mode
+    guest_go: AtomicBool, // XNU issued PSCI_CPU_ON_64 for this AP
+    entry_phys: AtomicU64,
+    context_id: AtomicU64,
+    mpidr: AtomicU64,
+}
+
+impl ApStartReq {
+    const fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            guest_go: AtomicBool::new(false),
+            entry_phys: AtomicU64::new(0),
+            context_id: AtomicU64::new(0),
+            mpidr: AtomicU64::new(0),
+        }
+    }
+}
+
+static AP_REQS: [ApStartReq; MAX_CPUS] = [const { ApStartReq::new() }; MAX_CPUS];
+
+/// 64-bit GDT for AP bringup (placed at `0x8F80`): null (0x00), 64-bit code (0x08), 64-bit data (0x10).
+const AP_GDT: [u64; 3] = [
+    0x0000_0000_0000_0000,
+    0x00AF_9A00_0000_FFFF, // 64-bit Ring 0 CS (L=1, P=1, DPL=0, Exec/Read)
+    0x00CF_9200_0000_FFFF, // Ring 0 DS (P=1, DPL=0, Read/Write)
+];
+
+#[inline]
+pub fn current_apic_id() -> u32 {
+    let base = LAPIC_BASE.load(Ordering::Relaxed);
+    unsafe { (read_volatile((base + 0x20) as *const u32) >> 24) & 0xFF }
+}
+
+#[inline]
+pub fn current_cpu_id() -> usize {
+    if ONLINE_CPUS.load(Ordering::Relaxed) <= 1 {
+        return 0;
+    }
+    (current_apic_id() as usize).min(MAX_CPUS - 1)
+}
+
+#[inline]
+pub fn online_cpu_count() -> u32 {
+    ONLINE_CPUS.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn guest_cpu_count() -> u32 {
+    online_cpu_count().min(2)
+}
+
+#[inline]
+pub fn is_cpu_online(cpu_id: usize) -> bool {
+    if cpu_id == 0 {
+        return true;
+    }
+    if cpu_id >= MAX_CPUS {
+        return false;
+    }
+    AP_REQS[cpu_id].guest_go.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn send_sgi(target_cpu: usize, intid: u32) {
+    if target_cpu < MAX_CPUS && intid < 64 {
+        PER_CPU_PENDING_SGI[target_cpu].fetch_or(1u64 << intid, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn take_pending_sgi(cpu_id: usize) -> u64 {
+    if cpu_id < MAX_CPUS {
+        if PER_CPU_PENDING_SGI[cpu_id].load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        PER_CPU_PENDING_SGI[cpu_id].swap(0, Ordering::AcqRel)
+    } else {
+        0
+    }
+}
+
+/// Read `IA32_APIC_BASE` MSR (0x1B) and detect host Local APIC MMIO base.
+pub fn init_bsp() {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") 0x1Bu32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let msr = ((hi as u64) << 32) | (lo as u64);
+    let base = msr & 0xFFFF_FFFF_FFFF_F000;
+    if base != 0 {
+        LAPIC_BASE.store(base, Ordering::Release);
+    }
+    let bsp_apic = current_apic_id();
+    let mut com = SerialPort;
+    let _ = writeln!(com, "[smp] BSP Local APIC ready: base={:#x} apic_id={}", base, bsp_apic);
+    if base != 0 && boot_ap_early(1) {
+        let _ = writeln!(
+            com,
+            "[smp] Bare-metal SMP verified: {} host x86_64 cores online in Ring 0",
+            online_cpu_count()
+        );
+    }
+}
+
+/// Minimal 16-bit Real Mode -> 32-bit Protected Mode -> 64-bit Long Mode AP trampoline
+/// copied to physical `0x8000` (SIPI vector `0x08`).
+/// Expects GDT descriptor at `0x8F40` (`[limit: u16, base: u32]`), CR3 at `0x8F00`,
+/// `entry_fn` at `0x8F08`, `stack_top` at `0x8F10`, `cpu_id` at `0x8F18`.
+const AP_TRAMPOLINE_CODE: &[u8] = &[
+    // 0x8000 (16-bit real mode):
+    0xFA,                               // cli
+    0x31, 0xC0,                         // xor ax, ax
+    0x8E, 0xD8,                         // mov ds, ax
+    0x8E, 0xC0,                         // mov es, ax
+    0x8E, 0xD0,                         // mov ss, ax
+    0x0F, 0x01, 0x16, 0x40, 0x8F,       // lgdt [0x8F40]
+    // Enable PAE (CR4.PAE = bit 5)
+    0x0F, 0x20, 0xE0,                   // mov eax, cr4
+    0x66, 0x83, 0xC8, 0x20,             // or eax, 0x20
+    0x0F, 0x22, 0xE0,                   // mov cr4, eax
+    // Load CR3 from [0x8F00]
+    0x66, 0xA1, 0x00, 0x8F,             // mov eax, [0x8F00]
+    0x0F, 0x22, 0xD8,                   // mov cr3, eax
+    // Enable Long Mode (EFER.LME = bit 8, MSR 0xC0000080)
+    0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080
+    0x0F, 0x32,                         // rdmsr
+    0x66, 0x0D, 0x00, 0x01, 0x00, 0x00, // or eax, 0x100
+    0x0F, 0x30,                         // wrmsr
+    // Enable Protected Mode + Paging (CR0.PE | CR0.PG)
+    0x0F, 0x20, 0xC0,                   // mov eax, cr0
+    0x66, 0x0D, 0x01, 0x00, 0x00, 0x80, // or eax, 0x80000001
+    0x0F, 0x22, 0xC0,                   // mov cr0, eax
+    // Far jump to 64-bit code segment 0x08:0x8048
+    0x66, 0xEA, 0x48, 0x80, 0x00, 0x00, 0x08, 0x00,
+];
+
+/// 64-bit landing stub placed at `0x8048`: loads DS/SS/RSP/RDI and jumps to `ap_rust_entry(cpu_id)`.
+const AP_LONG_MODE_STUB: &[u8] = &[
+    // 0x8048 (64-bit long mode):
+    0x66, 0xB8, 0x10, 0x00,             // mov ax, 0x10
+    0x8E, 0xD8,                         // mov ds, ax
+    0x8E, 0xC0,                         // mov es, ax
+    0x8E, 0xD0,                         // mov ss, ax
+    0x48, 0x8B, 0x24, 0x25, 0x10, 0x8F, 0x00, 0x00, // mov rsp, [0x8F10]
+    0x48, 0x8B, 0x3C, 0x25, 0x18, 0x8F, 0x00, 0x00, // mov rdi, [0x8F18] (cpu_id)
+    0x48, 0x8B, 0x04, 0x25, 0x08, 0x8F, 0x00, 0x00, // mov rax, [0x8F08] (entry_fn)
+    0xFF, 0xE0,                         // jmp rax
+];
+
+fn lapic_delay(iters: u32) {
+    for _ in 0..iters {
+        core::hint::spin_loop();
+    }
+}
+
+/// Wake host x86_64 AP `cpu_id` into Ring 0 Long Mode at startup (waiting for `PSCI_CPU_ON_64`).
+fn boot_ap_early(cpu_id: usize) -> bool {
+    if cpu_id == 0 || cpu_id >= MAX_CPUS || AP_REQS[cpu_id].started.load(Ordering::Acquire) {
+        return false;
+    }
+    let uefi_cr3 = {
+        let saved = crate::mmu::uefi_cr3();
+        if saved != 0 {
+            saved
+        } else {
+            let cur: u64;
+            unsafe { asm!("mov {}, cr3", out(reg) cur, options(nomem, nostack, preserves_flags)) };
+            cur & !0xFFF
+        }
+    };
+
+    unsafe {
+        // Install AP trampoline at 0x8000 and 64-bit landing stub at 0x8048
+        let tramp_dst = core::slice::from_raw_parts_mut(AP_TRAMPOLINE_ADDR as *mut u8, 4096);
+        tramp_dst[..AP_TRAMPOLINE_CODE.len()].copy_from_slice(AP_TRAMPOLINE_CODE);
+        tramp_dst[0x48..0x48 + AP_LONG_MODE_STUB.len()].copy_from_slice(AP_LONG_MODE_STUB);
+
+        // Write 16-entry GDT at 0x8F80..0x9000 (limit=127) and GDTR at 0x8F40.
+        // Populate both 0x08 (AP trampoline CS) AND BSP's UEFI CS selector (used by shared IDT)
+        // as 64-bit Ring 0 Code Segments so AP #PF/exception gates never triple-fault!
+        let bsp_cs: u16;
+        asm!("mov {0:x}, cs", out(reg) bsp_cs, options(nomem, nostack, preserves_flags));
+        let gdt_ptr = (AP_TRAMPOLINE_ADDR + 0x0F80) as *mut u64;
+        for i in 0..16usize {
+            write_volatile(gdt_ptr.add(i), 0);
+        }
+        for (i, &desc) in AP_GDT.iter().enumerate() {
+            write_volatile(gdt_ptr.add(i), desc);
+        }
+        let bsp_cs_idx = ((bsp_cs & !7) / 8) as usize;
+        if bsp_cs_idx >= 3 && bsp_cs_idx < 16 {
+            write_volatile(gdt_ptr.add(bsp_cs_idx), AP_GDT[1]);
+        }
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F40) as *mut u16, 127u16);
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F42) as *mut u32, (AP_TRAMPOLINE_ADDR + 0x0F80) as u32);
+
+        // Write parameters at 0x8F00..0x8F20
+        let stack_top = (*core::ptr::addr_of!(AP_STACKS))[cpu_id].0.as_ptr().add(AP_STACK_SIZE) as u64;
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F00) as *mut u64, uefi_cr3);
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F08) as *mut u64, ap_rust_entry as *const () as u64);
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F10) as *mut u64, stack_top & !0xF);
+        write_volatile((AP_TRAMPOLINE_ADDR + 0x0F18) as *mut u64, cpu_id as u64);
+
+        // Send INIT IPI + SIPI (vector 0x08) to APIC ID `cpu_id`
+        let lapic = LAPIC_BASE.load(Ordering::Acquire);
+        write_volatile((lapic + 0x310) as *mut u32, (cpu_id as u32) << 24);
+        write_volatile((lapic + 0x300) as *mut u32, 0x0000_4500); // INIT, level assert
+        lapic_delay(100_000);
+        write_volatile((lapic + 0x310) as *mut u32, (cpu_id as u32) << 24);
+        write_volatile((lapic + 0x300) as *mut u32, 0x0000_4608); // SIPI, vector 0x08 (0x8000)
+        lapic_delay(50_000);
+        if !AP_REQS[cpu_id].started.load(Ordering::Acquire) {
+            write_volatile((lapic + 0x310) as *mut u32, (cpu_id as u32) << 24);
+            write_volatile((lapic + 0x300) as *mut u32, 0x0000_4608); // 2nd SIPI
+        }
+    }
+
+    for _ in 0..2_000_000u32 {
+        if AP_REQS[cpu_id].started.load(Ordering::Acquire) {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Handle ARM64 `PSCI_CPU_ON_64` (`0xC400_0003`): dispatch already-online Ring 0 AP `target_mpidr`
+/// to execute XNU secondary CPU startup at `entry_phys` with `X0 = context_id`.
+pub fn psci_cpu_on(target_mpidr: u64, entry_phys: u64, context_id: u64) -> i64 {
+    let cpu_id = (target_mpidr & 0xFF) as usize;
+    if cpu_id == 0 || cpu_id >= MAX_CPUS {
+        return -2; // PSCI_INVALID_PARAMETERS
+    }
+    if !AP_REQS[cpu_id].started.load(Ordering::Acquire) {
+        return -1; // PSCI_NOT_SUPPORTED (no physical core present)
+    }
+    if AP_REQS[cpu_id].guest_go.load(Ordering::Acquire) {
+        return -4; // PSCI_ALREADY_ON
+    }
+    AP_REQS[cpu_id].entry_phys.store(entry_phys, Ordering::Release);
+    AP_REQS[cpu_id].context_id.store(context_id, Ordering::Release);
+    AP_REQS[cpu_id].mpidr.store(target_mpidr, Ordering::Release);
+    AP_REQS[cpu_id].guest_go.store(true, Ordering::Release);
+
+    let mut com = SerialPort;
+    let _ = writeln!(
+        com,
+        "[smp] PSCI_CPU_ON: launching AP cpu{} at entry_phys={:#x} ctx={:#x}",
+        cpu_id, entry_phys, context_id
+    );
+    0 // PSCI_SUCCESS
+}
+
+/// Ring 0 Long Mode entry point for bare-metal Application Processors (APs).
+extern "sysv64" fn ap_rust_entry(cpu_id: u64) -> ! {
+    let id = (cpu_id as usize).min(MAX_CPUS - 1);
+    // Enable SSE + XSAVE/AVX (`CR4.OSXSAVE` + `XCR0[2:0]`) and IA32_EFER.NXE (bit 11)
+    // so Shadow PTE bit 63 (NX) never triggers #PF RSVD (err=0x9) and VEX/FMA/VNNI never #UD!
+    crate::cpuid::enable_host_simd();
+    unsafe {
+        let lo: u32;
+        let hi: u32;
+        asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0080u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack)
+        );
+        let new_lo = lo | (1 << 11); // EFER.NXE
+        asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0080u32,
+            in("eax") new_lo,
+            in("edx") hi,
+            options(nomem, nostack)
+        );
+    }
+    crate::idt::load_on_ap();
+
+    AP_REQS[id].started.store(true, Ordering::Release);
+    ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
+
+    // Wait for XNU `PSCI_CPU_ON_64` to release this AP into guest ARM64e execution
+    while !AP_REQS[id].guest_go.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+
+    let entry_phys = AP_REQS[id].entry_phys.load(Ordering::Acquire);
+    let context_id = AP_REQS[id].context_id.load(Ordering::Acquire);
+    let mpidr = AP_REQS[id].mpidr.load(Ordering::Acquire);
+    let cache_buf = unsafe { &mut (*core::ptr::addr_of_mut!(AP_CODE_CACHES))[id].0 };
+
+    crate::run_ap_vcpu(id, entry_phys, context_id, mpidr, cache_buf)
+}

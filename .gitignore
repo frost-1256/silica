@@ -1,0 +1,25 @@
+# Rust build outputs & local ESP / VM / USB / IPSW artifacts (NEVER commit proprietary OS/firmware files)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Disk / firmware / IPSW images anywhere in the tree
+*.img
+*.dmg
+*.ipsw
+*.iso
+*.fd
+*.efi
+*.log
+*.zst
+!crates/xe2-airc/fixtures/*.bc
+!crates/xe2-airc/fixtures/*.bin
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~

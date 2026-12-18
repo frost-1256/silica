@@ -1,0 +1,1747 @@
+#![no_std]
+
+pub mod cpuid;
+pub mod e1000;
+pub mod fb;
+pub mod idt;
+pub mod intel_xe;
+pub mod metal_sw;
+pub mod mmu;
+pub mod nvme;
+pub mod pci;
+pub mod pv_gpu;
+pub mod serial;
+pub mod smp;
+pub mod virtio_blk;
+pub mod virtio_input;
+pub mod virtio_net;
+
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
+use cpuid::HostCpuFeatures;
+use dbt_arm64e::{BlockCache, CpuState, ExitReason, sysreg};
+use macho_adt::{
+    AdtBuilder, Arm64BootArgs, MachOImage, inspect_adt, prepare_adt_for_boot_with_maps_smp,
+};
+use serial::SerialPort;
+
+static mut SYNTHETIC_ADT: [u8; 4096] = [0; 4096];
+static mut BLOCK_CACHE: BlockCache<'static, 262144> = BlockCache::empty();
+static mut AP_BLOCK_CACHE: BlockCache<'static, 32768> = BlockCache::empty();
+static mut GUEST_STACK: [u8; 16 * 1024] = [0; 16 * 1024];
+/// Hardware-verified reference `(page_va, page_pa)` of the primary macOS `dyld_shared_cache`
+/// (`0x1_8000_0000..0x2_8000_0000`) plus per-ASID state (`0=unknown, 1=primary shared, 2=private/DriverKit`).
+static mut DYLD_REF_VA: u64 = 0;
+static mut DYLD_REF_PA: u64 = 0;
+static mut ASID_DYLD_SHARED: [u8; 4096] = [0; 4096];
+
+/// Dynamic physical range of the allocated guest RAM arena (supports real x86_64 PCs
+/// where 2 GiB free RAM may live at any address above 4 GiB, not only `0x2_0000_0000`).
+static GUEST_RAM_BASE: AtomicU64 = AtomicU64::new(0x2_0000_0000);
+static GUEST_RAM_END: AtomicU64 = AtomicU64::new(0x2_8000_0000);
+
+pub fn set_guest_ram(base: u64, size: u64) {
+    GUEST_RAM_BASE.store(base, Ordering::Release);
+    GUEST_RAM_END.store(base.saturating_add(size), Ordering::Release);
+}
+
+#[inline]
+pub fn guest_ram_range() -> (u64, u64) {
+    (GUEST_RAM_BASE.load(Ordering::Relaxed), GUEST_RAM_END.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub fn valid_guest_phys(phys: u64) -> bool {
+    let (base, end) = guest_ram_range();
+    (phys >= base && phys < end) || (0x4100_0000..0x7800_0000).contains(&phys)
+}
+
+#[inline]
+pub fn valid_guest_range(phys: u64, len: u64) -> bool {
+    if len == 0 {
+        return valid_guest_phys(phys);
+    }
+    let Some(end_pa) = phys.checked_add(len) else {
+        return false;
+    };
+    let (base, end) = guest_ram_range();
+    (phys >= base && end_pa <= end) || (phys >= 0x4100_0000 && end_pa <= 0x7800_0000)
+}
+
+/// Standalone 3-second Bare-Metal Intel Arc 130V GPU & TrackPoint Fast-Test Mode.
+/// Invoked when the user presses SPACE or G during the 2-second UEFI boot menu,
+/// completely skipping the 1.5 GB `disk.img` load and macOS boot for rapid GPU iteration.
+pub fn run_gpu_fast_test(boot_args: &Arm64BootArgs) -> ! {
+    let mut com = SerialPort;
+    com.init();
+    if boot_args.video.v_base_addr != 0 && boot_args.video.v_width > 0 && boot_args.video.v_height > 0 {
+        fb::init(
+            boot_args.video.v_base_addr,
+            boot_args.video.v_width,
+            boot_args.video.v_height,
+            boot_args.video.v_row_bytes,
+        );
+    }
+    idt::init();
+    cpuid::enable_host_simd();
+    let isa = dbt_arm64e::host_isa::detect_and_init();
+    smp::init_bsp();
+    let _ = writeln!(com, "================================================================");
+    let _ = writeln!(com, "  Silica — 3-Second Arc 130V GPU & TrackPoint Fast-Test");
+    let _ = writeln!(com, "================================================================");
+    let _ = writeln!(
+        com,
+        "[isa] v3={} bmi1={} bmi2={} fma={} f16c={} aes={} pclmul={} sha={} vnni={} gfni={} clflushopt={}\n",
+        isa.has_v3(),
+        isa.bmi1,
+        isa.bmi2,
+        isa.fma,
+        isa.f16c,
+        isa.aesni,
+        isa.pclmulqdq,
+        isa.sha_ni,
+        isa.avx_vnni,
+        isa.gfni,
+        isa.clflushopt
+    );
+
+    virtio_input::init();
+    virtio_input::log_summary();
+    let _ = writeln!(com, "");
+    let _ = intel_xe::init_ex(true);
+    let _ = writeln!(com, "");
+    intel_xe::log_summary();
+    let _ = writeln!(com, "\n----------------------------------------------------------------");
+    let _ = writeln!(com, "  Interactive Hardware Test:");
+    let _ = writeln!(com, "  - Move ThinkPad TrackPoint / click buttons -> moves cyan crosshair");
+    let _ = writeln!(com, "  - Press [R] or [ESC] -> Instant hardware reboot");
+    let _ = writeln!(com, "----------------------------------------------------------------");
+
+    let (fw, fh) = fb::dims();
+    let mut cx: i32 = (fw as i32) / 2;
+    let mut cy: i32 = ((fh as i32) * 3) / 4;
+    let mut prev_x: usize = cx.max(16) as usize;
+    let mut prev_y: usize = cy.max(16) as usize;
+    let mut drawn = false;
+    let mut mouse_events: u32 = 0;
+
+    let draw_crosshair = |x: usize, y: usize, color: u32| {
+        if fw > 40 && fh > 40 {
+            fb::fill_rect(x.saturating_sub(12), y.saturating_sub(1), 25, 3, color);
+            fb::fill_rect(x.saturating_sub(1), y.saturating_sub(12), 3, 25, color);
+        }
+    };
+
+    if fw > 40 && fh > 40 {
+        draw_crosshair(prev_x, prev_y, 0x0000_E5FF);
+        drawn = true;
+    }
+
+    loop {
+        if let Some(ev) = virtio_input::poll_raw_ps2() {
+            match ev {
+                virtio_input::RawPs2Event::Key { scancode, released } => {
+                    if !released {
+                        // Scancode 0x13 = 'R', 0x01 = ESC
+                        if scancode == 0x13 || scancode == 0x01 {
+                            let _ = writeln!(com, "\n[fast-test] Rebooting now...");
+                            virtio_input::hardware_reboot();
+                        }
+                        let _ = writeln!(com, "[kbd] scancode={:#04x}", scancode);
+                    }
+                }
+                virtio_input::RawPs2Event::Mouse { dx, dy, buttons } => {
+                    mouse_events += 1;
+                    if drawn {
+                        draw_crosshair(prev_x, prev_y, 0x000D_1117);
+                    }
+                    cx = (cx + dx * 2).clamp(20, (fw as i32).saturating_sub(20).max(20));
+                    cy = (cy + dy * 2).clamp(20, (fh as i32).saturating_sub(20).max(20));
+                    prev_x = cx as usize;
+                    prev_y = cy as usize;
+                    let col = if (buttons & 1) != 0 {
+                        0x00FF_4081 // Left click = pink
+                    } else if (buttons & 2) != 0 {
+                        0x0076_FF03 // Right click = lime
+                    } else if (buttons & 4) != 0 {
+                        0x00FF_D600 // Middle click = yellow
+                    } else {
+                        0x0000_E5FF // Idle = cyan
+                    };
+                    draw_crosshair(prev_x, prev_y, col);
+                    drawn = true;
+                    if mouse_events <= 5 || (mouse_events % 40) == 0 || buttons != 0 {
+                        let _ = writeln!(
+                            com,
+                            "[trackpoint] #{} pos=({},{}) d=({},{}) btn={:#x}",
+                            mouse_events, prev_x, prev_y, dx, dy, buttons
+                        );
+                    }
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Boot a 64-bit Arm64e Mach-O kernel image (both single-segment and `MH_FILESET`
+/// retail macOS `vma2` kernelcaches) in Ring 0 bare-metal.
+pub fn boot_macho_kernel(
+    code_cache: &mut [u8],
+    macho_bytes: &[u8],
+    kernel_load_arena: &mut [u8],
+    external_adt: Option<&[u8]>,
+    ramdisk: Option<&[u8]>,
+    trustcache: Option<&[u8]>,
+    boot_args: &mut Arm64BootArgs,
+) -> ! {
+    let mut com = SerialPort;
+    com.init();
+    set_guest_ram(kernel_load_arena.as_ptr() as u64, kernel_load_arena.len() as u64);
+    if boot_args.video.v_base_addr != 0 && boot_args.video.v_width > 0 && boot_args.video.v_height > 0 {
+        fb::init(
+            boot_args.video.v_base_addr,
+            boot_args.video.v_width,
+            boot_args.video.v_height,
+            boot_args.video.v_row_bytes,
+        );
+    }
+
+    // Install Ring 0 bare-metal IDT (#UD, #DF, #GP, #PF) & enable host SIMD/XSAVE (XCR0 AVX)
+    idt::init();
+    cpuid::enable_host_simd();
+    let host_isa = dbt_arm64e::host_isa::detect_and_init();
+    smp::init_bsp();
+    // Initialize bare-metal x86_64 NVMe controller ONLY when not in USB Live RAM-disk mode
+    // (guarantees USB Live Boot never resets or writes to the host PC's internal SSD!).
+    if virtio_blk::has_ram_disk() {
+        let (rd_base, rd_len) = virtio_blk::ram_disk_range();
+        let _ = writeln!(
+            com,
+            "[virtio-blk] USB Live RAM-disk active: {} MiB @ {:#x} (host NVMe untouched)",
+            rd_len / (1024 * 1024),
+            rd_base
+        );
+    } else {
+        let _ = nvme::init();
+    }
+    let _ = e1000::init();
+    virtio_input::init();
+    let _ = intel_xe::init();
+
+    let cur_rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags)); }
+    let _ = writeln!(
+        com,
+        "[mem] monitor_fn={:#x} rsp={:#x} code_cache={:#x}",
+        boot_macho_kernel as *const () as u64,
+        cur_rsp,
+        code_cache.as_ptr() as u64
+    );
+    let _ = writeln!(com, "\n========================================");
+    let _ = writeln!(com, "  Silica — Bare-Metal Ring 0 Monitor");
+    let _ = writeln!(com, "  Multi-ISA -> x86_64 (No Hypervisor)");
+    let _ = writeln!(com, "========================================");
+
+    let features = HostCpuFeatures::detect();
+    let pcid_on = mmu::init_pcid(&features);
+    let _ = writeln!(
+        com,
+        "[cpu] x86-64-v3={} (AVX2={} BMI1={} BMI2={} FMA={} F16C={}) PCID={}(CR4.PCIDE={}) INVPCID={} FSGSBASE={} AVX-512={}",
+        host_isa.has_v3(),
+        host_isa.avx2,
+        host_isa.bmi1,
+        host_isa.bmi2,
+        host_isa.fma,
+        host_isa.f16c,
+        features.pcid,
+        pcid_on,
+        features.invpcid,
+        features.fsgsbase,
+        features.avx512f
+    );
+    let _ = writeln!(
+        com,
+        "[isa] opt: AES-NI={} PCLMUL={} SHA-NI={} AVX-VNNI={} GFNI={} CLFLUSHOPT={} CLWB={}",
+        host_isa.aesni,
+        host_isa.pclmulqdq,
+        host_isa.sha_ni,
+        host_isa.avx_vnni,
+        host_isa.gfni,
+        host_isa.clflushopt,
+        host_isa.clwb
+    );
+    let _ = writeln!(com, "[idt] Ring 0 IDT installed (#UD/#DF/#GP/#PF active)");
+
+    // Use real Apple DeviceTree (`devicetree.adt`) if provided, otherwise synthetic `vma2` ADT
+    if let Some(adt) = external_adt {
+        boot_args.device_tree_p = adt.as_ptr() as u64;
+        boot_args.device_tree_length = adt.len() as u32;
+        if let Some(summary) = inspect_adt(adt) {
+            if let Some(uart_pa) = summary.uart_phys_base {
+                mmu::set_uart_phys_base(uart_pa);
+            }
+            let _ = writeln!(
+                com,
+                "[adt] Using real ESP DeviceTree ({} bytes, {} nodes, uart={:?}) GOP={}x{}@{:#x}",
+                adt.len(),
+                summary.node_count,
+                summary.uart_phys_base,
+                boot_args.video.v_width,
+                boot_args.video.v_height,
+                boot_args.video.v_base_addr
+            );
+        } else {
+            let _ = writeln!(
+                com,
+                "[adt] Using real ESP DeviceTree ({} bytes @ {:#x})",
+                adt.len(),
+                boot_args.device_tree_p
+            );
+        }
+    } else {
+        let adt_buf = unsafe { &mut *core::ptr::addr_of_mut!(SYNTHETIC_ADT) };
+        let adt_len = AdtBuilder::build_minimal_vma2(adt_buf, 512 * 1024 * 1024).unwrap_or(0);
+        boot_args.device_tree_p = adt_buf.as_ptr() as u64;
+        boot_args.device_tree_length = adt_len as u32;
+        let _ = writeln!(
+            com,
+            "[adt] Synthetic vma2 ADT built ({} bytes @ {:#x}), GOP={}x{}@{:#x}",
+            adt_len,
+            boot_args.device_tree_p,
+            boot_args.video.v_width,
+            boot_args.video.v_height,
+            boot_args.video.v_base_addr
+        );
+    }
+    if boot_args.command_line[0] == 0 {
+        boot_args.set_command_line("-v serial=3 debug=0x8");
+    }
+
+    // Parse Mach-O kernelcache and lay out all LC_SEGMENT_64 segments into `kernel_load_arena`
+    let img = match MachOImage::parse(macho_bytes) {
+        Ok(img) => img,
+        Err(e) => {
+            let _ = writeln!(com, "[macho] Parse error: {:?}", e);
+            halt_forever();
+        }
+    };
+
+    let span = match img.compute_span() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(com, "[macho] Span error: {:?}", e);
+            halt_forever();
+        }
+    };
+
+    // Match `phys_base % 32MB == span.min_vmaddr % 32MB` so XNU's 32MB L2 block bootstrap
+    // mappings land on the exact physical address of every loaded segment!
+    let virt_mod_32m = (span.min_vmaddr & 0x01FF_FFFF) as usize;
+    let (pre_kernel_arena, load_arena) = if virt_mod_32m + (span.size() as usize) <= kernel_load_arena.len() {
+        kernel_load_arena.split_at_mut(virt_mod_32m)
+    } else {
+        (&mut [][..], kernel_load_arena)
+    };
+
+    if let Err(e) = img.load_segments_into(span, load_arena) {
+        let _ = writeln!(
+            com,
+            "[macho] Failed to load segments (need {} bytes, arena {} bytes): {:?}",
+            span.size(),
+            load_arena.len(),
+            e
+        );
+        halt_forever();
+    }
+
+    let entry_vmaddr = match img.entry_pc() {
+        Ok(Some(pc)) => pc,
+        Ok(None) => {
+            let _ = writeln!(com, "[macho] Missing LC_UNIXTHREAD entry point");
+            halt_forever();
+        }
+        Err(e) => {
+            let _ = writeln!(com, "[macho] Entry parse error: {:?}", e);
+            halt_forever();
+        }
+    };
+
+    let phys_base = load_arena.as_ptr() as u64;
+    let arena_size = load_arena.len() as u64;
+    let entry_phys = phys_base + entry_vmaddr.saturating_sub(span.min_vmaddr);
+
+    // Relocate ADT, Arm64BootArgs, optional TrustCache, and optional RAMDisk into 16KB-aligned
+    // guest RAM inside `load_arena` right after the loaded Mach-O segments (Apple iBoot layout).
+    let adt_off = ((span.size() as usize) + 0x3FFF) & !0x3FFF;
+    let adt_slot = 0x20000usize; // 128 KiB reserved for prepared ADT
+    let boot_args_off = adt_off + adt_slot;
+    let boot_args_size = core::mem::size_of::<Arm64BootArgs>();
+    let mut data_cursor = boot_args_off + ((boot_args_size + 0x3FFF) & !0x3FFF);
+
+    let mut tc_map: Option<(u64, u64)> = None;
+    if let Some(tc) = trustcache {
+        // XNU `arm_vm_init.c` asserts `trustcache_va <= virt_base` (placed BEFORE `phys_base`),
+        // and `kern_trustcache.c` expects an 8-byte `[num_caches=1: u32, offset0=8: u32]` header
+        // immediately followed by the `trust_cache_module1` payload.
+        let total_tc = tc.len() + 8;
+        let tc_aligned = (total_tc + 0x3FFF) & !0x3FFF;
+        if !tc.is_empty() && pre_kernel_arena.len() >= tc_aligned {
+            let tc_start = pre_kernel_arena.len() - tc_aligned;
+            pre_kernel_arena[tc_start..tc_start + 4].copy_from_slice(&1u32.to_le_bytes());
+            pre_kernel_arena[tc_start + 4..tc_start + 8].copy_from_slice(&8u32.to_le_bytes());
+            pre_kernel_arena[tc_start + 8..tc_start + 8 + tc.len()].copy_from_slice(tc);
+            let tc_pa = phys_base - (tc_aligned as u64);
+            tc_map = Some((tc_pa, total_tc as u64));
+            let _ = writeln!(com, "[boot] Relocated TrustCache ({} bytes @ {:#x} < phys_base)", total_tc, tc_pa);
+        }
+    }
+
+    let mut rd_map: Option<(u64, u64)> = None;
+    if let Some(rd) = ramdisk {
+        if !rd.is_empty() && data_cursor + rd.len() + 0x4000 <= load_arena.len() {
+            load_arena[data_cursor..data_cursor + rd.len()].copy_from_slice(rd);
+            let rd_pa = phys_base + (data_cursor as u64);
+            rd_map = Some((rd_pa, rd.len() as u64));
+            let _ = writeln!(com, "[boot] Relocated RAMDisk ({} bytes @ {:#x})", rd.len(), rd_pa);
+            data_cursor = (data_cursor + rd.len() + 0x3FFF) & !0x3FFF;
+        }
+    }
+
+    let adt_src: &[u8] = if let Some(adt) = external_adt {
+        adt
+    } else {
+        let adt_buf = unsafe { &mut *core::ptr::addr_of_mut!(SYNTHETIC_ADT) };
+        let len = AdtBuilder::build_minimal_vma2(adt_buf, arena_size).unwrap_or(0);
+        &adt_buf[..len]
+    };
+
+    let (dram_base, dram_size) = if let Some((tc_pa, _)) = tc_map {
+        (tc_pa, arena_size + (phys_base - tc_pa))
+    } else {
+        (phys_base, arena_size)
+    };
+
+    if boot_args_off <= load_arena.len() {
+        let adt_len = prepare_adt_for_boot_with_maps_smp(
+            adt_src,
+            &mut load_arena[adt_off..boot_args_off],
+            dram_base,
+            dram_size,
+            rd_map,
+            tc_map,
+            smp::guest_cpu_count(),
+        )
+        .unwrap_or_else(|| {
+            let n = adt_src.len().min(adt_slot);
+            load_arena[adt_off..adt_off + n].copy_from_slice(&adt_src[..n]);
+            n
+        });
+        let _ = writeln!(
+            com,
+            "[adt] Prepared DeviceTree ({} bytes) with chosen/dram-base={:#x} dram-size={:#x}",
+            adt_len, dram_base, dram_size
+        );
+        boot_args.device_tree_p = span.min_vmaddr + (adt_off as u64);
+        boot_args.device_tree_length = adt_len as u32;
+    }
+
+    let tc_lead = phys_base - dram_base;
+    boot_args.virt_base = span.min_vmaddr - tc_lead;
+    boot_args.phys_base = dram_base;
+    boot_args.mem_size = dram_size;
+    boot_args.mem_size_actual = dram_size;
+    if boot_args.video.v_width == 0 || boot_args.video.v_height == 0 {
+        boot_args.video.v_width = 1024;
+        boot_args.video.v_height = 768;
+        boot_args.video.v_depth = 32;
+        boot_args.video.v_row_bytes = 1024 * 4;
+        boot_args.video.v_display = 0; // Text/serial console mode
+    }
+
+    let boot_args_phys = if boot_args_off + boot_args_size <= load_arena.len() {
+        let dst_ptr = unsafe { load_arena.as_mut_ptr().add(boot_args_off) };
+        boot_args.top_of_kernel_data = phys_base + (data_cursor as u64);
+        unsafe {
+            core::ptr::write_unaligned(dst_ptr as *mut Arm64BootArgs, *boot_args);
+        }
+        dst_ptr as u64
+    } else {
+        boot_args.top_of_kernel_data = (phys_base + span.size() + 0x3FFF) & !0x3FFF;
+        (boot_args as *const Arm64BootArgs) as u64
+    };
+
+    let _ = writeln!(
+        com,
+        "[macho] Loaded arm64e={} fileset={} segments={} span={:#x}..{:#x} ({} KB)",
+        img.is_arm64e(),
+        img.is_fileset(),
+        span.segment_count,
+        span.min_vmaddr,
+        span.max_vmaddr,
+        span.size() / 1024
+    );
+    let _ = writeln!(
+        com,
+        "[macho] virt_base={:#x} phys_base={:#x} mem={}MB entry_va={:#x} -> entry_phys={:#x}",
+        boot_args.virt_base,
+        boot_args.phys_base,
+        arena_size / (1024 * 1024),
+        entry_vmaddr,
+        entry_phys
+    );
+
+    let stack_top = unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(GUEST_STACK);
+        s.as_mut_ptr().add(s.len()) as u64
+    };
+
+    let mut cpu = CpuState::new();
+    cpu.pc = entry_phys;
+    cpu.sp = stack_top;
+    cpu.sp_el1 = stack_top;
+    // XNU ARM64 calling convention: X0 = pointer to relocated Arm64BootArgs in guest RAM
+    cpu.x[0] = boot_args_phys;
+    idt::set_active_cpu_ptr(&mut cpu as *mut CpuState);
+
+    let static_code_cache: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(code_cache.as_mut_ptr(), code_cache.len()) };
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK_CACHE) };
+    cache.init_buffer(static_code_cache);
+    cpu.indirect_cache = cache.indirect_table_ptr();
+    let mut data_abort_count: u64 = 0;
+
+    let _ = writeln!(
+        com,
+        "[dbt] Entering Arm64e Mach-O kernel at PC={:#x} (X0=boot_args@{:#x})",
+        cpu.pc, cpu.x[0]
+    );
+
+struct HudBuf {
+    buf: [u8; 160],
+    len: usize,
+}
+impl HudBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 160],
+            len: 0,
+        }
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+impl core::fmt::Write for HudBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = s.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn draw_live_hud(el0_eret: u64, pc: u64) {
+    let io = virtio_blk::io_count();
+    let (swaps, fmt) = pv_gpu::swap_stats();
+    let [bf, bc, rs, rt, ra, sw] = metal_sw::gpu_stats();
+    let fmt_tag = match fmt {
+        0x6233_6138 => "b3a8",
+        0x4247_5241 => "BGRA",
+        0 => "-",
+        _ => "oth",
+    };
+    let mut hud = HudBuf::new();
+    let _ = write!(
+        hud,
+        "[HS] io={} swap={}({}) gpu=(bf:{} bc:{} rs:{} rt:{} ra:{} sw:{}) el0={}k pc={:#x}",
+        io,
+        swaps,
+        fmt_tag,
+        bf,
+        bc,
+        rs,
+        rt,
+        ra,
+        sw,
+        el0_eret / 1000,
+        pc
+    );
+    fb::draw_hud_line(hud.as_str(), false);
+}
+
+fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
+    let mut hud = HudBuf::new();
+    let _ = write!(hud, "[HS FATAL] {} PC={:#x} ARG={:#x}", tag, pc, arg);
+    fb::draw_hud_line(hud.as_str(), true);
+}
+
+    let mut loop_iters: u64 = 0;
+    let mut timer_fiq_count: u64 = 0;
+    let mut sgi_irq_count: u64 = 0;
+    let mut el0_eret_count: u64 = 0;
+    let mut el0_svc_count: u64 = 0;
+    let mut pending_spi_hi: u64 = 0; // GIC SPIs 64..127
+    let mut last_ps2_tsc: u64 = 0;
+    loop {
+        loop_iters += 1;
+        cpu.pending_sgi |= smp::take_pending_sgi(0);
+        if smp::online_cpu_count() > 1 && mmu::check_tlb_shootdown_cpu(0) {
+            cache.invalidate_user_blocks();
+        }
+        if let Some(intid) = idt::poll_delayed_irq() {
+            if intid < 64 {
+                cpu.pending_sgi |= 1u64 << intid;
+            } else if intid < 128 {
+                pending_spi_hi |= 1u64 << (intid - 64);
+            }
+        }
+        if (loop_iters & 0x1FFFF) == 0 {
+            draw_live_hud(el0_eret_count, cpu.pc);
+        }
+        if (loop_iters & 0xFF) == 0 {
+            if virtio_blk::is_irq_asserted() {
+                let id = virtio_blk::gic_intid();
+                if id >= 64 && id < 128 {
+                    pending_spi_hi |= 1u64 << (id - 64);
+                }
+            }
+            if pv_gpu::is_irq_asserted() {
+                let id = pv_gpu::gic_intid();
+                if id < 64 {
+                    cpu.pending_sgi |= 1u64 << id;
+                } else if id < 128 {
+                    pending_spi_hi |= 1u64 << (id - 64);
+                }
+            }
+            if e1000::is_ready() {
+                if let Some(intid) = virtio_net::poll_rx() {
+                    if intid >= 64 && intid < 128 {
+                        pending_spi_hi |= 1u64 << (intid - 64);
+                    }
+                }
+            }
+            // Gate i8042 PIO `inb(0x64)` by host TSC (~3ms ≈ 333 Hz) to eliminate KVM PIO VMEXIT
+            // storms during boot while keeping mouse & keyboard input silky smooth in GUI!
+            let tsc_lo: u32;
+            let tsc_hi: u32;
+            unsafe {
+                core::arch::asm!(
+                    "rdtsc",
+                    out("eax") tsc_lo,
+                    out("edx") tsc_hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            let now_tsc = ((tsc_hi as u64) << 32) | (tsc_lo as u64);
+            if now_tsc.wrapping_sub(last_ps2_tsc) >= 8_000_000 {
+                last_ps2_tsc = now_tsc;
+                let (kbd_irq, mouse_irq) = virtio_input::poll_ps2();
+                if let Some(intid) = kbd_irq {
+                    if intid >= 64 && intid < 128 {
+                        pending_spi_hi |= 1u64 << (intid - 64);
+                    }
+                }
+                if let Some(intid) = mouse_irq {
+                    if intid >= 64 && intid < 128 {
+                        pending_spi_hi |= 1u64 << (intid - 64);
+                    }
+                }
+            }
+        }
+        if (cpu.pending_sgi != 0 || pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
+            sgi_irq_count += 1;
+            let from_el0 = cpu.current_el == 0;
+            let old_sel = cpu.sp_sel & 1;
+            cpu.elr_el1 = cpu.pc;
+            cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                | (cpu.daif & 0x3C0)
+                | (cpu.pan & (1 << 22))
+                | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
+            if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                cpu.pan = 1 << 22;
+            }
+            cpu.current_el = 1 << 2;
+            if old_sel == 0 {
+                cpu.sp_el0 = cpu.sp;
+                cpu.sp = cpu.sp_el1;
+                cpu.sp_sel = 1;
+            }
+            cpu.daif |= 0x3C0;
+            cpu.excl_addr = 0;
+            cache.clear_last_slot();
+            let vec_off = if from_el0 { 0x480 } else if old_sel == 1 { 0x280 } else { 0x080 };
+            cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+            if sgi_irq_count <= 5 || (sgi_irq_count % 500) == 0 {
+                let _ = writeln!(
+                    com,
+                    "[irq] GICv3 SGI IRQ #{} (pending={:#x}) -> VBAR+{:#x}={:#x} (ELR={:#x})",
+                    sgi_irq_count, cpu.pending_sgi, vec_off, cpu.pc, cpu.elr_el1
+                );
+            }
+        } else if (cpu.exit_arg == 0xD503_207F || (loop_iters & 0xF) == 0)
+            && (cpu.daif & 0x40) == 0
+            && (cpu.cntv_ctl_el0 & 3) == 1
+            && cpu.vbar_el1 != 0
+        {
+            if cpu.exit_arg == 0xD503_207F {
+                cpu.exit_arg = 0;
+            }
+            let now: u64 = unsafe {
+                let lo: u32;
+                let hi: u32;
+                core::arch::asm!(
+                    "rdtsc",
+                    out("eax") lo,
+                    out("edx") hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+                (((hi as u64) << 32) | (lo as u64)) >> 7
+            };
+            if now >= cpu.cntv_cval_el0 {
+                timer_fiq_count += 1;
+                let from_el0 = cpu.current_el == 0;
+                let old_sel = cpu.sp_sel & 1;
+                cpu.elr_el1 = cpu.pc;
+                cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                    | (cpu.daif & 0x3C0)
+                    | (cpu.pan & (1 << 22))
+                    | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
+                if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                    cpu.pan = 1 << 22;
+                }
+                cpu.current_el = 1 << 2;
+                if old_sel == 0 {
+                    cpu.sp_el0 = cpu.sp;
+                    cpu.sp = cpu.sp_el1;
+                    cpu.sp_sel = 1;
+                }
+                cpu.daif |= 0x3C0;
+                cpu.excl_addr = 0;
+                cache.clear_last_slot();
+                let vec_off = if from_el0 { 0x500 } else if old_sel == 1 { 0x300 } else { 0x100 };
+                cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+                if timer_fiq_count <= 3 || (timer_fiq_count % 50000) == 0 {
+                    let _ = writeln!(
+                        com,
+                        "[irq] ARM Virtual Timer FIQ #{} -> VBAR+{:#x}={:#x} (ELR={:#x})",
+                        timer_fiq_count, vec_off, cpu.pc, cpu.elr_el1
+                    );
+                }
+            }
+        }
+        if (loop_iters & 0xFFFF_FFFF) == 0 {
+            let _ = writeln!(
+                com,
+                "[dbt] heartbeat iter={} PC={:#x} LR={:#x} X0={:#x} X1={:#x} DAIF={:#x}",
+                loop_iters, cpu.pc, cpu.x[30], cpu.x[0], cpu.x[1], cpu.daif
+            );
+        }
+        let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+        let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
+            f
+        } else {
+            // Demand-paged EL0 instruction fetch check ONLY on BlockCache miss:
+            // deliver Instruction Abort (EC=0x20) cleanly if user PC page is not mapped.
+            if cpu.current_el == 0 && (cpu.sctlr_el1 & 1) != 0 && cpu.vbar_el1 != 0 {
+                let par = mmu::translate_at(
+                    cpu.pc,
+                    cpu.ttbr0_el1,
+                    cpu.ttbr1_el1,
+                    cpu.mair_el1,
+                    cpu.tcr_el1,
+                    true,
+                );
+                if (par & 1) != 0 {
+                    cpu.far_el1 = cpu.pc;
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22));
+                    cpu.esr_el1 = (0x20u64 << 26) | (1u64 << 25) | 0x07;
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if (cpu.sp_sel & 1) == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cache.clear_last_slot();
+                    if el0_eret_count >= 8000 && (cpu.pc < 0x1_0000_0000 || cpu.pc >= 0x2_0000_0000) {
+                        let _ = writeln!(com, "[exc] EL0 Insn Abort: PC={:#x} LR={:#x} SP={:#x}", cpu.pc, cpu.x[30], cpu.sp);
+                    }
+                    cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                    continue;
+                }
+                // Hardware-exact per-ASID verification for primary immutable dyld_shared_cache
+                // (keeps DriverKit's separate shared region at 0x1_8000_0000..0x2_8000_0000 isolated!)
+                if cur_asid != 0 && (0x1_8000_0000..0x2_8000_0000).contains(&cpu.pc) {
+                    let slot = (cur_asid & 0x0FFF) as usize;
+                    let st = unsafe { ASID_DYLD_SHARED[slot] };
+                    if st == 0 {
+                        let pc_page = cpu.pc & !0x3FFF;
+                        let phys_page = par & 0x0000_FFFF_FFFF_C000;
+                        unsafe {
+                            if DYLD_REF_VA == 0 {
+                                DYLD_REF_VA = pc_page;
+                                DYLD_REF_PA = phys_page;
+                                ASID_DYLD_SHARED[slot] = 1;
+                                cache.set_asid_shared_dyld(cur_asid, true);
+                            } else {
+                                let ref_par = mmu::translate_at(
+                                    DYLD_REF_VA,
+                                    cpu.ttbr0_el1,
+                                    cpu.ttbr1_el1,
+                                    cpu.mair_el1,
+                                    cpu.tcr_el1,
+                                    true,
+                                );
+                                if (ref_par & 1) == 0
+                                    && (ref_par & 0x0000_FFFF_FFFF_C000) == DYLD_REF_PA
+                                {
+                                    ASID_DYLD_SHARED[slot] = 1;
+                                    cache.set_asid_shared_dyld(cur_asid, true);
+                                } else {
+                                    ASID_DYLD_SHARED[slot] = 2;
+                                    cache.set_asid_shared_dyld(cur_asid, false);
+                                }
+                            }
+                        }
+                    } else if st == 1 && !cache.is_asid_shared_dyld(cur_asid) {
+                        cache.set_asid_shared_dyld(cur_asid, true);
+                    }
+                }
+            }
+            match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
+                core::ptr::read_unaligned(addr as *const u32)
+            }) {
+                Ok(f) => f,
+                Err(dbt_arm64e::jit::TranslateError::CodeCacheFull) => {
+                    let _ = writeln!(
+                        com,
+                        "[dbt] CodeCache full ({}B, hits={} misses={} chains={}) -> flushing",
+                        cache.used_bytes(),
+                        cache.hits,
+                        cache.misses,
+                        cache.chains_patched
+                    );
+                    cache.invalidate_all();
+                    match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
+                        core::ptr::read_unaligned(addr as *const u32)
+                    }) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = writeln!(com, "[dbt] Translation error after flush: {:?}", e);
+                            halt_forever();
+                        }
+                    }
+                }
+            }
+        };
+
+        cpu.chain_budget = 512;
+        let raw_reason = unsafe { func(&mut cpu) };
+        let reason = ExitReason::from_u64(raw_reason);
+        match reason {
+            ExitReason::NextBlock => continue,
+            ExitReason::Svc => {
+                if cpu.current_el == 0 && cpu.vbar_el1 != 0 {
+                    // User-space (EL0) syscall (`SVC #0x80`) -> VBAR_EL1 + 0x400
+                    el0_svc_count += 1;
+                    if el0_svc_count <= 3 || (el0_svc_count % 50000) == 0 {
+                        let _ = writeln!(
+                            com,
+                            "[el0] SVC #{:#x} #{} X16={} X0={:#x} X1={:#x} X2={:#x} PC={:#x} LR={:#x}",
+                            cpu.exit_arg,
+                            el0_svc_count,
+                            cpu.x[16] as i64,
+                            cpu.x[0],
+                            cpu.x[1],
+                            cpu.x[2],
+                            cpu.pc,
+                            cpu.x[30]
+                        );
+                    }
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22));
+                    cpu.esr_el1 = (0x15u64 << 26) | (1u64 << 25) | (cpu.exit_arg & 0xFFFF);
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if (cpu.sp_sel & 1) == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
+                    cache.clear_last_slot();
+                    cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                } else if cpu.exit_arg == 1 {
+                    let ch = (cpu.x[0] & 0xFF) as u8;
+                    if ch == b'\n' {
+                        com.write_byte(b'\r');
+                    }
+                    com.write_byte(ch);
+                } else {
+                    let _ = writeln!(com, "[dbt] Unhandled SVC #{:#x}", cpu.exit_arg);
+                    halt_forever();
+                }
+            }
+            ExitReason::SysReg => {
+                let sr = (cpu.exit_arg & 0xFFFF) as u16;
+                let rt = ((cpu.exit_arg >> 16) & 0x1F) as usize;
+                let is_write = ((cpu.exit_arg >> 21) & 1) != 0;
+                match sr {
+                    sysreg::ICC_SGI1R_EL1 if is_write => {
+                        let val = if rt < 31 { cpu.x[rt] } else { 0 };
+                        let intid = ((val >> 24) & 0xF) as u32;
+                        let irm = (val >> 40) & 1;
+                        let target_list = val & 0xFFFF;
+                        if irm == 1 {
+                            for c in 1..smp::MAX_CPUS {
+                                smp::send_sgi(c, intid);
+                            }
+                        } else {
+                            if (target_list & 1) != 0 {
+                                cpu.pending_sgi |= 1u64 << intid;
+                            }
+                            for c in 1..smp::MAX_CPUS {
+                                if (target_list & (1u64 << c)) != 0 {
+                                    smp::send_sgi(c, intid);
+                                }
+                            }
+                        }
+                    }
+                    sysreg::ICC_IAR1_EL1 if !is_write => {
+                        let intid = if cpu.pending_sgi != 0 {
+                            let id = cpu.pending_sgi.trailing_zeros() as u64;
+                            cpu.pending_sgi &= !(1u64 << id);
+                            id
+                        } else if pending_spi_hi != 0 {
+                            let bit = pending_spi_hi.trailing_zeros() as u64;
+                            pending_spi_hi &= !(1u64 << bit);
+                            64 + bit
+                        } else {
+                            1023
+                        };
+                        if rt < 31 {
+                            cpu.x[rt] = intid;
+                        }
+                    }
+                    sysreg::TTBR0_EL1 => {
+                        static mut TTBR0_LOG_COUNT: u32 = 0;
+                        unsafe {
+                            if TTBR0_LOG_COUNT < 10 {
+                                TTBR0_LOG_COUNT += 1;
+                                let _ = writeln!(com, "[mmu] Guest MSR TTBR0_EL1 = {:#x}", cpu.ttbr0_el1);
+                            }
+                        }
+                        mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            (cpu.sctlr_el1 & 1) != 0,
+                        );
+                        // BlockCache is ASID-tagged: normal context switches keep all processes hot!
+                        // Only invalidate a single ASID if XNU rebinds that ASID to a new TTBR0 page table.
+                        cache.clear_last_slot();
+                        cache.clear_indirect_user();
+                        let asid = (cpu.ttbr0_el1 >> 48) as u16;
+                        if asid != 0 {
+                            static mut ASID_TTBR0: [u64; 4096] = [0; 4096];
+                            let slot = (asid & 0x0FFF) as usize;
+                            let prev = unsafe { ASID_TTBR0[slot] };
+                            if prev != 0 && prev != cpu.ttbr0_el1 {
+                                cache.invalidate_asid(asid);
+                                unsafe { ASID_DYLD_SHARED[slot] = 0; }
+                            }
+                            unsafe { ASID_TTBR0[slot] = cpu.ttbr0_el1 };
+                        }
+                    }
+                    sysreg::TTBR1_EL1 => {
+                        let _ = writeln!(com, "[mmu] Guest MSR TTBR1_EL1 = {:#x}", cpu.ttbr1_el1);
+                        mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            (cpu.sctlr_el1 & 1) != 0,
+                        );
+                        cache.invalidate_all();
+                    }
+                    sysreg::SCTLR_EL1 => {
+                        static mut SCTLR_LOG_COUNT: u32 = 0;
+                        let mmu_on = (cpu.sctlr_el1 & 1) != 0;
+                        let active = mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            mmu_on,
+                        );
+                        cache.clear_indirect_all();
+                        let n = unsafe { SCTLR_LOG_COUNT += 1; SCTLR_LOG_COUNT };
+                        if n <= 2 {
+                            let _ = writeln!(
+                                com,
+                                "[mmu] Guest MSR SCTLR_EL1 = {:#x} (MMU={}, ShadowCR3={}, TCR={:#x} T0SZ={} T1SZ={})",
+                                cpu.sctlr_el1,
+                                mmu_on,
+                                active,
+                                cpu.tcr_el1,
+                                cpu.tcr_el1 & 0x3F,
+                                (cpu.tcr_el1 >> 16) & 0x3F
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ExitReason::Tlbi => {
+                let raw = cpu.exit_arg as u32;
+                let rt = (raw & 0x1F) as usize;
+                let rt_val = if rt == 31 { 0 } else { cpu.x[rt] };
+                if ((raw >> 12) & 0xF) == 7 {
+                    let crm = (raw >> 8) & 0xF;
+                    let op2 = (raw >> 5) & 0x7;
+                    if crm == 5 && op2 == 1 {
+                        let va = rt_val & !0x3FFF;
+                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
+                            cache.invalidate_all();
+                        } else if (va >> 63) == 0 {
+                            let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+                            cache.invalidate_user_page(cur_asid, va);
+                        }
+                    } else if cpu.current_el == 0 {
+                        cache.invalidate_user_blocks();
+                    }
+                    continue;
+                }
+                let tlbi_asid = (rt_val >> 48) as u16;
+                match mmu::handle_tlbi(raw, rt_val) {
+                    2 => cache.invalidate_all(),
+                    1 => {
+                        cache.invalidate_asid(tlbi_asid);
+                        if tlbi_asid != 0 {
+                            unsafe { ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize] = 0; }
+                        }
+                    }
+                    3 => {
+                        let page_va = ((rt_val & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3FFF;
+                        cache.invalidate_user_page(tlbi_asid, page_va);
+                    }
+                    4 => {
+                        let tg = (rt_val >> 46) & 3;
+                        let scale = (rt_val >> 44) & 3;
+                        let num = (rt_val >> 39) & 0x1F;
+                        let shift = match tg {
+                            1 => 12u32,
+                            2 => 14u32,
+                            3 => 16u32,
+                            _ => 14u32,
+                        };
+                        let bytes = ((num + 1) << (5 * scale + 1)) << shift;
+                        let num_16k = (bytes + 16383) >> 14;
+                        let base_va = ((rt_val & 0x1F_FFFF_FFFF) << shift) & !0x3FFF;
+                        let op2 = (raw >> 5) & 0x7;
+                        let asid_filter = if matches!(op2, 3 | 7) { 0 } else { tlbi_asid };
+                        cache.invalidate_user_range(asid_filter, base_va, num_16k);
+                    }
+                    _ => {}
+                }
+            }
+            ExitReason::AtTranslate => {
+                cpu.par_el1 = mmu::translate_at(
+                    cpu.exit_arg,
+                    cpu.ttbr0_el1,
+                    cpu.ttbr1_el1,
+                    cpu.mair_el1,
+                    cpu.tcr_el1,
+                    (cpu.sctlr_el1 & 1) != 0,
+                );
+            }
+            ExitReason::DataAbort => {
+                data_abort_count += 1;
+                let from_el0 = cpu.current_el == 0;
+                cpu.spsr_el1 |= cpu.pan & (1 << 22);
+                if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                    cpu.pan = 1 << 22; // SCTLR_EL1.SPAN == 0 sets PSTATE.PAN on exception entry
+                }
+                cpu.current_el = 1 << 2;
+                let old_sel = cpu.sp_sel & 1;
+                if old_sel == 0 {
+                    cpu.sp_el0 = cpu.sp;
+                    cpu.sp = cpu.sp_el1;
+                    cpu.sp_sel = 1;
+                }
+                cpu.daif |= 0x3C0;
+                cpu.excl_addr = 0;
+                cache.clear_last_slot();
+                let vec_off = if from_el0 { 0x400 } else if old_sel == 1 { 0x200 } else { 0x000 };
+                cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+                if data_abort_count <= 5 || (data_abort_count % 50000) == 0 {
+                    let _ = writeln!(
+                        com,
+                        "[exc] Guest Data Abort #{} (el0={}): FAR={:#x} ELR={:#x} ESR={:#x} -> VBAR+{:#x}={:#x}",
+                        data_abort_count, from_el0, cpu.far_el1, cpu.elr_el1, cpu.esr_el1, vec_off, cpu.pc
+                    );
+                }
+            }
+            ExitReason::Eret => {
+                let auth = cpu.exit_arg != 0;
+                let mut target = cpu.elr_el1;
+                if auth {
+                    if ((target >> 55) & 1) != 0 {
+                        target |= 0xFFFF_0000_0000_0000;
+                    } else {
+                        target &= 0x0000_FFFF_FFFF_FFFF;
+                    }
+                }
+                cpu.nzcv = cpu.spsr_el1 & 0xF000_0000;
+                cpu.daif = cpu.spsr_el1 & 0x3C0;
+                cpu.pan = cpu.spsr_el1 & (1 << 22);
+                let target_mode = cpu.spsr_el1 & 0xF;
+                let to_el0 = target_mode == 0;
+                cpu.current_el = if to_el0 { 0 } else { 1 << 2 };
+                let new_sel = if to_el0 { 0 } else { cpu.spsr_el1 & 1 };
+                if new_sel != (cpu.sp_sel & 1) {
+                    if new_sel == 0 {
+                        cpu.sp_el1 = cpu.sp;
+                        cpu.sp = cpu.sp_el0;
+                    } else {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                    }
+                    cpu.sp_sel = new_sel;
+                }
+                cpu.excl_addr = 0;
+                cache.clear_last_slot();
+                cpu.pc = target;
+                if to_el0 {
+                    el0_eret_count += 1;
+                    if el0_eret_count <= 3 || (el0_eret_count % 50000) == 0 {
+                        let _ = writeln!(
+                            com,
+                            "[el0] ERET to user space #{} PC={:#x} SP={:#x} TTBR0={:#x} X0={:#x}",
+                            el0_eret_count, cpu.pc, cpu.sp, cpu.ttbr0_el1, cpu.x[0]
+                        );
+                    }
+                }
+            }
+            ExitReason::Hvc => {
+                let fn_id = cpu.x[0];
+                let ret = if (fn_id & 0xFFFF_0000) == 0xC100_0000 {
+                    // Apple vma2 PV/hypercall (e.g. 0xc1000000) expects 0 (success)
+                    0u64
+                } else if fn_id == 0x8400_0000 {
+                    // PSCI_VERSION: PSCI 1.0
+                    0x0001_0000u64
+                } else if fn_id == 0x8400_000A {
+                    // PSCI_FEATURES: report supported (0)
+                    0u64
+                } else if fn_id == 0xC400_0003 {
+                    // PSCI_CPU_ON_64: wake host x86_64 AP core via Local APIC INIT-SIPI-SIPI
+                    smp::psci_cpu_on(cpu.x[1], cpu.x[2], cpu.x[3]) as u64
+                } else if fn_id == 0xC400_0004 {
+                    // PSCI_AFFINITY_INFO_64: 0=ON, 1=OFF
+                    if smp::is_cpu_online((cpu.x[1] & 0xFF) as usize) { 0u64 } else { 1u64 }
+                } else {
+                    u64::MAX
+                };
+                static mut HVC_LOG_COUNT: u32 = 0;
+                unsafe {
+                    if HVC_LOG_COUNT < 15 {
+                        HVC_LOG_COUNT += 1;
+                        let _ = writeln!(
+                            com,
+                            "[hvc] Guest HVC/SMC #{:#x} X0={:#x} X1={:#x} X2={:#x} X3={:#x} -> ret={:#x}",
+                            cpu.exit_arg, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], ret
+                        );
+                    }
+                }
+                cpu.x[0] = ret;
+            }
+            ExitReason::Hlt => {
+                let _ = writeln!(
+                    com,
+                    "[dbt] Kernel halted cleanly (HLT #{:#x}) | BlockCache: hits={} misses={} chains={} used={}B | #PF={} TLBI={} PL011-MMIO={}",
+                    cpu.exit_arg,
+                    cache.hits,
+                    cache.misses,
+                    cache.chains_patched,
+                    cache.used_bytes(),
+                    mmu::pf_resolved_count(),
+                    mmu::tlbi_count(),
+                    mmu::mmio_uart_ops()
+                );
+                let _ = writeln!(
+                    com,
+                    "[dbt] Guest X0(boot_args.rev/ver)={:#x} X1(high-VA magic)={:#x} X2(CNTVCT/TSC)={:#x}",
+                    cpu.x[0], cpu.x[1], cpu.x[2]
+                );
+                let _ = writeln!(com, "[ok] Phase 1.5 Live Shadow MMU (#PF) + Direct Block Chaining PASSED!");
+                halt_forever();
+            }
+            ExitReason::Brk => {
+                if deliver_el0_brk(&mut cpu, cache) {
+                    static mut EL0_BRK_COUNT: u64 = 0;
+                    let cnt = unsafe {
+                        EL0_BRK_COUNT += 1;
+                        EL0_BRK_COUNT
+                    };
+                    if cnt <= 10 || (cnt % 500) == 0 {
+                        let _ = writeln!(
+                            com,
+                            "[el0] Guest BRK #{:#x} (#{}) at PC={:#x} LR={:#x} SP={:#x} X0={:#x} X1={:#x} -> VBAR+0x400",
+                            cpu.exit_arg, cnt, cpu.elr_el1, cpu.x[30], cpu.sp_el0, cpu.x[0], cpu.x[1]
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        com,
+                        "[dbt] Guest BRK #{:#x} at PC={:#x} (XNU panic/assert)",
+                        cpu.exit_arg, cpu.pc
+                    );
+                    let _ = writeln!(
+                        com,
+                        "[dbt]   X0={:#x} X1={:#x} X2={:#x} X3={:#x} SP={:#x} LR={:#x}",
+                        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.sp, cpu.x[30]
+                    );
+                    draw_fatal_hud("EL1 BRK", cpu.pc, cpu.exit_arg);
+                    halt_forever();
+                }
+            }
+            other => {
+                let insn_at_pc = unsafe { core::ptr::read_unaligned(cpu.pc as *const u32) };
+                let par_at_pc = mmu::translate_at(cpu.pc, cpu.ttbr0_el1, cpu.ttbr1_el1, cpu.mair_el1, cpu.tcr_el1, (cpu.sctlr_el1 & 1) != 0);
+                draw_fatal_hud("UNEXPECTED", cpu.pc, cpu.exit_arg);
+                let _ = writeln!(
+                    com,
+                    "[dbt] Unexpected exit {:?} (raw={:#x}) at PC={:#x} arg={:#x} mem32={:#x} PAR={:#x}",
+                    other, raw_reason, cpu.pc, cpu.exit_arg, insn_at_pc, par_at_pc
+                );
+                let _ = writeln!(
+                    com,
+                    "[dbt]   X0={:#x} X1={:#x} X2={:#x} X3={:#x} SP={:#x} LR={:#x}",
+                    cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.sp, cpu.x[30]
+                );
+                if cpu.exit_arg == 0xe7ffdeff && cpu.x[3] >= 0xffff_fe00_0000_0000 {
+                    let va = cpu.x[3] as *const u64;
+                    let a3 = unsafe { core::ptr::read_unaligned(va.add(3)) };
+                    let a4 = unsafe { core::ptr::read_unaligned(va.add(4)) };
+                    let a5 = unsafe { core::ptr::read_unaligned(va.add(5)) };
+                    let a6 = unsafe { core::ptr::read_unaligned(va.add(6)) };
+                    let a7 = unsafe { core::ptr::read_unaligned(va.add(7)) };
+                    let a8 = unsafe { core::ptr::read_unaligned(va.add(8)) };
+                    let _ = writeln!(
+                        com,
+                        "[panic] args: a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x} a8={:#x}",
+                        a3, a4, a5, a6, a7, a8
+                    );
+                    if a4 >= 0x4100_0000 && a4 < 0x7200_0000 && (a4 & 0x3FFF) == 0 {
+                        for (label, ttbr, va_hi) in [
+                            ("TTBR0", cpu.ttbr0_el1, 0u64),
+                            ("TTBR1", cpu.ttbr1_el1, 0xFFFF_8000_0000_0000u64),
+                        ] {
+                            let l1_pa = ttbr & 0x0000_FFFF_FFFF_C000;
+                            if l1_pa < 0x4100_0000 || l1_pa >= 0x7200_0000 { continue; }
+                            for i1 in 0..2048u64 {
+                                let e1 = unsafe { core::ptr::read_unaligned((l1_pa + i1 * 8) as *const u64) };
+                                if (e1 & 3) != 3 { continue; }
+                                let l2_pa = e1 & 0x0000_FFFF_FFFF_C000;
+                                if l2_pa < 0x4100_0000 || l2_pa >= 0x7200_0000 { continue; }
+                                for i2 in 0..2048u64 {
+                                    let e2 = unsafe { core::ptr::read_unaligned((l2_pa + i2 * 8) as *const u64) };
+                                    if (e2 & 3) != 3 { continue; }
+                                    let l3_pa = e2 & 0x0000_FFFF_FFFF_C000;
+                                    if l3_pa < 0x4100_0000 || l3_pa >= 0x7200_0000 { continue; }
+                                    for i3 in 0..2048u64 {
+                                        let e3 = unsafe { core::ptr::read_unaligned((l3_pa + i3 * 8) as *const u64) };
+                                        if (e3 & 3) != 3 { continue; }
+                                        if (e3 & 0x0000_FFFF_FFFF_C000) == a4 {
+                                            let mapped_va = va_hi | (i1 << 36) | (i2 << 25) | (i3 << 14);
+                                            let _ = writeln!(com, "[panic] {} maps {:#x}: va={:#x} pte={:#x} ptep_pa={:#x}", label, a4, mapped_va, e3, l3_pa + i3 * 8);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = writeln!(
+                        com,
+                        "[panic] X19={:#x} X20={:#x} X21={:#x} X22={:#x} X27={:#x} X28={:#x}",
+                        cpu.x[19], cpu.x[20], cpu.x[21], cpu.x[22], cpu.x[27], cpu.x[28]
+                    );
+                    let cpu_tte_val = unsafe { core::ptr::read_unaligned(0xffff_fe00_0771_2af0u64 as *const u64) };
+                    let _ = writeln!(com, "[panic] cpu_tte={:#x} TTBR1={:#x}", cpu_tte_val, cpu.ttbr1_el1);
+                    if cpu_tte_val >= 0xffff_fe00_0000_0000 {
+                        let e0 = unsafe { core::ptr::read_unaligned(cpu_tte_val as *const u64) };
+                        let e7e0 = unsafe { core::ptr::read_unaligned((cpu_tte_val + 0x7E0 * 8) as *const u64) };
+                        let _ = writeln!(com, "[panic] cpu_tte[0]={:#x} cpu_tte[0x7E0]={:#x}", e0, e7e0);
+                    }
+                    let mut fp = cpu.x[29];
+                    for depth in 0..16 {
+                        if fp < 0xffff_fe00_0000_0000 || (fp & 7) != 0 {
+                            break;
+                        }
+                        let next_fp = unsafe { core::ptr::read_unaligned(fp as *const u64) };
+                        let lr = unsafe { core::ptr::read_unaligned((fp + 8) as *const u64) };
+                        let lr_stripped = lr | 0xffff_fe00_0000_0000;
+                        let _ = writeln!(com, "[panic] bt[{}]: FP={:#x} LR={:#x}", depth, fp, lr_stripped);
+                        if next_fp <= fp {
+                            break;
+                        }
+                        fp = next_fp;
+                    }
+                }
+                halt_forever();
+            }
+        }
+    }
+}
+
+/// Full Ring 0 Arm64e DBT execution loop for bare-metal SMP Application Processors (APs).
+pub fn run_ap_vcpu(
+    cpu_id: usize,
+    entry_phys: u64,
+    context_id: u64,
+    mpidr: u64,
+    code_cache: &'static mut [u8],
+) -> ! {
+    let mut com = SerialPort;
+    let host_features = HostCpuFeatures::detect();
+    let _ = mmu::init_pcid(&host_features);
+
+    let mut cpu = CpuState::new();
+    cpu.pc = entry_phys;
+    cpu.x[0] = context_id;
+    cpu.mpidr_el1 = 0x8000_0000 | (mpidr & 0xFF);
+    cpu.cntfrq_el0 = 24_000_000;
+    cpu.daif = 0x3C0;
+    cpu.pan = 1 << 22;
+    cpu.current_el = 1 << 2;
+    cpu.sp_sel = 1;
+    idt::set_active_cpu_ptr(&mut cpu as *mut CpuState);
+
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(AP_BLOCK_CACHE) };
+    cache.init_buffer(code_cache);
+    cpu.indirect_cache = cache.indirect_table_ptr();
+    let mut asid_ttbr0: [u64; 256] = [0; 256];
+    let mut loop_iters: u64 = 0;
+
+    let _ = writeln!(com, "[smp] AP cpu{} entering Arm64e DBT at PC={:#x}", cpu_id, entry_phys);
+
+    loop {
+        loop_iters += 1;
+        cpu.pending_sgi |= smp::take_pending_sgi(cpu_id);
+        if mmu::check_tlb_shootdown_cpu(cpu_id) {
+            cache.invalidate_user_blocks();
+        }
+
+        if cpu.pending_sgi != 0 && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
+            let from_el0 = cpu.current_el == 0;
+            let old_sel = cpu.sp_sel & 1;
+            cpu.elr_el1 = cpu.pc;
+            cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                | (cpu.daif & 0x3C0)
+                | (cpu.pan & (1 << 22))
+                | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
+            if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                cpu.pan = 1 << 22;
+            }
+            cpu.current_el = 1 << 2;
+            if old_sel == 0 {
+                cpu.sp_el0 = cpu.sp;
+                cpu.sp = cpu.sp_el1;
+                cpu.sp_sel = 1;
+            }
+            cpu.daif |= 0x3C0;
+            cpu.excl_addr = 0;
+            cache.clear_last_slot();
+            let vec_off = if from_el0 { 0x480 } else if old_sel == 1 { 0x280 } else { 0x080 };
+            cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+        } else if (cpu.exit_arg == 0xD503_207F || (loop_iters & 0xF) == 0)
+            && (cpu.daif & 0x40) == 0
+            && (cpu.cntv_ctl_el0 & 3) == 1
+            && cpu.vbar_el1 != 0
+        {
+            if cpu.exit_arg == 0xD503_207F {
+                cpu.exit_arg = 0;
+            }
+            let now: u64 = unsafe {
+                let lo: u32;
+                let hi: u32;
+                core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+                (((hi as u64) << 32) | (lo as u64)) >> 7
+            };
+            if now >= cpu.cntv_cval_el0 {
+                let from_el0 = cpu.current_el == 0;
+                let old_sel = cpu.sp_sel & 1;
+                cpu.elr_el1 = cpu.pc;
+                cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                    | (cpu.daif & 0x3C0)
+                    | (cpu.pan & (1 << 22))
+                    | if from_el0 { 0x0 } else if old_sel == 1 { 0x5 } else { 0x4 };
+                if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                    cpu.pan = 1 << 22;
+                }
+                cpu.current_el = 1 << 2;
+                if old_sel == 0 {
+                    cpu.sp_el0 = cpu.sp;
+                    cpu.sp = cpu.sp_el1;
+                    cpu.sp_sel = 1;
+                }
+                cpu.daif |= 0x3C0;
+                cpu.excl_addr = 0;
+                cache.clear_last_slot();
+                let vec_off = if from_el0 { 0x500 } else if old_sel == 1 { 0x300 } else { 0x100 };
+                cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+            }
+        }
+
+        let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+        let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
+            f
+        } else {
+            if cpu.current_el == 0 && (cpu.sctlr_el1 & 1) != 0 && cpu.vbar_el1 != 0 {
+                let par = mmu::translate_at(
+                    cpu.pc,
+                    cpu.ttbr0_el1,
+                    cpu.ttbr1_el1,
+                    cpu.mair_el1,
+                    cpu.tcr_el1,
+                    true,
+                );
+                if (par & 1) != 0 {
+                    cpu.far_el1 = cpu.pc;
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22));
+                    cpu.esr_el1 = (0x20u64 << 26) | (1u64 << 25) | 0x07;
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if (cpu.sp_sel & 1) == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cache.clear_last_slot();
+                    cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                    continue;
+                }
+            }
+            match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
+                core::ptr::read_unaligned(addr as *const u32)
+            }) {
+                Ok(f) => f,
+                Err(dbt_arm64e::jit::TranslateError::CodeCacheFull) => {
+                    cache.invalidate_all();
+                    match cache.get_or_translate_asid(cur_asid, cpu.pc, |addr| unsafe {
+                        core::ptr::read_unaligned(addr as *const u32)
+                    }) {
+                        Ok(f) => f,
+                        Err(_) => halt_forever(),
+                    }
+                }
+            }
+        };
+
+        cpu.chain_budget = 512;
+        match ExitReason::from_u64(unsafe { func(&mut cpu) }) {
+            ExitReason::NextBlock => continue,
+            ExitReason::Svc => {
+                if cpu.current_el == 0 && cpu.vbar_el1 != 0 {
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22));
+                    cpu.esr_el1 = (0x15u64 << 26) | (1u64 << 25) | (cpu.exit_arg & 0xFFFF);
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if (cpu.sp_sel & 1) == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cache.clear_last_slot();
+                    cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+                }
+            }
+            ExitReason::SysReg => {
+                let sr = (cpu.exit_arg & 0xFFFF) as u16;
+                let rt = ((cpu.exit_arg >> 16) & 0x1F) as usize;
+                let is_write = ((cpu.exit_arg >> 21) & 1) != 0;
+                match sr {
+                    sysreg::ICC_SGI1R_EL1 if is_write => {
+                        let val = if rt < 31 { cpu.x[rt] } else { 0 };
+                        let intid = ((val >> 24) & 0xF) as u32;
+                        let irm = (val >> 40) & 1;
+                        let target_list = val & 0xFFFF;
+                        if irm == 1 {
+                            for c in 0..smp::MAX_CPUS {
+                                if c != cpu_id {
+                                    smp::send_sgi(c, intid);
+                                }
+                            }
+                        } else {
+                            for c in 0..smp::MAX_CPUS {
+                                if (target_list & (1u64 << c)) != 0 {
+                                    if c == cpu_id {
+                                        cpu.pending_sgi |= 1u64 << intid;
+                                    } else {
+                                        smp::send_sgi(c, intid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sysreg::ICC_IAR1_EL1 if !is_write => {
+                        let intid = if cpu.pending_sgi != 0 {
+                            let id = cpu.pending_sgi.trailing_zeros() as u64;
+                            cpu.pending_sgi &= !(1u64 << id);
+                            id
+                        } else {
+                            1023
+                        };
+                        if rt < 31 {
+                            cpu.x[rt] = intid;
+                        }
+                    }
+                    sysreg::TTBR0_EL1 => {
+                        mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            (cpu.sctlr_el1 & 1) != 0,
+                        );
+                        cache.clear_last_slot();
+                        cache.clear_indirect_user();
+                        let asid = (cpu.ttbr0_el1 >> 48) as u16;
+                        if asid != 0 {
+                            let slot = (asid & 0xFF) as usize;
+                            let prev = asid_ttbr0[slot];
+                            if prev != 0 && prev != cpu.ttbr0_el1 {
+                                cache.invalidate_asid(asid);
+                                unsafe { ASID_DYLD_SHARED[slot] = 0; }
+                            }
+                            asid_ttbr0[slot] = cpu.ttbr0_el1;
+                        }
+                    }
+                    sysreg::TTBR1_EL1 => {
+                        mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            (cpu.sctlr_el1 & 1) != 0,
+                        );
+                        cache.invalidate_all();
+                    }
+                    sysreg::SCTLR_EL1 => {
+                        let _ = mmu::sync_guest_mmu(
+                            cpu.ttbr0_el1,
+                            cpu.ttbr1_el1,
+                            cpu.mair_el1,
+                            cpu.tcr_el1,
+                            (cpu.sctlr_el1 & 1) != 0,
+                        );
+                        cache.clear_indirect_all();
+                    }
+                    _ => {}
+                }
+            }
+            ExitReason::Tlbi => {
+                let raw = cpu.exit_arg as u32;
+                let rt = (raw & 0x1F) as usize;
+                let rt_val = if rt == 31 { 0 } else { cpu.x[rt] };
+                if ((raw >> 12) & 0xF) == 7 {
+                    let crm = (raw >> 8) & 0xF;
+                    let op2 = (raw >> 5) & 0x7;
+                    if crm == 5 && op2 == 1 {
+                        let va = rt_val & !0x3FFF;
+                        if (0xFFFF_FE00_0700_0000..0xFFFF_FE00_0C00_0000).contains(&va) {
+                            cache.invalidate_all();
+                        } else if (va >> 63) == 0 {
+                            let cur_asid = (cpu.ttbr0_el1 >> 48) as u16;
+                            cache.invalidate_user_page(cur_asid, va);
+                        }
+                    } else if cpu.current_el == 0 {
+                        cache.invalidate_user_blocks();
+                    }
+                    continue;
+                }
+                let tlbi_asid = (rt_val >> 48) as u16;
+                match mmu::handle_tlbi(raw, rt_val) {
+                    2 => cache.invalidate_all(),
+                    1 => {
+                        cache.invalidate_asid(tlbi_asid);
+                        if tlbi_asid != 0 {
+                            unsafe { ASID_DYLD_SHARED[(tlbi_asid & 0x0FFF) as usize] = 0; }
+                        }
+                    }
+                    3 => {
+                        let page_va = ((rt_val & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3FFF;
+                        cache.invalidate_user_page(tlbi_asid, page_va);
+                    }
+                    4 => {
+                        let tg = (rt_val >> 46) & 3;
+                        let scale = (rt_val >> 44) & 3;
+                        let num = (rt_val >> 39) & 0x1F;
+                        let shift = match tg {
+                            1 => 12u32,
+                            2 => 14u32,
+                            3 => 16u32,
+                            _ => 14u32,
+                        };
+                        let bytes = ((num + 1) << (5 * scale + 1)) << shift;
+                        let num_16k = (bytes + 16383) >> 14;
+                        let base_va = ((rt_val & 0x1F_FFFF_FFFF) << shift) & !0x3FFF;
+                        let op2 = (raw >> 5) & 0x7;
+                        let asid_filter = if matches!(op2, 3 | 7) { 0 } else { tlbi_asid };
+                        cache.invalidate_user_range(asid_filter, base_va, num_16k);
+                    }
+                    _ => {}
+                }
+            }
+            ExitReason::AtTranslate => {
+                cpu.par_el1 = mmu::translate_at(
+                    cpu.exit_arg,
+                    cpu.ttbr0_el1,
+                    cpu.ttbr1_el1,
+                    cpu.mair_el1,
+                    cpu.tcr_el1,
+                    (cpu.sctlr_el1 & 1) != 0,
+                );
+            }
+            ExitReason::DataAbort => {
+                let from_el0 = cpu.current_el == 0;
+                let old_sel = cpu.sp_sel & 1;
+                if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                    cpu.pan = 1 << 22;
+                }
+                cpu.current_el = 1 << 2;
+                if old_sel == 0 {
+                    cpu.sp_el0 = cpu.sp;
+                    cpu.sp = cpu.sp_el1;
+                    cpu.sp_sel = 1;
+                }
+                cpu.daif |= 0x3C0;
+                cpu.excl_addr = 0;
+                cache.clear_last_slot();
+                let vec_off = if from_el0 { 0x400 } else if old_sel == 1 { 0x200 } else { 0x000 };
+                cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+            }
+            ExitReason::Eret => {
+                let auth = cpu.exit_arg != 0;
+                let mut target = cpu.elr_el1;
+                if auth {
+                    if ((target >> 55) & 1) != 0 {
+                        target |= 0xFFFF_0000_0000_0000;
+                    } else {
+                        target &= 0x0000_FFFF_FFFF_FFFF;
+                    }
+                }
+                cpu.nzcv = cpu.spsr_el1 & 0xF000_0000;
+                cpu.daif = cpu.spsr_el1 & 0x3C0;
+                cpu.pan = cpu.spsr_el1 & (1 << 22);
+                let to_el0 = (cpu.spsr_el1 & 0xF) == 0;
+                cpu.current_el = if to_el0 { 0 } else { 1 << 2 };
+                let new_sel = if to_el0 { 0 } else { cpu.spsr_el1 & 1 };
+                if new_sel != (cpu.sp_sel & 1) {
+                    if new_sel == 0 {
+                        cpu.sp_el1 = cpu.sp;
+                        cpu.sp = cpu.sp_el0;
+                    } else {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                    }
+                    cpu.sp_sel = new_sel;
+                }
+                cache.clear_last_slot();
+                cpu.excl_addr = 0;
+                cpu.pc = target;
+            }
+            ExitReason::Hlt => {
+                if cpu.exit_arg == 0xD503_207F {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                halt_forever();
+            }
+            ExitReason::Hvc => {
+                let fn_id = cpu.x[0];
+                cpu.x[0] = if (fn_id & 0xFFFF_0000) == 0xC100_0000 || fn_id == 0x8400_000A {
+                    0
+                } else if fn_id == 0x8400_0000 {
+                    0x0001_0000
+                } else {
+                    u64::MAX
+                };
+            }
+            ExitReason::Brk => {
+                if !deliver_el0_brk(&mut cpu, cache) {
+                    let _ = writeln!(com, "[smp] AP cpu{} BRK at PC={:#x}", cpu_id, cpu.pc);
+                    halt_forever();
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    com,
+                    "[smp] AP cpu{} unexpected exit at PC={:#x} arg={:#x} X0={:#x} X1={:#x} X2={:#x} X3={:#x} LR={:#x}",
+                    cpu_id, cpu.pc, cpu.exit_arg, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[30]
+                );
+                halt_forever();
+            }
+        }
+    }
+}
+
+#[inline]
+fn deliver_el0_brk<const N: usize>(cpu: &mut CpuState, cache: &mut BlockCache<'_, N>) -> bool {
+    if cpu.current_el != 0 || cpu.vbar_el1 == 0 {
+        return false;
+    }
+    cpu.elr_el1 = cpu.pc;
+    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000) | (cpu.daif & 0x3C0) | (cpu.pan & (1 << 22));
+    cpu.esr_el1 = (0x3Cu64 << 26) | (1u64 << 25) | (cpu.exit_arg & 0xFFFF);
+    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+        cpu.pan = 1 << 22;
+    }
+    cpu.current_el = 1 << 2;
+    if (cpu.sp_sel & 1) == 0 {
+        cpu.sp_el0 = cpu.sp;
+        cpu.sp = cpu.sp_el1;
+        cpu.sp_sel = 1;
+    }
+    cpu.daif |= 0x3C0;
+    cpu.excl_addr = 0;
+    cache.clear_last_slot();
+    cpu.pc = cpu.vbar_el1.wrapping_add(0x400);
+    true
+}
+
+#[inline]
+fn halt_forever() -> ! {
+    loop {
+        unsafe {
+            core::arch::asm!("cli; hlt", options(nomem, nostack));
+        }
+    }
+}

@@ -1,0 +1,994 @@
+#![no_std]
+#![no_main]
+
+//! Silica.efi — Standalone UEFI bootloader & Ring 0 bare-metal monitor launcher.
+//!
+//! Boot flow:
+//! 1. Discovers UEFI GOP framebuffer -> populates `Arm64BootArgs.video`.
+//! 2. Opens ESP via `LoadedImageProtocol` -> `SimpleFileSystemProtocol` and loads
+//!    `\EFI\Silica\kernelcache` (with fallback to `\EFI\HackedSilicon\`).
+//! 3. Allocates executable `EfiLoaderCode` for the Ring 0 JIT `BlockCache`.
+//! 4. Exits UEFI Boot Services (`ExitBootServices`) and hands off to `monitor::boot_macho_kernel`.
+
+use core::ffi::c_void;
+use core::fmt::Write;
+use core::panic::PanicInfo;
+use macho_adt::{Arm64BootArgs, BootConfig, apply_kernel_patches};
+
+type EfiHandle = *mut c_void;
+type EfiStatus = usize;
+type EfiPhysicalAddress = u64;
+
+const EFI_SUCCESS: EfiStatus = 0;
+const EFI_INVALID_PARAMETER: EfiStatus = (1usize << 63) | 2;
+const EFI_ALLOCATE_ANY_PAGES: u32 = 0;
+const EFI_ALLOCATE_MAX_ADDRESS: u32 = 1;
+const EFI_ALLOCATE_ADDRESS: u32 = 2;
+const EFI_LOADER_CODE: u32 = 1;
+const EFI_LOADER_DATA: u32 = 2;
+const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_FILE_MODE_READ: u64 = 1;
+
+#[repr(C)]
+struct EfiMemoryDescriptor {
+    typ: u32,
+    _pad: u32,
+    phys_start: u64,
+    virt_start: u64,
+    num_pages: u64,
+    attribute: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EfiGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const LOADED_IMAGE_PROTOCOL_GUID: EfiGuid = EfiGuid {
+    data1: 0x5B1B_31A1,
+    data2: 0x9562,
+    data3: 0x11D2,
+    data4: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+
+const SIMPLE_FILE_SYSTEM_GUID: EfiGuid = EfiGuid {
+    data1: 0x964E_5B22,
+    data2: 0x6459,
+    data3: 0x11D2,
+    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+
+const GRAPHICS_OUTPUT_PROTOCOL_GUID: EfiGuid = EfiGuid {
+    data1: 0x9042_A9DE,
+    data2: 0x23DC,
+    data3: 0x4A38,
+    data4: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+};
+
+#[repr(C)]
+struct EfiTableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct EfiInputKey {
+    scan_code: u16,
+    unicode_char: u16,
+}
+
+#[repr(C)]
+struct SimpleTextInputProtocol {
+    reset: extern "efiapi" fn(*mut Self, bool) -> EfiStatus,
+    read_key_stroke: extern "efiapi" fn(*mut Self, *mut EfiInputKey) -> EfiStatus,
+    wait_for_key: *const c_void,
+}
+
+#[repr(C)]
+struct SimpleTextOutputProtocol {
+    reset: extern "efiapi" fn(*mut Self, bool) -> EfiStatus,
+    output_string: extern "efiapi" fn(*mut Self, *const u16) -> EfiStatus,
+}
+
+#[repr(C)]
+struct LoadedImageProtocol {
+    revision: u32,
+    parent_handle: EfiHandle,
+    system_table: *mut EfiSystemTable,
+    device_handle: EfiHandle,
+}
+
+#[repr(C)]
+struct SimpleFileSystemProtocol {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut Self, *mut *mut FileProtocol) -> EfiStatus,
+}
+
+#[repr(C)]
+struct FileProtocol {
+    revision: u64,
+    open: extern "efiapi" fn(*mut Self, *mut *mut FileProtocol, *const u16, u64, u64) -> EfiStatus,
+    close: extern "efiapi" fn(*mut Self) -> EfiStatus,
+    delete: *const c_void,
+    read: extern "efiapi" fn(*mut Self, *mut usize, *mut c_void) -> EfiStatus,
+    write: *const c_void,
+    get_position: extern "efiapi" fn(*mut Self, *mut u64) -> EfiStatus,
+    set_position: extern "efiapi" fn(*mut Self, u64) -> EfiStatus,
+}
+
+#[repr(C)]
+struct GopModeInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    pixel_format: u32,
+    pixel_bitmask: [u32; 4],
+    pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *mut GopModeInfo,
+    size_of_info: usize,
+    frame_buffer_base: EfiPhysicalAddress,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct GraphicsOutputProtocol {
+    query_mode: *const c_void,
+    set_mode: *const c_void,
+    blt: *const c_void,
+    mode: *mut GopMode,
+}
+
+#[repr(C)]
+struct EfiBootServices {
+    hdr: EfiTableHeader,
+    // Task Priority Services (2)
+    raise_tpl: *const c_void,
+    restore_tpl: *const c_void,
+    // Memory Services (5)
+    allocate_pages: extern "efiapi" fn(
+        alloc_type: u32,
+        memory_type: u32,
+        pages: usize,
+        memory: *mut EfiPhysicalAddress,
+    ) -> EfiStatus,
+    free_pages: *const c_void,
+    get_memory_map: extern "efiapi" fn(
+        memory_map_size: *mut usize,
+        memory_map: *mut u8,
+        map_key: *mut usize,
+        descriptor_size: *mut usize,
+        descriptor_version: *mut u32,
+    ) -> EfiStatus,
+    allocate_pool: *const c_void,
+    free_pool: *const c_void,
+    // Event & Timer Services (6)
+    _events: [*const c_void; 6],
+    // Protocol Handler Services (9)
+    _proto0: [*const c_void; 3],
+    handle_protocol: extern "efiapi" fn(EfiHandle, *const EfiGuid, *mut *mut c_void) -> EfiStatus,
+    _proto4: [*const c_void; 5],
+    // Image Services (5)
+    _img0: [*const c_void; 4],
+    exit_boot_services: extern "efiapi" fn(image_handle: EfiHandle, map_key: usize) -> EfiStatus,
+    // Misc Services (5): GetNextMonotonicCount, Stall, SetWatchdogTimer, Connect, Disconnect
+    _get_next_monotonic_count: *const c_void,
+    stall: extern "efiapi" fn(microseconds: usize) -> EfiStatus,
+    _misc2: [*const c_void; 3],
+    // Open/Close Protocol (3)
+    _open_close: [*const c_void; 3],
+    // Library Services
+    _protocols_per_handle: *const c_void,
+    _locate_handle_buffer: *const c_void,
+    locate_protocol: extern "efiapi" fn(*const EfiGuid, *mut c_void, *mut *mut c_void) -> EfiStatus,
+}
+
+#[repr(C)]
+struct EfiSystemTable {
+    hdr: EfiTableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    console_in_handle: EfiHandle,
+    con_in: *mut SimpleTextInputProtocol,
+    console_out_handle: EfiHandle,
+    con_out: *mut SimpleTextOutputProtocol,
+    standard_error_handle: EfiHandle,
+    std_err: *mut SimpleTextOutputProtocol,
+    runtime_services: *const c_void,
+    boot_services: *mut EfiBootServices,
+}
+
+static mut MEM_MAP_BUF: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut CONFIG_BUF: [u8; 8 * 1024] = [0; 8 * 1024];
+static mut ADT_FILE_BUF: [u8; 512 * 1024] = [0; 512 * 1024];
+static mut TRUSTCACHE_BUF: [u8; 64 * 1024] = [0; 64 * 1024];
+
+/// Build a NUL-terminated UTF-16LE ESP path `prefix + rel` inside `buf`.
+fn build_utf16_path<'a>(buf: &'a mut [u16; 96], prefix: &str, rel: &str) -> &'a [u16] {
+    let mut n = 0usize;
+    for b in prefix.bytes().chain(rel.bytes()) {
+        if n + 1 >= buf.len() {
+            break;
+        }
+        buf[n] = b as u16;
+        n += 1;
+    }
+    buf[n] = 0;
+    &buf[..=n]
+}
+
+/// Open `\EFI\Silica\<rel>` on the ESP, falling back to legacy `\EFI\HackedSilicon\<rel>`.
+unsafe fn open_esp_rel(root: *mut FileProtocol, rel: &str) -> *mut FileProtocol {
+    let mut path_buf = [0u16; 96];
+    for prefix in ["\\EFI\\Silica\\", "\\EFI\\HackedSilicon\\"] {
+        let path = build_utf16_path(&mut path_buf, prefix, rel);
+        let mut file: *mut FileProtocol = core::ptr::null_mut();
+        if unsafe { ((*root).open)(root, &mut file, path.as_ptr(), EFI_FILE_MODE_READ, 0) }
+            == EFI_SUCCESS
+            && !file.is_null()
+        {
+            return file;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// Print a short ASCII status line to the UEFI console (`con_out`) for real PC displays without serial.
+unsafe fn uefi_print(con_out: *mut SimpleTextOutputProtocol, s: &str) {
+    if con_out.is_null() {
+        return;
+    }
+    let mut buf = [0u16; 160];
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if n + 3 >= buf.len() {
+            break;
+        }
+        if b == b'\n' {
+            buf[n] = b'\r' as u16;
+            n += 1;
+        }
+        buf[n] = b as u16;
+        n += 1;
+    }
+    buf[n] = 0;
+    unsafe {
+        let _ = ((*con_out).output_string)(con_out, buf.as_ptr());
+    }
+}
+
+/// Load optional `\EFI\Silica\disk.img` into contiguous high RAM (`>= 8 GiB`) for
+/// zero-SSD-touch USB Live Boot on real x86_64 PCs.
+unsafe fn load_esp_disk_img(
+    bs: *mut EfiBootServices,
+    image_handle: EfiHandle,
+    con_out: *mut SimpleTextOutputProtocol,
+    com: &mut monitor::serial::SerialPort,
+) -> Option<(u64, u64)> {
+    let mut loaded_img_ptr: *mut c_void = core::ptr::null_mut();
+    if unsafe {
+        ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_PROTOCOL_GUID, &mut loaded_img_ptr)
+    } != EFI_SUCCESS
+        || loaded_img_ptr.is_null()
+    {
+        return None;
+    }
+    let device_handle = unsafe { (*(loaded_img_ptr as *mut LoadedImageProtocol)).device_handle };
+
+    let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+    if unsafe {
+        ((*bs).handle_protocol)(device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut sfs_ptr)
+    } != EFI_SUCCESS
+        || sfs_ptr.is_null()
+    {
+        return None;
+    }
+    let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+
+    let mut root: *mut FileProtocol = core::ptr::null_mut();
+    if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
+        return None;
+    }
+
+    let file = unsafe { open_esp_rel(root, "disk.img") };
+    if file.is_null() {
+        unsafe { ((*root).close)(root) };
+        return None;
+    }
+
+    // Query exact file size via UEFI SetPosition(u64::MAX) + GetPosition
+    let mut file_size: u64 = 0;
+    let st_end = unsafe { ((*file).set_position)(file, u64::MAX) };
+    let st_pos = unsafe { ((*file).get_position)(file, &mut file_size) };
+    let st_rew = unsafe { ((*file).set_position)(file, 0) };
+    if st_end != EFI_SUCCESS || st_pos != EFI_SUCCESS || st_rew != EFI_SUCCESS || file_size < 512 {
+        unsafe {
+            ((*file).close)(file);
+            ((*root).close)(root);
+        }
+        return None;
+    }
+
+    let pages = ((file_size + 4095) / 4096) as usize;
+    let Some(mut disk_addr) = (unsafe { find_free_high_ram(bs, 0x2_0000_0000, 0x0020_0000, pages) }) else {
+        let _ = writeln!(
+            com,
+            "[uefi] Found disk.img ({} MiB) but insufficient high RAM >= 8 GiB; falling back to NVMe",
+            file_size / (1024 * 1024)
+        );
+        unsafe {
+            uefi_print(con_out, "[Silica] Not enough high RAM for disk.img (need >=8GB); falling back to NVMe\n");
+            ((*file).close)(file);
+            ((*root).close)(root);
+        }
+        return None;
+    };
+
+    if unsafe {
+        ((*bs).allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &mut disk_addr)
+    } != EFI_SUCCESS
+    {
+        unsafe {
+            ((*file).close)(file);
+            ((*root).close)(root);
+        }
+        return None;
+    }
+
+    let _ = write!(
+        com,
+        "[uefi] Loading \\EFI\\Silica\\disk.img ({} MiB @ {:#x}) [USB Live] ",
+        file_size / (1024 * 1024),
+        disk_addr
+    );
+    unsafe { uefi_print(con_out, "[Silica] Loading USB Live disk.img into RAM ") };
+
+    let dst = unsafe { core::slice::from_raw_parts_mut(disk_addr as *mut u8, file_size as usize) };
+    let mut total_read = 0usize;
+    let mut next_dot = 64 * 1024 * 1024usize;
+    let mut ok = true;
+    while total_read < dst.len() {
+        let mut chunk = (dst.len() - total_read).min(16 * 1024 * 1024);
+        let st_read = unsafe {
+            ((*file).read)(
+                file,
+                &mut chunk,
+                dst.as_mut_ptr().add(total_read) as *mut c_void,
+            )
+        };
+        if st_read != EFI_SUCCESS {
+            ok = false;
+            break;
+        }
+        if chunk == 0 {
+            break;
+        }
+        total_read += chunk;
+        while total_read >= next_dot {
+            let _ = write!(com, ".");
+            unsafe { uefi_print(con_out, ".") };
+            next_dot += 64 * 1024 * 1024;
+        }
+    }
+    let _ = writeln!(com, " done ({} bytes)", total_read);
+    unsafe {
+        uefi_print(con_out, " done!\n");
+        ((*file).close)(file);
+        ((*root).close)(root);
+    }
+    if ok && total_read >= 512 {
+        Some((disk_addr, total_read as u64))
+    } else {
+        None
+    }
+}
+
+/// Scan the UEFI memory map for a contiguous free `EfiConventionalMemory` region of `pages`
+/// 4 KiB pages starting at `>= min_addr` and aligned to `align` (power of 2).
+/// Used on real x86_64 PCs when `0x2_0000_0000` is occupied by firmware/MMIO.
+unsafe fn find_free_high_ram(
+    bs: *mut EfiBootServices,
+    min_addr: u64,
+    align: u64,
+    pages: usize,
+) -> Option<u64> {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAP_BUF) };
+    let mut map_size = buf.len();
+    let mut map_key = 0usize;
+    let mut desc_size = 0usize;
+    let mut desc_ver = 0u32;
+    let st = unsafe {
+        ((*bs).get_memory_map)(
+            &mut map_size,
+            buf.as_mut_ptr(),
+            &mut map_key,
+            &mut desc_size,
+            &mut desc_ver,
+        )
+    };
+    if st != EFI_SUCCESS || desc_size < core::mem::size_of::<EfiMemoryDescriptor>() {
+        return None;
+    }
+    let need_bytes = (pages as u64).checked_mul(4096)?;
+    let align_mask = align.saturating_sub(1);
+    let mut off = 0usize;
+    let mut best: Option<u64> = None;
+    while off + desc_size <= map_size {
+        let desc = unsafe { &*(buf.as_ptr().add(off) as *const EfiMemoryDescriptor) };
+        if desc.typ == EFI_CONVENTIONAL_MEMORY && desc.num_pages >= (pages as u64) {
+            let reg_start = desc.phys_start;
+            let reg_end = reg_start.saturating_add(desc.num_pages.saturating_mul(4096));
+            let cand_start = (reg_start.max(min_addr).saturating_add(align_mask)) & !align_mask;
+            if let Some(cand_end) = cand_start.checked_add(need_bytes) {
+                if cand_end <= reg_end {
+                    best = Some(match best {
+                        Some(prev) => prev.min(cand_start),
+                        None => cand_start,
+                    });
+                }
+            }
+        }
+        off += desc_size;
+    }
+    best
+}
+
+unsafe fn discover_gop(bs: *mut EfiBootServices, boot_args: &mut Arm64BootArgs) {
+    let mut gop_ptr: *mut c_void = core::ptr::null_mut();
+    let st = unsafe {
+        ((*bs).locate_protocol)(
+            &GRAPHICS_OUTPUT_PROTOCOL_GUID,
+            core::ptr::null_mut(),
+            &mut gop_ptr,
+        )
+    };
+    if st == EFI_SUCCESS && !gop_ptr.is_null() {
+        let gop = gop_ptr as *mut GraphicsOutputProtocol;
+        let mode = unsafe { (*gop).mode };
+        if !mode.is_null() {
+            let info = unsafe { (*mode).info };
+            if !info.is_null() {
+                unsafe {
+                    boot_args.video.v_base_addr = (*mode).frame_buffer_base;
+                    boot_args.video.v_display = 1;
+                    boot_args.video.v_width = (*info).horizontal_resolution as u64;
+                    boot_args.video.v_height = (*info).vertical_resolution as u64;
+                    boot_args.video.v_row_bytes = ((*info).pixels_per_scan_line as u64) * 4;
+                    boot_args.video.v_depth = 32;
+                }
+            }
+        }
+    }
+}
+
+unsafe fn load_esp_file(
+    bs: *mut EfiBootServices,
+    image_handle: EfiHandle,
+    rel_path: &str,
+    dst: &mut [u8],
+) -> Option<usize> {
+    let mut loaded_img_ptr: *mut c_void = core::ptr::null_mut();
+    if unsafe {
+        ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_PROTOCOL_GUID, &mut loaded_img_ptr)
+    } != EFI_SUCCESS
+        || loaded_img_ptr.is_null()
+    {
+        return None;
+    }
+    let device_handle = unsafe { (*(loaded_img_ptr as *mut LoadedImageProtocol)).device_handle };
+
+    let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+    if unsafe {
+        ((*bs).handle_protocol)(device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut sfs_ptr)
+    } != EFI_SUCCESS
+        || sfs_ptr.is_null()
+    {
+        return None;
+    }
+    let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+
+    let mut root: *mut FileProtocol = core::ptr::null_mut();
+    if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
+        return None;
+    }
+
+    let file = unsafe { open_esp_rel(root, rel_path) };
+    if file.is_null() {
+        unsafe {
+            ((*root).close)(root);
+        }
+        return None;
+    }
+
+    // Loop FileProtocol::read until EOF (chunk == 0) to handle short reads on large kernelcaches
+    let mut total_read = 0usize;
+    let mut ok = true;
+    while total_read < dst.len() {
+        let mut chunk = dst.len() - total_read;
+        let st_read = unsafe {
+            ((*file).read)(
+                file,
+                &mut chunk,
+                dst.as_mut_ptr().add(total_read) as *mut c_void,
+            )
+        };
+        if st_read != EFI_SUCCESS {
+            ok = false;
+            break;
+        }
+        if chunk == 0 {
+            break;
+        }
+        total_read += chunk;
+    }
+    unsafe {
+        ((*file).close)(file);
+        ((*root).close)(root);
+    }
+
+    if ok && total_read > 0 {
+        Some(total_read)
+    } else {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSystemTable) -> EfiStatus {
+    let mut com = monitor::serial::SerialPort;
+    com.init();
+    let _ = writeln!(com, "[uefi] Silica UEFI Loader");
+
+    unsafe {
+        let bs = (*system_table).boot_services;
+        let con_in = (*system_table).con_in;
+        let con_out = (*system_table).con_out;
+        uefi_print(con_out, "Silica - Bare-Metal Ring 0 Multi-ISA Bootloader\n");
+        let mut boot_args = Arm64BootArgs::new();
+
+        // 1. Discover GOP framebuffer if present
+        discover_gop(bs, &mut boot_args);
+
+        // 1.5. 2-second boot shortcut: SPACE or G -> Instant 3-Second Arc 130V GPU & TrackPoint Fast-Test
+        //      (skips 1.5 GB disk.img & guest OS completely!). ENTER -> immediate boot.
+        let mut gpu_fast_test = false;
+        if !con_in.is_null() {
+            uefi_print(
+                con_out,
+                "[Silica] Press [SPACE] or [G] (2s) for GPU Fast-Test, [ENTER] for OS boot...\n",
+            );
+            for _ in 0..40 {
+                let mut key = EfiInputKey {
+                    scan_code: 0,
+                    unicode_char: 0,
+                };
+                if ((*con_in).read_key_stroke)(con_in, &mut key) == EFI_SUCCESS {
+                    let ch = key.unicode_char;
+                    if ch == b' ' as u16 || ch == b'g' as u16 || ch == b'G' as u16 {
+                        gpu_fast_test = true;
+                        uefi_print(con_out, "[Silica] Entering 3-Second GPU & Input Fast-Test!\n");
+                        break;
+                    }
+                    if ch == b'\r' as u16 || ch == b'\n' as u16 {
+                        break;
+                    }
+                }
+                let _ = ((*bs).stall)(50_000); // 50ms
+            }
+        }
+
+        if gpu_fast_test {
+            // Load ONLY lnl_guc.bin (345 KB) + 4 MiB DMA arena -> ExitBootServices in <0.2s!
+            let mut guc_buf_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let guc_buf_pages: usize = 128;
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                guc_buf_pages,
+                &mut guc_buf_addr,
+            ) == EFI_SUCCESS
+            {
+                let guc_slice =
+                    core::slice::from_raw_parts_mut(guc_buf_addr as *mut u8, guc_buf_pages * 4096);
+                if let Some(guc_len) = load_esp_file(bs, image_handle, "fw\\lnl_guc.bin", guc_slice) {
+                    monitor::intel_xe::set_guc_firmware(guc_buf_addr, guc_len);
+                }
+            }
+            let mut xe_dma_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let xe_dma_pages: usize = 1024;
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                xe_dma_pages,
+                &mut xe_dma_addr,
+            ) == EFI_SUCCESS
+            {
+                core::ptr::write_bytes(xe_dma_addr as *mut u8, 0, xe_dma_pages * 4096);
+                monitor::intel_xe::set_dma_arena(xe_dma_addr, (xe_dma_pages * 4096) as u64);
+            }
+
+            let mut map_key: usize = 0;
+            let mut desc_size: usize = 0;
+            let mut desc_version: u32 = 0;
+            for _ in 0..8 {
+                let mut map_size: usize = core::mem::size_of_val(&*core::ptr::addr_of!(MEM_MAP_BUF));
+                if ((*bs).get_memory_map)(
+                    &mut map_size,
+                    core::ptr::addr_of_mut!(MEM_MAP_BUF) as *mut u8,
+                    &mut map_key,
+                    &mut desc_size,
+                    &mut desc_version,
+                ) != EFI_SUCCESS
+                {
+                    return 1;
+                }
+                if ((*bs).exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                    monitor::run_gpu_fast_test(&boot_args);
+                }
+            }
+            return EFI_INVALID_PARAMETER;
+        }
+
+        // 2. Allocate 256MB (65536 pages) of executable EfiLoaderCode for the Ring 0 JIT BlockCache
+        // below 4 GiB (PDPT[0..4]) so user-space ASID switches (clearing PDPT[4..8]) never unmap JIT code!
+        let mut code_cache_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+        let mut code_cache_pages: usize = 131072; // 512MB JIT CodeCache
+        let mut st_cc = ((*bs).allocate_pages)(
+            EFI_ALLOCATE_MAX_ADDRESS,
+            EFI_LOADER_CODE,
+            code_cache_pages,
+            &mut code_cache_addr,
+        );
+        if st_cc != EFI_SUCCESS {
+            code_cache_pages = 65536; // Fallback 256MB
+            code_cache_addr = 0x7FFF_FFFF;
+            st_cc = ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_CODE,
+                code_cache_pages,
+                &mut code_cache_addr,
+            );
+        }
+        if st_cc != EFI_SUCCESS {
+            return st_cc;
+        }
+
+        // 2.1. Allocate 256 MiB (65,536 pages) below 4 GiB for the 32-ASID Hardware Shadow MMU pool
+        // (~1,600 PT pages/process -> >3 GiB VA space per app with zero user_alloc resets!).
+        let mut mmu_pool_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+        let mut mmu_pool_pages: usize = 65_536; // 256 MiB
+        let mut st_mp = ((*bs).allocate_pages)(
+            EFI_ALLOCATE_MAX_ADDRESS,
+            EFI_LOADER_DATA,
+            mmu_pool_pages,
+            &mut mmu_pool_addr,
+        );
+        if st_mp != EFI_SUCCESS {
+            mmu_pool_pages = 49_152; // Fallback 192 MiB
+            mmu_pool_addr = 0x7FFF_FFFF;
+            st_mp = ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                mmu_pool_pages,
+                &mut mmu_pool_addr,
+            );
+        }
+        if st_mp != EFI_SUCCESS {
+            mmu_pool_pages = 20_480; // Fallback 80 MiB
+            mmu_pool_addr = 0x7FFF_FFFF;
+            st_mp = ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                mmu_pool_pages,
+                &mut mmu_pool_addr,
+            );
+        }
+        if st_mp != EFI_SUCCESS {
+            return st_mp;
+        }
+        monitor::mmu::init_shadow_pool(mmu_pool_addr, mmu_pool_pages);
+
+        // 2.2. Allocate 12 MiB (3,072 pages, fallback 8 MiB) below 4 GiB for the RAM shadow
+        // framebuffer so full-screen 1920x1200 GOP SWAP blits only touch dirty VRAM pixels.
+        let mut sfb_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+        let mut sfb_pages: usize = 3072; // 12 MiB (covers up to 1920x1200x4 = 9.2 MiB)
+        let mut st_sfb = ((*bs).allocate_pages)(
+            EFI_ALLOCATE_MAX_ADDRESS,
+            EFI_LOADER_DATA,
+            sfb_pages,
+            &mut sfb_addr,
+        );
+        if st_sfb != EFI_SUCCESS {
+            sfb_pages = 2048; // Fallback 8 MiB
+            sfb_addr = 0x7FFF_FFFF;
+            st_sfb = ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                sfb_pages,
+                &mut sfb_addr,
+            );
+        }
+        if st_sfb == EFI_SUCCESS {
+            monitor::fb::init_shadow_fb(sfb_addr, sfb_pages * 4096);
+        }
+
+        // 2a. Allocate 76MB (19456 pages) for loading retail macOS 15.5 vma2 kernelcache from ESP
+        let mut kernel_buf_addr: EfiPhysicalAddress = 0;
+        let kernel_pages: usize = 19456;
+        let st_k = ((*bs).allocate_pages)(
+            EFI_ALLOCATE_ANY_PAGES,
+            EFI_LOADER_DATA,
+            kernel_pages,
+            &mut kernel_buf_addr,
+        );
+        if st_k != EFI_SUCCESS {
+            let _ = writeln!(com, "[uefi] Failed to allocate kernel buffer: {:#x}", st_k);
+            return st_k;
+        }
+        let kernel_buf =
+            core::slice::from_raw_parts_mut(kernel_buf_addr as *mut u8, kernel_pages * 4096);
+
+        // 2b. Allocate guest RAM cleanly clear of PCIe ECAM (0x4000_0000..0x4010_0000),
+        // 32-bit PCIe MMIO BARs (0x7800_0000..0x7A00_0000), and EL0 user VA 4..8 GiB (PDPT[4..8]).
+        // 1) Prefer 2 GiB at 0x2_0000_0000 (8 GiB, PDPT[8..10]).
+        // 2) On real x86_64 PCs where 0x2_0000_0000 is reserved/MMIO, scan UEFI GetMemoryMap
+        //    for any contiguous 2 GiB (or 1 GiB) free region >= 8 GiB (1 GiB or 32 MiB aligned).
+        // 3) Fall back to 800 MiB below 4 GiB (0x4200_0000 or ANY_PAGES).
+        let arena_pad_pages: usize = 8192; // 32MB alignment padding (fallback)
+        let mut arena_pages: usize = 524_288; // 2 GiB usable guest RAM
+        let mut arena_raw_addr: EfiPhysicalAddress = 0x2_0000_0000;
+        let mut st_high = ((*bs).allocate_pages)(
+            EFI_ALLOCATE_ADDRESS,
+            EFI_LOADER_DATA,
+            arena_pages,
+            &mut arena_raw_addr,
+        );
+        if st_high != EFI_SUCCESS {
+            for &(cand_pages, cand_align) in &[
+                (524_288usize, 0x4000_0000u64), // 2 GiB, 1 GiB-aligned >= 8 GiB
+                (524_288usize, 0x0200_0000u64), // 2 GiB, 32 MiB-aligned >= 8 GiB
+                (262_144usize, 0x0200_0000u64), // 1 GiB, 32 MiB-aligned >= 8 GiB
+            ] {
+                if let Some(cand_addr) = find_free_high_ram(bs, 0x2_0000_0000, cand_align, cand_pages) {
+                    arena_raw_addr = cand_addr;
+                    st_high = ((*bs).allocate_pages)(
+                        EFI_ALLOCATE_ADDRESS,
+                        EFI_LOADER_DATA,
+                        cand_pages,
+                        &mut arena_raw_addr,
+                    );
+                    if st_high == EFI_SUCCESS {
+                        arena_pages = cand_pages;
+                        break;
+                    }
+                }
+            }
+        }
+        let arena_aligned_addr = if st_high == EFI_SUCCESS {
+            arena_raw_addr
+        } else {
+            arena_pages = 204_800; // 800 MiB fallback
+            arena_raw_addr = 0x4200_0000;
+            let st_fixed = ((*bs).allocate_pages)(
+                EFI_ALLOCATE_ADDRESS,
+                EFI_LOADER_DATA,
+                arena_pages,
+                &mut arena_raw_addr,
+            );
+            if st_fixed == EFI_SUCCESS {
+                arena_raw_addr
+            } else {
+                arena_raw_addr = 0;
+                let st_a = ((*bs).allocate_pages)(
+                    EFI_ALLOCATE_ANY_PAGES,
+                    EFI_LOADER_DATA,
+                    arena_pages + arena_pad_pages,
+                    &mut arena_raw_addr,
+                );
+                if st_a != EFI_SUCCESS {
+                    let _ = writeln!(com, "[uefi] Failed to allocate kernel load arena: {:#x}", st_a);
+                    return st_a;
+                }
+                (arena_raw_addr + 0x01FF_FFFF) & !0x01FF_FFFF
+            }
+        };
+        let _ = writeln!(
+            com,
+            "[uefi] Allocated guest RAM: {} MiB @ {:#x}",
+            (arena_pages * 4096) / (1024 * 1024),
+            arena_aligned_addr
+        );
+        let kernel_load_arena =
+            core::slice::from_raw_parts_mut(arena_aligned_addr as *mut u8, arena_pages * 4096);
+
+        let kernel_len = match load_esp_file(bs, image_handle, "kernelcache", kernel_buf) {
+            Some(len) => {
+                let _ = writeln!(
+                    com,
+                    "[uefi] Loaded \\EFI\\Silica\\kernelcache ({} bytes @ {:#x})",
+                    len, kernel_buf_addr
+                );
+                len
+            }
+            None => {
+                let _ = writeln!(
+                    com,
+                    "[uefi] ERROR: \\EFI\\Silica\\kernelcache not found on ESP"
+                );
+                return 1;
+            }
+        };
+
+        // 2b. Load OpenCore-style `\EFI\Silica\config.toml` and apply kernel patches
+        let cfg_buf = &mut *core::ptr::addr_of_mut!(CONFIG_BUF);
+        if let Some(cfg_len) = load_esp_file(bs, image_handle, "config.toml", cfg_buf) {
+            if let Ok(cfg_text) = core::str::from_utf8(&cfg_buf[..cfg_len]) {
+                let cfg = BootConfig::parse(cfg_text);
+                if cfg.boot_args_len > 0 {
+                    boot_args.set_command_line(cfg.boot_args_str());
+                }
+                let patched = apply_kernel_patches(&mut kernel_buf[..kernel_len], &cfg);
+                let _ = writeln!(
+                    com,
+                    "[opencore] config.toml loaded: boot_args=\"{}\" patches_applied={} kexts={}",
+                    cfg.boot_args_str(),
+                    patched,
+                    cfg.kext_count
+                );
+            }
+        }
+
+        // 2c. Load Apple DeviceTree (`\EFI\Silica\devicetree.adt`) if present
+        let adt_buf = &mut *core::ptr::addr_of_mut!(ADT_FILE_BUF);
+        let external_adt = load_esp_file(bs, image_handle, "devicetree.adt", adt_buf).map(|len| {
+            let _ = writeln!(com, "[uefi] Loaded \\EFI\\Silica\\devicetree.adt ({} bytes)", len);
+            &adt_buf[..len]
+        });
+
+        // 2d. Load optional RestoreTrustCache (`\EFI\Silica\trustcache`)
+        let tc_buf = &mut *core::ptr::addr_of_mut!(TRUSTCACHE_BUF);
+        let trustcache = load_esp_file(bs, image_handle, "trustcache", tc_buf).map(|len| {
+            let _ = writeln!(com, "[uefi] Loaded \\EFI\\Silica\\trustcache ({} bytes)", len);
+            &tc_buf[..len]
+        });
+
+        // 2d-bis. Load optional Intel Xe2 GuC firmware (`\EFI\Silica\fw\lnl_guc.bin`)
+        // and allocate a 4 MiB physically contiguous DMA arena below 4 GiB for bare-metal
+        // Intel Arc 130V (Xe2-LPG) GGTT / GuC / BCS / RCS acceleration.
+        let mut guc_buf_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+        let guc_buf_pages: usize = 128; // 512 KiB (lnl_guc.bin is ~353 KiB)
+        if ((*bs).allocate_pages)(
+            EFI_ALLOCATE_MAX_ADDRESS,
+            EFI_LOADER_DATA,
+            guc_buf_pages,
+            &mut guc_buf_addr,
+        ) == EFI_SUCCESS
+        {
+            let guc_slice =
+                core::slice::from_raw_parts_mut(guc_buf_addr as *mut u8, guc_buf_pages * 4096);
+            if let Some(guc_len) = load_esp_file(bs, image_handle, "fw\\lnl_guc.bin", guc_slice) {
+                monitor::intel_xe::set_guc_firmware(guc_buf_addr, guc_len);
+                let _ = writeln!(
+                    com,
+                    "[uefi] Loaded \\EFI\\Silica\\fw\\lnl_guc.bin ({} bytes @ {:#x})",
+                    guc_len, guc_buf_addr
+                );
+            }
+        }
+        let mut xe_dma_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+        let xe_dma_pages: usize = 1024; // 4 MiB contiguous DMA scratch (RSA/ADS/CTB/LRC/BCS)
+        if ((*bs).allocate_pages)(
+            EFI_ALLOCATE_MAX_ADDRESS,
+            EFI_LOADER_DATA,
+            xe_dma_pages,
+            &mut xe_dma_addr,
+        ) == EFI_SUCCESS
+        {
+            core::ptr::write_bytes(xe_dma_addr as *mut u8, 0, xe_dma_pages * 4096);
+            monitor::intel_xe::set_dma_arena(xe_dma_addr, (xe_dma_pages * 4096) as u64);
+        }
+
+        // 2d-ter. Load optional USB Live disk image (`\EFI\Silica\disk.img`) into high RAM.
+        // When present, guest OS boots directly from RAM without touching any internal NVMe SSD!
+        if let Some((disk_addr, disk_len)) = load_esp_disk_img(bs, image_handle, con_out, &mut com) {
+            monitor::virtio_blk::set_ram_disk(disk_addr, disk_len);
+        }
+        uefi_print(con_out, "[Silica] Starting bare-metal Ring 0 monitor...\n");
+
+        // 2e. Load optional RestoreRamDisk (`\EFI\Silica\ramdisk.dmg`, up to 200 MiB)
+        // Only load when boot_args actually requests a RAMDisk (`md0`) — saves ~15s when booting NVMe (`rd=disk0s1`).
+        let needs_ramdisk = boot_args.command_line.windows(3).any(|w| w == b"md0");
+        let mut ramdisk_buf_addr: EfiPhysicalAddress = 0;
+        let ramdisk_pages: usize = 51_200; // 200 MiB
+        let ramdisk = if needs_ramdisk
+            && ((*bs).allocate_pages)(
+                EFI_ALLOCATE_ANY_PAGES,
+                EFI_LOADER_DATA,
+                ramdisk_pages,
+                &mut ramdisk_buf_addr,
+            ) == EFI_SUCCESS
+        {
+            let rd_buf = core::slice::from_raw_parts_mut(ramdisk_buf_addr as *mut u8, ramdisk_pages * 4096);
+            load_esp_file(bs, image_handle, "ramdisk.dmg", rd_buf).map(|len| {
+                let _ = writeln!(
+                    com,
+                    "[uefi] Loaded \\EFI\\Silica\\ramdisk.dmg ({} bytes @ {:#x})",
+                    len, ramdisk_buf_addr
+                );
+                &rd_buf[..len]
+            })
+        } else {
+            None
+        };
+
+        // 3. Exit UEFI Boot Services -> Bare-Metal Ring 0 (retry only on stale map_key)
+        let mut map_key: usize = 0;
+        let mut desc_size: usize = 0;
+        let mut desc_version: u32 = 0;
+        let mut exited = false;
+        for _ in 0..8 {
+            let mut map_size: usize = core::mem::size_of_val(&*core::ptr::addr_of!(MEM_MAP_BUF));
+            let st_map = ((*bs).get_memory_map)(
+                &mut map_size,
+                core::ptr::addr_of_mut!(MEM_MAP_BUF) as *mut u8,
+                &mut map_key,
+                &mut desc_size,
+                &mut desc_version,
+            );
+            if st_map != EFI_SUCCESS {
+                return st_map;
+            }
+            let st_exit = ((*bs).exit_boot_services)(image_handle, map_key);
+            if st_exit == EFI_SUCCESS {
+                exited = true;
+                break;
+            }
+            if st_exit != EFI_INVALID_PARAMETER {
+                return st_exit;
+            }
+        }
+        if !exited {
+            return EFI_INVALID_PARAMETER;
+        }
+
+        core::arch::asm!("cli", options(nomem, nostack));
+
+        let code_cache = core::slice::from_raw_parts_mut(
+            code_cache_addr as *mut u8,
+            code_cache_pages * 4096,
+        );
+        monitor::boot_macho_kernel(
+            code_cache,
+            &kernel_buf[..kernel_len],
+            kernel_load_arena,
+            external_adt,
+            ramdisk,
+            trustcache,
+            &mut boot_args,
+        );
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let mut com = monitor::serial::SerialPort;
+    let _ = writeln!(com, "\n[uefi][PANIC] {}", info);
+    loop {
+        unsafe {
+            core::arch::asm!("cli; hlt", options(nomem, nostack));
+        }
+    }
+}

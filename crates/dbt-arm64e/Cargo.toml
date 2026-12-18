@@ -1,0 +1,9 @@
+[package]
+name = "dbt-arm64e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dbt_arm64e"
+path = "src/lib.rs"
