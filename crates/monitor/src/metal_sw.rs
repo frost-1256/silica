@@ -1934,6 +1934,8 @@ unsafe fn exec_draw(
                 t += 1;
             }
         } else if vibrancy_backdrop {
+            // CoreAnimation vibrancy backdrop overwrites the target region with transformed desktop backdrop
+            // (must NOT alpha-blend onto stale frontbuffer cursor pixels!).
             for t in 0..tri_count {
                 let (x0, y0, _, _) = read_v48(tri_vert(t, 0));
                 let (x1, y1, _, _) = read_v48(tri_vert(t, 1));
@@ -1943,9 +1945,72 @@ unsafe fn exec_draw(
                         root, depth, target,
                         sc_x0, sc_y0, sc_x1, sc_y1,
                         x0, y0, x1, y1, x2, y2,
-                        0x2c, 0x2c, 0x2c, 0xeb, true,
+                        0x28, 0x28, 0x28, 0xff, false,
                     );
                 }
+            }
+        } else if pos_off == 0 && frag_tex[..16].iter().all(|&id| id == 0) {
+            // CoreAnimation untextured solid-color indexed CALayer (`XYZW` at +0, premultiplied `RGBA` at +16)
+            let read_c = |idx: u32| -> [f32; 4] {
+                let p = vb_base + (idx as u64) * 48 + 16;
+                [0, 4, 8, 12].map(|off| unsafe { read_gpu_f32(root, depth, p + off) })
+            };
+            let mut t = 0usize;
+            while t < tri_count {
+                let i0 = tri_vert(t, 0);
+                let i1 = tri_vert(t, 1);
+                let i2 = tri_vert(t, 2);
+                let c = read_c(i0);
+                let valid_c = c.iter().all(|v| v.is_finite())
+                    && (0.0..=1.0).contains(&c[3])
+                    && c[..3].iter().all(|v| (0.0..=c[3] + 1e-3).contains(v))
+                    && read_c(i1) == c
+                    && read_c(i2) == c;
+                let is_clear = c[0] < 0.001 && c[1] < 0.001 && c[2] < 0.001 && c[3] < 0.001;
+                if valid_c && (c[3] > 0.001 || (is_clear && is_screen)) {
+                    let (x0, y0, _, _) = read_v48(i0);
+                    let (x1, y1, _, _) = read_v48(i1);
+                    let (x2, y2, _, _) = read_v48(i2);
+                    let blend = !is_clear && c[3] < 0.999;
+                    let (rb, gb, bb, ab) = (f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2]), f32_to_u8(c[3]));
+                    if t + 1 < tri_count {
+                        let j0 = tri_vert(t + 1, 0);
+                        let j1 = tri_vert(t + 1, 1);
+                        let j2 = tri_vert(t + 1, 2);
+                        if read_c(j0) == c && read_c(j1) == c && read_c(j2) == c {
+                            let (ax0, ay0, _, _) = read_v48(j0);
+                            let (ax1, ay1, _, _) = read_v48(j1);
+                            let (ax2, ay2, _, _) = read_v48(j2);
+                            let xs = [x0, x1, x2, ax0, ax1, ax2];
+                            let ys = [y0, y1, y2, ay0, ay1, ay2];
+                            let min_x = xs.iter().copied().fold(f32::MAX, f32::min);
+                            let max_x = xs.iter().copied().fold(f32::MIN, f32::max);
+                            let min_y = ys.iter().copied().fold(f32::MAX, f32::min);
+                            let max_y = ys.iter().copied().fold(f32::MIN, f32::max);
+                            let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
+                            let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
+                            let rect_area = (max_x - min_x) * (max_y - min_y);
+                            if rect_area > 0.1 && (area1 + area2 - rect_area * 2.0).abs() < rect_area * 0.02 + 2.0 {
+                                let rx0 = (min_x.max(0.0) as usize).max(sc_x0);
+                                let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
+                                let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
+                                let ry1 = ((max_y + 0.5).max(0.0) as usize).min(sc_y1);
+                                unsafe {
+                                    fill_solid_rect(root, depth, target, rx0, ry0, rx1, ry1, bb, gb, rb, ab, blend);
+                                }
+                                t += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    unsafe {
+                        rasterize_solid_tri(
+                            root, depth, target, sc_x0, sc_y0, sc_x1, sc_y1,
+                            x0, y0, x1, y1, x2, y2, bb, gb, rb, ab, blend,
+                        );
+                    }
+                }
+                t += 1;
             }
         }
         return;

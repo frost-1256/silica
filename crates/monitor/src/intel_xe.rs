@@ -132,6 +132,7 @@ const GGTT_HWCFG_BUF: u32 = 0x1015_0000;
 const GGTT_BCS_LRC: u32 = 0x1020_0000;  // 0x1020_0000=PPHWSP, 0x1020_1000=LRC reg state (16 KiB)
 const GGTT_BCS_RING: u32 = 0x1021_0000; // 4 KiB BCS0 command ring
 const GGTT_TEST_OUT: u32 = 0x1022_0000; // 4 KiB output page for MI_STORE_DATA_IMM test
+const GGTT_BCS_HWS: u32 = 0x1022_1000;  // Dedicated 4 KiB BCS0 Engine Hardware Status Page (never wiped on LRC reuse)
 
 // ---- Global State ----
 
@@ -435,6 +436,9 @@ const SRC: u64 = 2 << 30;
 const DST: u64 = 3 << 30;
 const ROOT: u64 = 0x200000;
 const SCRATCH: u64 = 0x140000;
+const BCS_HWS_DMA: u64 = 0x121000;
+const DUMMY_ZERO: u64 = 0x3e0000; // Read-only zeroed 4 KiB PPGTT scratch page (prevents sampler/BLT overfetch faults)
+const DUMMY_SINK: u64 = 0x3e1000; // Write-sink 4 KiB PPGTT scratch page (prevents RT/BLT overfetch faults)
 const RCS_LRC: u32 = 0x10240000;
 const RCS_RING: u32 = 0x10280000;
 #[path = "xe2_3d.rs"]
@@ -591,7 +595,8 @@ fn ensure_forcewake(bar: u64) {
 fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
     ensure_forcewake(bar);
     if first_init {
-        mmio_w32(bar, b + RING_HWS_PGA_OFF, lrc);
+        let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { lrc };
+        mmio_w32(bar, b + RING_HWS_PGA_OFF, hws);
         mmio_w32(bar, b + RING_MODE_OFF, 0x80008);
         let _ = mmio_r32(bar, b + RING_MODE_OFF);
     }
@@ -693,7 +698,10 @@ impl BcsEngine {
         // Xe2 (Lunar Lake, vm_max_level = 4) hardware walks 5-level PPGTT:
         // PML5 (+0x0000) -> PML4 (+0x1000) -> PDPT (+0x2000) -> PD (+0x3000..+0x6fff) -> PT (+0x7000..+0x86fff)
         let root = self.dma + ROOT;
+        let src_dummy = (self.dma + DUMMY_ZERO) | 1;
+        let dst_dummy = (self.dma + DUMMY_SINK) | 3;
         unsafe {
+            core::ptr::write_bytes((self.dma + DUMMY_ZERO) as *mut u8, 0, 8192);
             *(root as *mut u64) = (root + 0x1000) | 3; // PML5[0] -> PML4
             *((root + 0x1000) as *mut u64) = (root + 0x2000) | 3; // PML4[0] -> PDPT
             for i in 0..4u64 {
@@ -706,7 +714,14 @@ impl BcsEngine {
             for i in 0..8u64 {
                 *((self.pt(0) + 8 * i) as *mut u64) = (self.dma + SCRATCH + i * 4096) | 3;
             }
+            let src_pt = self.pt(SRC) as *mut u64;
+            let dst_pt = self.pt(DST) as *mut u64;
+            for idx in 0..(32 * 512) {
+                *src_pt.add(idx) = src_dummy;
+                *dst_pt.add(idx) = dst_dummy;
+            }
         }
+        clflush_range(self.dma + DUMMY_ZERO, 8192);
         clflush_range(root, 0x87000);
     }
 
@@ -901,7 +916,15 @@ impl BcsEngine {
 
     fn map(&self, window: u64, len: usize, mut page: impl FnMut(usize) -> Option<u64>) -> bool {
         let count = len.div_ceil(16384);
+        if count > 4096 {
+            return false;
+        }
         let pt = self.pt(window) as *mut u64;
+        let dummy = if window == SRC {
+            (self.dma + DUMMY_ZERO) | 1
+        } else {
+            (self.dma + DUMMY_SINK) | 3
+        };
         for i in 0..count {
             let Some(pa) = page(i) else { return false };
             if pa & 16383 != 0 || !crate::valid_guest_range(pa, 16384) {
@@ -915,7 +938,14 @@ impl BcsEngine {
                 }
             }
         }
-        clflush_range(pt as u64, count * 32);
+        // Pad up to 16 trailing 4 KiB PTEs (64 KiB) with safe dummy scratch so BLT prefetch never hits stale or not-present PTEs.
+        let pte_end = (count * 4 + 16).min(16384);
+        for k in (count * 4)..pte_end {
+            unsafe {
+                *pt.add(k) = dummy;
+            }
+        }
+        clflush_range(pt as u64, pte_end * 8);
         true
     }
 
@@ -1229,6 +1259,7 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     ggtt_map_range(bar, GGTT_BCS_LRC, dma + 0x100000, 0x10000);
     ggtt_map_range(bar, GGTT_BCS_RING, dma + 0x110000, 4096);
     ggtt_map_range(bar, GGTT_TEST_OUT, dma + 0x120000, 4096);
+    ggtt_map_range(bar, GGTT_BCS_HWS, dma + BCS_HWS_DMA, 4096);
     let done = e.submit(&[(0x20 << 23) | (1 << 22) | 2, GGTT_TEST_OUT, 0, 0xcafe130f]);
     clflush_range(dma + 0x120000, 64);
     let value = unsafe { core::ptr::read_volatile((dma + 0x120000) as *const u32) };

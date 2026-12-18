@@ -485,17 +485,28 @@ impl Stream {
     }
 }
 impl Rcs3dEngine {
+    #[inline]
+    fn scratch_pte(&self, is_rt: bool) -> u64 {
+        if is_rt {
+            (self.dma + DUMMY_SINK) | 3
+        } else {
+            (self.dma + DUMMY_ZERO) | 1
+        }
+    }
     fn setup(&self) {
         // Xe2 (Lunar Lake, vm_max_level = 4) hardware walks 5-level PPGTT:
         // PML5 (+0x0000) -> PML4 (+0x1000) -> PDPT (+0x2000) -> PD (+0x3000) -> PT (+0x4000)
         let root = self.dma + TABLE;
         unsafe {
+            core::ptr::write_bytes((self.dma + DUMMY_ZERO) as *mut u8, 0, 8192);
             core::ptr::write_bytes(root as *mut u8, 0, 0x5000);
             for i in 0..4 {
                 *((root + i * 4096) as *mut u64) = (root + (i + 1) * 4096) | 3
             }
-            for (addr, pt) in [(RCS_RT_VA, RT_PT), (RCS_TEX_VA, TEX_PT)] {
-                core::ptr::write_bytes((self.dma + pt) as *mut u8, 0, PT_BYTES);
+            for (is_rt, addr, pt) in [(true, RCS_RT_VA, RT_PT), (false, RCS_TEX_VA, TEX_PT)] {
+                let dummy = self.scratch_pte(is_rt);
+                let slice = core::slice::from_raw_parts_mut((self.dma + pt) as *mut u64, WINDOW / 4096);
+                slice.fill(dummy);
                 for i in 0..16 {
                     *((root + 0x3000 + ((addr as u64 >> 21) + i) * 8) as *mut u64) =
                         (self.dma + pt + i * 4096) | 3;
@@ -664,6 +675,7 @@ impl Rcs3dEngine {
         if !(1..=WINDOW).contains(&byte_len) {
             return false;
         }
+        let dummy = self.scratch_pte(is_rt);
         let pt_base = if is_rt { RT_PT } else { TEX_PT };
         let prev_used = if is_rt { &mut self.rt_pt_used } else { &mut self.tex_pt_used };
         let pt = unsafe {
@@ -680,7 +692,7 @@ impl Rcs3dEngine {
             let Some(pa) = valid_pa else {
                 let clear_ptes = (i * 4).max(*prev_used);
                 if clear_ptes > 0 {
-                    pt[..clear_ptes].fill(0);
+                    pt[..clear_ptes].fill(dummy);
                     clflush_range(self.dma + pt_base, clear_ptes.max(4) * 8);
                     *prev_used = 0;
                 }
@@ -693,7 +705,7 @@ impl Rcs3dEngine {
         }
         let old_ptes = *prev_used;
         if new_ptes < old_ptes {
-            pt[new_ptes..old_ptes].fill(0);
+            pt[new_ptes..old_ptes].fill(dummy);
         }
         let flush_ptes = new_ptes.max(old_ptes).max(4);
         *prev_used = new_ptes;
@@ -1002,10 +1014,10 @@ pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob) -> bool {
             input, constant, raw, fixed
         );
     }
-    // Clear scratch PPGTT mappings installed by boot probes before exposing RCS0 to guest draws.
-    for pt_off in [RT_PT, TEX_PT] {
+    // Replace boot-probe scratch mappings with safe dummy PPGTT PTEs so sampler/RT prefetch never hits Not-Present (0).
+    for (is_rt, pt_off) in [(true, RT_PT), (false, TEX_PT)] {
         let pt = unsafe { core::slice::from_raw_parts_mut((dma + pt_off) as *mut u64, 4) };
-        pt.fill(0);
+        pt.fill(e.scratch_pte(is_rt));
         clflush_range(dma + pt_off, 64);
     }
     e.rt_pt_used = 0;
@@ -1112,6 +1124,7 @@ mod tests {
                 (0x100000, 65536),
                 (0x110000, 4096),
                 (0x120000, 4096),
+                (BCS_HWS_DMA, 4096),
                 (SCRATCH, 32768),
                 (0x150000, 32768),
                 (0x180000, 0x40000),
@@ -1130,6 +1143,8 @@ mod tests {
                 (VB, 4096),
                 (RT, 16384),
                 (TEX, 16384),
+                (DUMMY_ZERO, 4096),
+                (DUMMY_SINK, 4096),
             ],
             0,
             0x400000,
@@ -1153,6 +1168,7 @@ mod tests {
                 (GGTT_BCS_LRC as u64, 65536),
                 (GGTT_BCS_RING as u64, 4096),
                 (GGTT_TEST_OUT as u64, 4096),
+                (GGTT_BCS_HWS as u64, 4096),
                 (RCS_LRC as u64, 0x40000),
                 (RCS_RING as u64, 4096),
                 (GGTT as u64, 0x82000),
