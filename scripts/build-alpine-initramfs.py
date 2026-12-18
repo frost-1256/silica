@@ -295,13 +295,12 @@ echo "<6>[init] banner done, launching bash on tty0" >/dev/kmsg
 SHELL_BIN=/bin/bash
 [ -x "$SHELL_BIN" ] || SHELL_BIN=/bin/sh
 
+chvt 1 2>/dev/null || true
 while true; do
-    TTY_DEV=/dev/tty1
-    [ -c "$TTY_DEV" ] || TTY_DEV=/dev/tty0
-    if [ -c "$TTY_DEV" ]; then
-        setsid "$SHELL_BIN" -l -i <"$TTY_DEV" >"$TTY_DEV" 2>&1 || "$SHELL_BIN" -l -i <"$TTY_DEV" >"$TTY_DEV" 2>&1
+    if [ -c /dev/tty1 ]; then
+        getty -n -l /bin/silica-shell 38400 tty1 linux 2>/dev/kmsg || /bin/sh -i </dev/tty1 >/dev/tty1 2>&1
     else
-        "$SHELL_BIN" -l -i
+        /bin/sh -i
     fi
     sleep 1
 done
@@ -359,6 +358,23 @@ def main() -> None:
         with open(init_path, "w") as f:
             f.write(INIT_SCRIPT)
         os.chmod(init_path, 0o755)
+
+        os.makedirs(os.path.join(tmp, "bin"), exist_ok=True)
+        shell_wrapper = os.path.join(tmp, "bin/silica-shell")
+        with open(shell_wrapper, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+                "export HOME=/root\n"
+                "export TERM=linux\n"
+                "export PS1='\\[\\e[1;36m\\]silica-arm64\\[\\e[0m\\]:\\[\\e[1;33m\\]\\w\\[\\e[0m\\]# '\n"
+                "cd /root 2>/dev/null || cd /\n"
+                "if [ -x /bin/bash ] && /bin/bash -c true 2>/dev/null; then\n"
+                "    exec /bin/bash --rcfile /root/.bashrc -i\n"
+                "fi\n"
+                "exec /bin/sh -i\n"
+            )
+        os.chmod(shell_wrapper, 0o755)
 
         print("Packing custom initramfs (gzip level 6)...")
         cpio_out = pack_cpio_newc(tmp)
