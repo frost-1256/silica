@@ -296,8 +296,13 @@ SHELL_BIN=/bin/bash
 [ -x "$SHELL_BIN" ] || SHELL_BIN=/bin/sh
 
 while true; do
-    exec </dev/tty0 >/dev/tty0 2>&1
-    setsid cttyhack "$SHELL_BIN" -i
+    TTY_DEV=/dev/tty1
+    [ -c "$TTY_DEV" ] || TTY_DEV=/dev/tty0
+    if [ -c "$TTY_DEV" ]; then
+        setsid "$SHELL_BIN" -l -i <"$TTY_DEV" >"$TTY_DEV" 2>&1 || "$SHELL_BIN" -l -i <"$TTY_DEV" >"$TTY_DEV" 2>&1
+    else
+        "$SHELL_BIN" -l -i
+    fi
     sleep 1
 done
 """
