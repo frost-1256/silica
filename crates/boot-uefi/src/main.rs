@@ -10,10 +10,14 @@
 //! 3. Allocates executable `EfiLoaderCode` for the Ring 0 JIT `BlockCache`.
 //! 4. Exits UEFI Boot Services (`ExitBootServices`) and hands off to `monitor::boot_macho_kernel`.
 
+#[allow(unsafe_op_in_unsafe_fn)]
+mod menu;
+
 use core::ffi::c_void;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use macho_adt::{Arm64BootArgs, BootConfig, apply_kernel_patches};
+use menu::{BootAction, SimpleTextInputProtocol, SimpleTextOutputProtocol};
 
 type EfiHandle = *mut c_void;
 type EfiStatus = usize;
@@ -98,24 +102,7 @@ struct EfiTableHeader {
     reserved: u32,
 }
 
-#[repr(C)]
-struct EfiInputKey {
-    scan_code: u16,
-    unicode_char: u16,
-}
-
-#[repr(C)]
-struct SimpleTextInputProtocol {
-    reset: extern "efiapi" fn(*mut Self, bool) -> EfiStatus,
-    read_key_stroke: extern "efiapi" fn(*mut Self, *mut EfiInputKey) -> EfiStatus,
-    wait_for_key: *const c_void,
-}
-
-#[repr(C)]
-struct SimpleTextOutputProtocol {
-    reset: extern "efiapi" fn(*mut Self, bool) -> EfiStatus,
-    output_string: extern "efiapi" fn(*mut Self, *const u16) -> EfiStatus,
-}
+// EfiInputKey / SimpleTextInputProtocol / SimpleTextOutputProtocol are defined in `mod menu`.
 
 #[repr(C)]
 struct LoadedImageProtocol {
@@ -804,44 +791,31 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         discover_gop(bs, &mut boot_args);
         discover_madt_apic_ids(system_table, &mut com);
 
-        // 1.5. 2-second boot shortcut:
-        //      - [L]: ARM64 Linux (`\EFI\Silica\linux\Image` + optional `\EFI\Silica\linux\initramfs`)
-        //      - [SPACE] or [G]: 3-Second Arc 130V GPU & TrackPoint Fast-Test
-        //      - [ENTER] / timeout: macOS boot
-        let mut gpu_fast_test = false;
-        let mut boot_linux = false;
-        if !con_in.is_null() {
-            uefi_print(
-                con_out,
-                "[Silica] [L]=ARM64 Linux | [SPACE]/[G]=GPU Fast-Test | [ENTER]=macOS (2s)...\n",
+        // 1.5. Interactive UEFI / BIOS Boot Manager & Setup Utility
+        let (action, settings) = menu::run_boot_menu(
+            con_in,
+            con_out,
+            (*bs).stall,
+            boot_args.video.v_width as u32,
+            boot_args.video.v_height as u32,
+        );
+        if action == BootAction::Reboot {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0xCF9u16,
+                in("al") 0x06u8,
+                options(nomem, nostack, preserves_flags)
             );
-            for _ in 0..40 {
-                let mut key = EfiInputKey {
-                    scan_code: 0,
-                    unicode_char: 0,
-                };
-                if ((*con_in).read_key_stroke)(con_in, &mut key) == EFI_SUCCESS {
-                    let ch = key.unicode_char;
-                    if ch == b'l' as u16 || ch == b'L' as u16 {
-                        boot_linux = true;
-                        uefi_print(con_out, "[Silica] Booting ARM64 Linux (\\EFI\\Silica\\linux\\Image)...\n");
-                        break;
-                    }
-                    if ch == b' ' as u16 || ch == b'g' as u16 || ch == b'G' as u16 {
-                        gpu_fast_test = true;
-                        uefi_print(con_out, "[Silica] Entering 3-Second GPU & Input Fast-Test!\n");
-                        break;
-                    }
-                    if ch == b'\r' as u16 || ch == b'\n' as u16 {
-                        break;
-                    }
-                }
-                let _ = ((*bs).stall)(50_000); // 50ms
+            loop {
+                core::arch::asm!("hlt", options(nomem, nostack));
             }
         }
+        let gpu_fast_test = action == BootAction::GpuFastTest;
+        let boot_linux = action == BootAction::Linux;
 
         if boot_linux {
-            // Allocate JIT CodeCache (128 MiB below 4 GiB) + Guest RAM (1 GiB, fallback 512 MiB)
+            uefi_print(con_out, "[Silica] Booting ARM64 Linux (\\EFI\\Silica\\linux\\Image)...\n");
+            // Allocate JIT CodeCache (128 MiB below 4 GiB)
             let mut cc_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
             let cc_pages: usize = 32768; // 128 MiB
             if ((*bs).allocate_pages)(
@@ -856,18 +830,39 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             }
             let cc_slice = core::slice::from_raw_parts_mut(cc_addr as *mut u8, cc_pages * 4096);
 
+            // Prefer RAM above 4 GiB (e.g. 0x1_0000_0000..0x2_0000_0000) so guest RAM never overlaps
+            // Silica's PCIe ECAM (0x4000_0000) or VirtIO BAR0 window (0x7800_0000..0x7900_0000).
+            let req_pages: usize = (settings.linux_ram_mb * 1024 * 1024) / 4096;
             let mut ram_addr: EfiPhysicalAddress = 0;
-            let mut ram_pages: usize = 262144; // 1 GiB
-            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
-                != EFI_SUCCESS
-            {
-                ram_pages = 131072; // 512 MiB fallback
-                if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
-                    != EFI_SUCCESS
+            let mut ram_pages: usize = req_pages;
+            let mut ram_ok = false;
+            for cand in [0x2_0000_0000u64, 0x1_8000_0000u64, 0x1_0000_0000u64, 0x8000_0000u64] {
+                let mut a = cand;
+                if ((*bs).allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, ram_pages, &mut a)
+                    == EFI_SUCCESS
                 {
-                    uefi_print(con_out, "[Silica] Failed to allocate Linux guest RAM\n");
-                    return EFI_INVALID_PARAMETER;
+                    ram_addr = a;
+                    ram_ok = true;
+                    break;
                 }
+            }
+            if !ram_ok {
+                if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                    == EFI_SUCCESS
+                {
+                    ram_ok = true;
+                } else {
+                    ram_pages = 131072; // 512 MiB fallback
+                    if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                        == EFI_SUCCESS
+                    {
+                        ram_ok = true;
+                    }
+                }
+            }
+            if !ram_ok {
+                uefi_print(con_out, "[Silica] Failed to allocate Linux guest RAM\n");
+                return EFI_INVALID_PARAMETER;
             }
             let ram_slice = core::slice::from_raw_parts_mut(ram_addr as *mut u8, ram_pages * 4096);
 
@@ -919,6 +914,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 }
             }
 
+            let mut cmdline_buf = [0u8; 256];
+            let cmdline = settings.format_linux_cmdline(&mut cmdline_buf);
+
             let mut map_key: usize = 0;
             let mut desc_size: usize = 0;
             let mut desc_version: u32 = 0;
@@ -939,6 +937,7 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                     monitor::boot_arm64_linux(
                         &img_buf[..img_len],
                         initrd_opt,
+                        cmdline,
                         &boot_args,
                         ram_slice,
                         cc_slice,

@@ -175,7 +175,7 @@ impl FdtBuilder {
     }
 
     pub fn prop_u32_array(&mut self, name: &str, vals: &[u32]) {
-        let mut tmp = [0u8; 64];
+        let mut tmp = [0u8; 256];
         let n = vals.len() * 4;
         if n > tmp.len() {
             self.overflow = true;
@@ -394,6 +394,34 @@ pub fn build_arm64_linux_dtb(dst: &mut [u8], cfg: &LinuxDtbConfig<'_>) -> Option
     b.prop_u32_array("interrupts", &[0, 1, 4]); // SPI 1 -> INTID 33
     b.prop_u32_array("clocks", &[PHANDLE_CLK, PHANDLE_CLK]);
     b.prop_str_list("clock-names", &["uartclk", "apb_pclk"]);
+    b.end_node();
+
+    // /pcie@40000000 (Generic PCIe ECAM exposing Silica's VirtIO-Blk/Net/Input devices)
+    b.begin_node("pcie@40000000");
+    b.prop_str("compatible", "pci-host-ecam-generic");
+    b.prop_str("device_type", "pci");
+    b.prop_u32("#address-cells", 3);
+    b.prop_u32("#size-cells", 2);
+    b.prop_u32("#interrupt-cells", 1);
+    b.prop_u32_array("bus-range", &[0, 0]);
+    b.prop_u64_array("reg", &[0x4000_0000, 0x0010_0000]);
+    // 32-bit non-prefetchable MMIO window at 0x7800_0000..0x7900_0000 (VirtIO BAR0s)
+    b.prop_u32_array(
+        "ranges",
+        &[0x0200_0000, 0, 0x7800_0000, 0, 0x7800_0000, 0, 0x0100_0000],
+    );
+    b.prop_u32_array("interrupt-map-mask", &[0xF800, 0, 0, 0x7]);
+    // Bus 0 dev 1..4 INTA -> GICv3 SPI 33..36 (INTID 65..68)
+    b.prop_u32_array(
+        "interrupt-map",
+        &[
+            0x0800, 0, 0, 1, PHANDLE_GIC, 0, 0, 0, 33, 4, // 00:01.0 virtio-blk  (INTID 65)
+            0x1000, 0, 0, 1, PHANDLE_GIC, 0, 0, 0, 34, 4, // 00:02.0 virtio-net  (INTID 66)
+            0x1800, 0, 0, 1, PHANDLE_GIC, 0, 0, 0, 35, 4, // 00:03.0 virtio-kbd  (INTID 67)
+            0x2000, 0, 0, 1, PHANDLE_GIC, 0, 0, 0, 36, 4, // 00:04.0 virtio-mouse(INTID 68)
+        ],
+    );
+    b.prop_empty("dma-coherent");
     b.end_node();
 
     b.end_node();

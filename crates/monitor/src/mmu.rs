@@ -1493,23 +1493,43 @@ pub fn handle_page_fault(
                 return PfResult::Fatal;
             };
             let reg_off = cr2 & 0xFFF;
+            static UART_IMSC: AtomicU32 = AtomicU32::new(0);
             if is_write {
-                if reg_off == 0x000 {
-                    // PL011 UARTDR: transmit character to COM1
-                    let ch = (*reg_slot & 0xFF) as u8;
-                    let com = SerialPort;
-                    if ch == b'\n' {
-                        com.write_byte(b'\r');
+                match reg_off {
+                    0x000 => {
+                        // PL011 UARTDR: transmit character to COM1
+                        let ch = (*reg_slot & 0xFF) as u8;
+                        let com = SerialPort;
+                        if ch == b'\n' {
+                            com.write_byte(b'\r');
+                        }
+                        com.write_byte(ch);
+                        if (UART_IMSC.load(Ordering::Relaxed) & 0x20) != 0 {
+                            crate::idt::schedule_delayed_irq(33, 16);
+                        }
                     }
-                    com.write_byte(ch);
+                    0x038 => {
+                        let v = (*reg_slot & 0x7FF) as u32;
+                        UART_IMSC.store(v, Ordering::Relaxed);
+                        if (v & 0x20) != 0 {
+                            crate::idt::schedule_delayed_irq(33, 16);
+                        }
+                    }
+                    _ => {}
                 }
             } else {
                 if state.uart_rx_buf.is_none() {
                     state.uart_rx_buf = SerialPort.try_read_byte();
                 }
+                let rx_ready = state.uart_rx_buf.is_some();
+                let ris = 0x20u32 | if rx_ready { 0x10 } else { 0 }; // TXRIS | RXRIS
+                let imsc = UART_IMSC.load(Ordering::Relaxed);
                 let raw = match reg_off {
                     0x000 => state.uart_rx_buf.take().unwrap_or(0) as u64, // UARTDR: received byte from COM1
-                    0x018 => if state.uart_rx_buf.is_some() { 0x80 } else { 0x90 }, // UARTFR: TXFE=1, RXFE=(empty)
+                    0x018 => if rx_ready { 0x80 } else { 0x90 }, // UARTFR: TXFE=1, RXFE=(empty)
+                    0x038 => imsc as u64,                        // UARTIMSC
+                    0x03C => ris as u64,                         // UARTRIS
+                    0x040 => (ris & imsc) as u64,                // UARTMIS
                     0xFE0 => 0x11, // UARTPeriphID0
                     0xFE4 => 0x10, // UARTPeriphID1
                     0xFE8 => 0x14, // UARTPeriphID2

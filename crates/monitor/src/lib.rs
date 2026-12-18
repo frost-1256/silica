@@ -528,6 +528,7 @@ pub fn boot_macho_kernel(
 pub fn boot_arm64_linux(
     image_bytes: &[u8],
     initrd_bytes: Option<&[u8]>,
+    cmdline: &str,
     boot_args: &Arm64BootArgs,
     kernel_load_arena: &mut [u8],
     code_cache: &mut [u8],
@@ -550,6 +551,7 @@ pub fn boot_arm64_linux(
     cpuid::enable_host_simd();
     let host_isa = dbt_arm64e::host_isa::detect_and_init();
     smp::init_bsp();
+    let _ = e1000::init();
     virtio_input::init();
 
     let _ = writeln!(com, "\n========================================");
@@ -631,7 +633,7 @@ pub fn boot_arm64_linux(
         ram_size,
         initrd_start,
         initrd_end,
-        bootargs: "console=tty0 console=ttyAMA0 earlycon=pl011,0x09000000 kpti=off rdinit=/init",
+        bootargs: cmdline,
         fb_base: boot_args.video.v_base_addr,
         fb_width: boot_args.video.v_width as u32,
         fb_height: boot_args.video.v_height as u32,
