@@ -34,6 +34,7 @@ pub const HANDLE_ESP: u64 = 0x0000_0000_5349_0002;
 pub const HANDLE_GOP: u64 = 0x0000_0000_5349_0003;
 pub const HANDLE_CON_OUT: u64 = 0x0000_0000_5349_0004;
 pub const HANDLE_CON_IN: u64 = 0x0000_0000_5349_0005;
+pub const HANDLE_DISK: u64 = 0x0000_0000_5349_0006;
 
 // UEFI GUIDs (little-endian raw 16 bytes)
 const GUID_ACPI_20: [u8; 16] = [
@@ -44,6 +45,12 @@ const GUID_LOADED_IMAGE: [u8; 16] = [
 ];
 const GUID_SIMPLE_FS: [u8; 16] = [
     0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+const GUID_BLOCK_IO: [u8; 16] = [
+    0x21, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+const GUID_DISK_IO: [u8; 16] = [
+    0x71, 0x51, 0x34, 0xCE, 0x0B, 0xBA, 0xD2, 0x11, 0x8E, 0x4F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
 ];
 const GUID_GOP: [u8; 16] = [
     0xDE, 0xA9, 0x42, 0x90, 0xDC, 0x23, 0x38, 0x4A, 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A,
@@ -121,6 +128,13 @@ const SVC_FILE_GET_POS: u16 = 60;
 const SVC_FILE_SET_POS: u16 = 61;
 const SVC_FILE_GET_INFO: u16 = 62;
 const SVC_FILE_FLUSH: u16 = 63;
+// BlockIo & DiskIo
+const SVC_BLOCK_IO_RESET: u16 = 64;
+const SVC_BLOCK_IO_READ: u16 = 65;
+const SVC_BLOCK_IO_WRITE: u16 = 66;
+const SVC_BLOCK_IO_FLUSH: u16 = 67;
+const SVC_DISK_IO_READ: u16 = 68;
+const SVC_DISK_IO_WRITE: u16 = 69;
 
 #[derive(Clone, Copy)]
 pub struct VirtualFile {
@@ -159,7 +173,19 @@ pub struct UefiShimState {
     pub con_out_addr: u64,
     pub con_in_addr: u64,
     pub esp_devpath_addr: u64,
+    pub disk_devpath_addr: u64,
     pub img_devpath_addr: u64,
+    pub disk_block_io_addr: u64,
+    pub part_block_io_addr: u64,
+    pub disk_io_addr: u64,
+    pub part_disk_io_addr: u64,
+    // Backing GPT+FAT32 disk image in guest RAM
+    pub disk_ptr: u64,
+    pub disk_len: usize,
+    pub part_start_lba: u64,
+    pub part_blocks: u64,
+    pub part_guid: [u8; 16],
+    pub block_reads: u64,
     // Guest RAM allocator for AllocatePages / AllocatePool
     pub ram_base: u64,
     pub ram_end: u64,
@@ -199,7 +225,18 @@ impl UefiShimState {
             con_out_addr: 0,
             con_in_addr: 0,
             esp_devpath_addr: 0,
+            disk_devpath_addr: 0,
             img_devpath_addr: 0,
+            disk_block_io_addr: 0,
+            part_block_io_addr: 0,
+            disk_io_addr: 0,
+            part_disk_io_addr: 0,
+            disk_ptr: 0,
+            disk_len: 0,
+            part_start_lba: 2048,
+            part_blocks: 16384,
+            part_guid: [0x01, 0x00, 0x53, 0x49, 0x4C, 0x49, 0x43, 0x41, 0x01, 0x00, 0x00, 0x00, 0x57, 0x4F, 0x41, 0x31],
+            block_reads: 0,
             ram_base: 0,
             ram_end: 0,
             alloc_next_page: 0,
@@ -276,6 +313,39 @@ pub fn reset_files() {
         let s = &mut *core::ptr::addr_of_mut!(SHIM);
         s.files = [None; 16];
         s.num_files = 0;
+        s.disk_ptr = 0;
+        s.disk_len = 0;
+    }
+}
+
+/// Attach a GPT+FAT32 raw disk image in guest RAM to `HANDLE_DISK` and `HANDLE_ESP`.
+/// Automatically parses GPT partition entry 0 if a valid `"EFI PART"` header exists at LBA 1.
+pub fn set_disk_image(ptr: u64, len: usize) {
+    unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(SHIM);
+        s.disk_ptr = ptr;
+        s.disk_len = len;
+        let total_lbas = (len as u64) / 512;
+        s.part_start_lba = 0;
+        s.part_blocks = total_lbas.max(1);
+        // Check GPT header at LBA 1 (offset 512)
+        if len >= 2048 {
+            let hdr = core::slice::from_raw_parts((ptr + 512) as *const u8, 92);
+            if &hdr[0..8] == b"EFI PART" {
+                let part_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+                let entry_off = (part_lba as usize).saturating_mul(512);
+                if entry_off + 128 <= len {
+                    let ent = core::slice::from_raw_parts((ptr + entry_off as u64) as *const u8, 128);
+                    let first_lba = u64::from_le_bytes(ent[32..40].try_into().unwrap());
+                    let last_lba = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+                    if first_lba > 0 && last_lba >= first_lba && (last_lba + 1) <= total_lbas {
+                        s.part_start_lba = first_lba;
+                        s.part_blocks = last_lba - first_lba + 1;
+                        s.part_guid.copy_from_slice(&ent[16..32]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -297,9 +367,19 @@ pub unsafe fn init(
     let s = unsafe { &mut *core::ptr::addr_of_mut!(SHIM) };
     let saved_files = s.files;
     let saved_num = s.num_files;
+    let saved_disk_ptr = s.disk_ptr;
+    let saved_disk_len = s.disk_len;
+    let saved_part_start = s.part_start_lba;
+    let saved_part_blocks = s.part_blocks;
+    let saved_part_guid = s.part_guid;
     *s = UefiShimState::new();
     s.files = saved_files;
     s.num_files = saved_num;
+    s.disk_ptr = saved_disk_ptr;
+    s.disk_len = saved_disk_len;
+    s.part_start_lba = saved_part_start;
+    s.part_blocks = saved_part_blocks;
+    s.part_guid = saved_part_guid;
     s.active = true;
     s.fw_base = fw_base;
     s.ram_base = ram_base;
@@ -342,25 +422,46 @@ pub unsafe fn init(
         unsafe { wr16(vendor_addr + (i as u64) * 2, c as u16) };
     }
 
-    // Minimal GOP DevicePath: End-of-Hardware (0x7F, 0xFF, 4, 0)
-    // ESP DevicePath: HardDrive Media Device Path (Type=4, SubType=1, Len=42) + End(4)
-    let esp_dp = alloc_fw(64);
+    // Disk DevicePath: ACPI(PNP0A03, 0) [12B] + PCI(0, 1) [6B] + End [4B]
+    let disk_dp = alloc_fw(32);
     unsafe {
-        wr8(esp_dp, 0x04); // Media Device Path
-        wr8(esp_dp + 1, 0x01); // Hard Drive
-        wr16(esp_dp + 2, 42); // Length = 42 bytes
-        wr32(esp_dp + 4, 1); // PartitionNumber = 1
-        wr64(esp_dp + 8, 2048); // PartitionStart (LBA)
-        wr64(esp_dp + 16, 0x0010_0000); // PartitionSize (512 MiB)
-        // Signature (16 bytes at +24): GPT GUID
-        wr64(esp_dp + 24, 0x4143_494C_4953_0001);
-        wr64(esp_dp + 32, 0x3141_4F57_0000_0001);
-        wr8(esp_dp + 40, 0x02); // MBRType = GPT (0x02)
-        wr8(esp_dp + 41, 0x02); // SignatureType = GUID (0x02)
-        // End of Hardware Device Path at +42
-        wr8(esp_dp + 42, 0x7F);
-        wr8(esp_dp + 43, 0xFF);
-        wr16(esp_dp + 44, 4);
+        // ACPI HID PNP0A03 = 0x0A0341D0
+        wr8(disk_dp, 0x02);
+        wr8(disk_dp + 1, 0x01);
+        wr16(disk_dp + 2, 12);
+        wr32(disk_dp + 4, 0x0A03_41D0);
+        wr32(disk_dp + 8, 0);
+        // PCI(Function=0, Device=1)
+        wr8(disk_dp + 12, 0x01);
+        wr8(disk_dp + 13, 0x01);
+        wr16(disk_dp + 14, 6);
+        wr8(disk_dp + 16, 0);
+        wr8(disk_dp + 17, 1);
+        // End
+        wr8(disk_dp + 18, 0x7F);
+        wr8(disk_dp + 19, 0xFF);
+        wr16(disk_dp + 20, 4);
+    }
+    s.disk_devpath_addr = disk_dp;
+
+    // ESP DevicePath: ACPI(PNP0A03, 0) [12B] + PCI(0, 1) [6B] + HD(1, GPT, ...) [42B] + End [4B]
+    let esp_dp = alloc_fw(80);
+    unsafe {
+        copy_nonoverlapping(disk_dp as *const u8, esp_dp as *mut u8, 18);
+        let hd = esp_dp + 18;
+        wr8(hd, 0x04); // Media Device Path
+        wr8(hd + 1, 0x01); // Hard Drive
+        wr16(hd + 2, 42); // Length = 42 bytes
+        wr32(hd + 4, 1); // PartitionNumber = 1
+        wr64(hd + 8, s.part_start_lba);
+        wr64(hd + 16, s.part_blocks);
+        copy_nonoverlapping(s.part_guid.as_ptr(), (hd + 24) as *mut u8, 16);
+        wr8(hd + 40, 0x02); // MBRType = GPT
+        wr8(hd + 41, 0x02); // SignatureType = GUID
+        // End of Hardware Device Path at +60
+        wr8(hd + 42, 0x7F);
+        wr8(hd + 43, 0xFF);
+        wr16(hd + 44, 4);
     }
     s.esp_devpath_addr = esp_dp;
 
@@ -451,6 +552,68 @@ pub unsafe fn init(
         wr64(sfs + 8, stub_addr(fw_base, SVC_SFS_OPEN_VOLUME));
     }
     s.sfs_addr = sfs;
+
+    // 5b. EFI_BLOCK_IO_PROTOCOL + EFI_BLOCK_IO_MEDIA (whole disk + partition 1) & EFI_DISK_IO_PROTOCOL
+    let total_disk_lbas = ((s.disk_len as u64) / 512).max(s.part_start_lba + s.part_blocks);
+    let disk_media = alloc_fw(32);
+    unsafe {
+        wr32(disk_media, 1); // MediaId = 1
+        wr8(disk_media + 4, 0); // RemovableMedia = false
+        wr8(disk_media + 5, 1); // MediaPresent = true
+        wr8(disk_media + 6, 0); // LogicalPartition = false (whole disk)
+        wr8(disk_media + 7, 1); // ReadOnly = true
+        wr32(disk_media + 12, 512); // BlockSize
+        wr32(disk_media + 16, 1); // IoAlign
+        wr64(disk_media + 24, total_disk_lbas.saturating_sub(1)); // LastBlock
+    }
+    let disk_bio = alloc_fw(48);
+    unsafe {
+        wr64(disk_bio, 0x0001_0000); // EFI_BLOCK_IO_PROTOCOL_REVISION
+        wr64(disk_bio + 8, disk_media);
+        wr64(disk_bio + 16, stub_addr(fw_base, SVC_BLOCK_IO_RESET));
+        wr64(disk_bio + 24, stub_addr(fw_base, SVC_BLOCK_IO_READ));
+        wr64(disk_bio + 32, stub_addr(fw_base, SVC_BLOCK_IO_WRITE));
+        wr64(disk_bio + 40, stub_addr(fw_base, SVC_BLOCK_IO_FLUSH));
+    }
+    s.disk_block_io_addr = disk_bio;
+
+    let part_media = alloc_fw(32);
+    unsafe {
+        wr32(part_media, 1); // MediaId = 1
+        wr8(part_media + 4, 0); // RemovableMedia = false
+        wr8(part_media + 5, 1); // MediaPresent = true
+        wr8(part_media + 6, 1); // LogicalPartition = true
+        wr8(part_media + 7, 1); // ReadOnly = true
+        wr32(part_media + 12, 512); // BlockSize
+        wr32(part_media + 16, 1); // IoAlign
+        wr64(part_media + 24, s.part_blocks.saturating_sub(1)); // LastBlock
+    }
+    let part_bio = alloc_fw(48);
+    unsafe {
+        wr64(part_bio, 0x0001_0000);
+        wr64(part_bio + 8, part_media);
+        wr64(part_bio + 16, stub_addr(fw_base, SVC_BLOCK_IO_RESET));
+        wr64(part_bio + 24, stub_addr(fw_base, SVC_BLOCK_IO_READ));
+        wr64(part_bio + 32, stub_addr(fw_base, SVC_BLOCK_IO_WRITE));
+        wr64(part_bio + 40, stub_addr(fw_base, SVC_BLOCK_IO_FLUSH));
+    }
+    s.part_block_io_addr = part_bio;
+
+    let disk_dio = alloc_fw(24);
+    unsafe {
+        wr64(disk_dio, 0x0001_0000);
+        wr64(disk_dio + 8, stub_addr(fw_base, SVC_DISK_IO_READ));
+        wr64(disk_dio + 16, stub_addr(fw_base, SVC_DISK_IO_WRITE));
+    }
+    s.disk_io_addr = disk_dio;
+
+    let part_dio = alloc_fw(24);
+    unsafe {
+        wr64(part_dio, 0x0001_0000);
+        wr64(part_dio + 8, stub_addr(fw_base, SVC_DISK_IO_READ));
+        wr64(part_dio + 16, stub_addr(fw_base, SVC_DISK_IO_WRITE));
+    }
+    s.part_disk_io_addr = part_dio;
 
     // 6. EFI_BOOT_SERVICES (376 bytes = 24 hdr + 44 fn ptrs)
     let bs = alloc_fw(384);
@@ -641,10 +804,29 @@ fn find_protocol(s: &UefiShimState, handle: u64, guid: &[u8; 16]) -> Option<u64>
     if guid == &GUID_SIMPLE_FS && handle == HANDLE_ESP {
         return Some(s.sfs_addr);
     }
+    if guid == &GUID_BLOCK_IO {
+        if handle == HANDLE_DISK {
+            return Some(s.disk_block_io_addr);
+        }
+        if handle == HANDLE_ESP {
+            return Some(s.part_block_io_addr);
+        }
+    }
+    if guid == &GUID_DISK_IO {
+        if handle == HANDLE_DISK {
+            return Some(s.disk_io_addr);
+        }
+        if handle == HANDLE_ESP {
+            return Some(s.part_disk_io_addr);
+        }
+    }
     if guid == &GUID_GOP && handle == HANDLE_GOP {
         return Some(s.gop_addr);
     }
     if guid == &GUID_DEVICE_PATH {
+        if handle == HANDLE_DISK {
+            return Some(s.disk_devpath_addr);
+        }
         if handle == HANDLE_ESP || handle == HANDLE_GOP {
             return Some(s.esp_devpath_addr);
         }
@@ -653,6 +835,38 @@ fn find_protocol(s: &UefiShimState, handle: u64, guid: &[u8; 16]) -> Option<u64>
         }
     }
     None
+}
+
+fn matching_handles(guid: Option<&[u8; 16]>, out: &mut [u64; 6]) -> usize {
+    match guid {
+        None => {
+            out[0] = HANDLE_DISK;
+            out[1] = HANDLE_ESP;
+            out[2] = HANDLE_GOP;
+            out[3] = HANDLE_IMAGE;
+            4
+        }
+        Some(g) if g == &GUID_SIMPLE_FS => {
+            out[0] = HANDLE_ESP;
+            1
+        }
+        Some(g) if g == &GUID_GOP => {
+            out[0] = HANDLE_GOP;
+            1
+        }
+        Some(g) if g == &GUID_BLOCK_IO || g == &GUID_DISK_IO => {
+            out[0] = HANDLE_DISK;
+            out[1] = HANDLE_ESP;
+            2
+        }
+        Some(g) if g == &GUID_DEVICE_PATH => {
+            out[0] = HANDLE_DISK;
+            out[1] = HANDLE_ESP;
+            out[2] = HANDLE_GOP;
+            3
+        }
+        _ => 0,
+    }
 }
 
 fn alloc_pool_mem(s: &mut UefiShimState, size: usize) -> Option<u64> {
@@ -838,6 +1052,10 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                         Some(s.gop_addr)
                     } else if g == GUID_SIMPLE_FS {
                         Some(s.sfs_addr)
+                    } else if g == GUID_BLOCK_IO {
+                        Some(s.part_block_io_addr)
+                    } else if g == GUID_DISK_IO {
+                        Some(s.part_disk_io_addr)
                     } else {
                         None
                     };
@@ -855,32 +1073,27 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
             }
             SVC_BS_LOCATE_HANDLE_BUF => {
                 // LocateHandleBuffer(SearchType, *Protocol, SearchKey, *mut NoHandles, *mut *mut Buffer)
+                let search_type = cpu.x[0];
                 let guid_ptr = cpu.x[1];
                 let count_ptr = cpu.x[3];
                 let buf_ptr_out = cpu.x[4];
-                if let Some(g) = read_guid(guid_ptr) {
-                    let h = if g == GUID_SIMPLE_FS {
-                        Some(HANDLE_ESP)
-                    } else if g == GUID_GOP {
-                        Some(HANDLE_GOP)
-                    } else {
-                        None
-                    };
-                    if let Some(handle) = h {
-                        if let Some(arr) = alloc_pool_mem(s, 8) {
-                            wr64(arr, handle);
-                            if count_ptr != 0 {
-                                wr64(count_ptr, 1);
-                            }
-                            if buf_ptr_out != 0 {
-                                wr64(buf_ptr_out, arr);
-                            }
-                            EFI_SUCCESS
-                        } else {
-                            EFI_OUT_OF_RESOURCES
+                let g = if search_type == 0 { None } else { read_guid(guid_ptr) };
+                let mut handles = [0u64; 6];
+                let n = matching_handles(g.as_ref(), &mut handles);
+                if n > 0 {
+                    if let Some(arr) = alloc_pool_mem(s, n * 8) {
+                        for i in 0..n {
+                            wr64(arr + (i as u64) * 8, handles[i]);
                         }
+                        if count_ptr != 0 {
+                            wr64(count_ptr, n as u64);
+                        }
+                        if buf_ptr_out != 0 {
+                            wr64(buf_ptr_out, arr);
+                        }
+                        EFI_SUCCESS
                     } else {
-                        EFI_NOT_FOUND
+                        EFI_OUT_OF_RESOURCES
                     }
                 } else {
                     EFI_NOT_FOUND
@@ -888,32 +1101,28 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
             }
             SVC_BS_LOCATE_HANDLE => {
                 // LocateHandle(SearchType, *Protocol, SearchKey, *mut BufferSize, *mut Buffer)
+                let search_type = cpu.x[0];
                 let guid_ptr = cpu.x[1];
                 let sz_ptr = cpu.x[3];
                 let buf_ptr = cpu.x[4];
-                if let Some(g) = read_guid(guid_ptr) {
-                    let h = if g == GUID_SIMPLE_FS {
-                        Some(HANDLE_ESP)
-                    } else if g == GUID_GOP {
-                        Some(HANDLE_GOP)
+                let g = if search_type == 0 { None } else { read_guid(guid_ptr) };
+                let mut handles = [0u64; 6];
+                let n = matching_handles(g.as_ref(), &mut handles);
+                if n > 0 {
+                    if sz_ptr == 0 {
+                        EFI_INVALID_PARAMETER
                     } else {
-                        None
-                    };
-                    if let Some(handle) = h {
-                        if sz_ptr == 0 {
-                            EFI_INVALID_PARAMETER
+                        let need = (n as u64) * 8;
+                        let cap = read_unaligned(sz_ptr as *const u64);
+                        wr64(sz_ptr, need);
+                        if cap < need || buf_ptr == 0 {
+                            EFI_BUFFER_TOO_SMALL
                         } else {
-                            let cap = read_unaligned(sz_ptr as *const u64);
-                            wr64(sz_ptr, 8);
-                            if cap < 8 || buf_ptr == 0 {
-                                EFI_BUFFER_TOO_SMALL
-                            } else {
-                                wr64(buf_ptr, handle);
-                                EFI_SUCCESS
+                            for i in 0..n {
+                                wr64(buf_ptr + (i as u64) * 8, handles[i]);
                             }
+                            EFI_SUCCESS
                         }
-                    } else {
-                        EFI_NOT_FOUND
                     }
                 } else {
                     EFI_NOT_FOUND
@@ -1192,6 +1401,55 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 }
             }
             SVC_FILE_FLUSH => EFI_SUCCESS,
+            // EFI_BLOCK_IO_PROTOCOL
+            SVC_BLOCK_IO_RESET | SVC_BLOCK_IO_FLUSH => EFI_SUCCESS,
+            SVC_BLOCK_IO_WRITE | SVC_DISK_IO_WRITE => EFI_UNSUPPORTED,
+            SVC_BLOCK_IO_READ => {
+                // ReadBlocks(This, MediaId, LBA, BufferSize, Buffer)
+                let this = cpu.x[0];
+                let lba = cpu.x[2];
+                let len = cpu.x[3] as usize;
+                let dst = cpu.x[4];
+                let is_part = this == s.part_block_io_addr;
+                let abs_lba = if is_part { lba.saturating_add(s.part_start_lba) } else { lba };
+                let byte_off = (abs_lba as usize).saturating_mul(512);
+                s.block_reads += 1;
+                if s.block_reads <= 12 {
+                    let _ = writeln!(
+                        com,
+                        "[uefi-arm64] BlockIo::ReadBlocks(part={}, lba={}, len={})",
+                        u8::from(is_part), lba, len
+                    );
+                }
+                if dst == 0 {
+                    EFI_INVALID_PARAMETER
+                } else if s.disk_ptr != 0 && byte_off.saturating_add(len) <= s.disk_len {
+                    copy_nonoverlapping((s.disk_ptr + byte_off as u64) as *const u8, dst as *mut u8, len);
+                    EFI_SUCCESS
+                } else {
+                    write_bytes(dst as *mut u8, 0, len);
+                    EFI_SUCCESS
+                }
+            }
+            SVC_DISK_IO_READ => {
+                // ReadDisk(This, MediaId, Offset, BufferSize, Buffer)
+                let this = cpu.x[0];
+                let off = cpu.x[2] as usize;
+                let len = cpu.x[3] as usize;
+                let dst = cpu.x[4];
+                let is_part = this == s.part_disk_io_addr;
+                let base_off = if is_part { (s.part_start_lba as usize).saturating_mul(512) } else { 0 };
+                let abs_off = base_off.saturating_add(off);
+                if dst == 0 {
+                    EFI_INVALID_PARAMETER
+                } else if s.disk_ptr != 0 && abs_off.saturating_add(len) <= s.disk_len {
+                    copy_nonoverlapping((s.disk_ptr + abs_off as u64) as *const u8, dst as *mut u8, len);
+                    EFI_SUCCESS
+                } else {
+                    write_bytes(dst as *mut u8, 0, len);
+                    EFI_SUCCESS
+                }
+            }
             _ => {
                 if s.call_count <= 40 {
                     let _ = writeln!(com, "[uefi-arm64] Unsupported UEFI call svc={} x0={:#x} x1={:#x}", svc, cpu.x[0], cpu.x[1]);

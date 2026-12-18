@@ -1228,6 +1228,20 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 }
             }
 
+            // Load optional GPT+FAT32 WoA boot disk image (\EFI\Silica\woa\woa.img, up to 32 MiB)
+            let mut disk_opt: Option<&[u8]> = None;
+            let mut dimg_addr: EfiPhysicalAddress = 0;
+            let dimg_pages: usize = 8192; // 32 MiB
+            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, dimg_pages, &mut dimg_addr)
+                == EFI_SUCCESS
+            {
+                let dimg_buf = core::slice::from_raw_parts_mut(dimg_addr as *mut u8, dimg_pages * 4096);
+                if let Some(dlen) = load_esp_file(bs, image_handle, "woa\\woa.img", dimg_buf) {
+                    disk_opt = Some(&dimg_buf[..dlen]);
+                    uefi_print(con_out, "[Silica] Loaded \\EFI\\Silica\\woa\\woa.img\n");
+                }
+            }
+
             let mut map_key: usize = 0;
             let mut desc_size: usize = 0;
             let mut desc_version: u32 = 0;
@@ -1248,6 +1262,7 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                     monitor::boot_arm64_woa(
                         &efi_buf[..efi_len],
                         &extra_files[..n_extra],
+                        disk_opt,
                         &boot_args,
                         ram_slice,
                         cc_slice,

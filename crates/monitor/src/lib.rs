@@ -706,6 +706,7 @@ pub fn boot_arm64_linux(
 pub fn boot_arm64_woa(
     efi_bytes: &[u8],
     extra_files: &[(&'static str, &[u8])],
+    disk_image: Option<&[u8]>,
     boot_args: &Arm64BootArgs,
     kernel_load_arena: &mut [u8],
     code_cache: &mut [u8],
@@ -792,6 +793,15 @@ pub fn boot_arm64_woa(
             let phys = arena_base + file_cursor as u64;
             uefi_arm64::register_file(path, phys, bytes.len());
             file_cursor += bytes.len();
+        }
+    }
+    if let Some(dimg) = disk_image {
+        file_cursor = (file_cursor + 0xFFF) & !0xFFF;
+        if file_cursor + dimg.len() <= kernel_load_arena.len() {
+            kernel_load_arena[file_cursor..file_cursor + dimg.len()].copy_from_slice(dimg);
+            let phys = arena_base + file_cursor as u64;
+            uefi_arm64::set_disk_image(phys, dimg.len());
+            file_cursor += dimg.len();
         }
     }
     let alloc_start = (arena_base + file_cursor as u64 + 0xFFFFF) & !0xFFFFF;
