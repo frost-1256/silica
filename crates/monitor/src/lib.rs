@@ -668,11 +668,11 @@ fn draw_fatal_hud(tag: &str, pc: u64, arg: u64) {
                 last_hud_tsc = now_tsc;
                 draw_live_hud(el0_eret_count, cpu.pc);
             }
-            // Poll i8042 PS/2 at ~1000 Hz in GUI mode (~250 Hz during boot) for low-latency TrackPoint input
-            let ps2_interval = if fb::is_gui_active() {
-                (hz / 1000).max(1_000_000)
+            // Poll i8042 PS/2 at ~500 Hz once desktop windows appear (~200 Hz during boot)
+            let ps2_interval = if pv_gpu::gui_windows_seen() {
+                (hz / 500).max(2_000_000)
             } else {
-                (hz / 250).max(4_000_000)
+                (hz / 200).max(5_000_000)
             };
             if now_tsc.wrapping_sub(last_ps2_tsc) >= ps2_interval {
                 last_ps2_tsc = now_tsc;

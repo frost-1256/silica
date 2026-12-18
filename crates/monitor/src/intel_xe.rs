@@ -81,6 +81,7 @@ const RING_HWS_PGA_OFF: u32 = 0x80;
 const RING_EXECLIST_STATUS_LO: u32 = 0x234;
 const RING_CTX_CTRL_OFF: u32 = 0x244;
 const RING_MODE_OFF: u32 = 0x29C;
+const RING_CONTEXT_STATUS_PTR_OFF: u32 = 0x3A0;
 const RING_EL_SQ_LO_OFF: u32 = 0x510;
 const RING_EL_SQ_HI_OFF: u32 = 0x514;
 const RING_EL_CTRL_OFF: u32 = 0x550;
@@ -598,8 +599,22 @@ fn ensure_forcewake(bar: u64) {
     }
 }
 
+fn drain_csb(bar: u64, b: u32) {
+    let ptr = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+    let wr = ptr & 0xF;
+    let rd = (ptr >> 8) & 0xF;
+    if rd != wr {
+        // Masked write: bits [27:24] = 0xF enable writing bits [11:8] (GEN11+/Xe2 CSB Read Pointer).
+        // Without advancing CSB_READ_PTR, the 12-entry hardware CSB FIFO fills after 8 execlist
+        // submits and stalls ELSQ indefinitely (`RING_HEAD` frozen, `ELST=0x40003018`).
+        mmio_w32(bar, b + RING_CONTEXT_STATUS_PTR_OFF, 0x0F00_0000 | (wr << 8));
+        let _ = mmio_r32(bar, b + RING_CONTEXT_STATUS_PTR_OFF);
+    }
+}
+
 fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
     ensure_forcewake(bar);
+    drain_csb(bar, b);
     if first_init {
         let hws = if b == REG_BCS0_BASE { GGTT_BCS_HWS } else { GGTT_RCS_HWS };
         mmio_w32(bar, b + RING_HWS_PGA_OFF, hws);
@@ -1067,6 +1082,7 @@ impl BcsEngine {
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
                 && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
+                drain_csb(self.bar, REG_BCS0_BASE);
                 self.tail = tail % 4096;
                 return true;
             }

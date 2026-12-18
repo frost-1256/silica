@@ -619,6 +619,7 @@ impl Rcs3dEngine {
             if unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } == self.seq
                 && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
+                drain_csb(self.bar, REG_RCS0_BASE);
                 self.tail = tail % 4096;
 
                 return true;

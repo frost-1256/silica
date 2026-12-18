@@ -77,13 +77,18 @@ static mut STATE: PvGpuState = PvGpuState {
 #[inline]
 fn vsync_interval(st: &PvGpuState) -> u64 {
     let hz = crate::cpuid::tsc_hz();
-    if st.gui_windows_seen || st.last_swap_nz >= 1000 || st.swap_count >= 12 {
-        // True 60.0 FPS VSync interval (~16.67 ms) calibrated to host TSC
+    if st.gui_windows_seen {
+        // True 60.0 FPS VSync interval (~16.67 ms) once desktop windows have actually appeared!
         (hz / 60).max(5_000_000)
     } else {
-        // ~15 Hz during initial boot cursor bringup so CPU focuses on launching GUI daemons
-        (hz / 15).max(20_000_000)
+        // Keep ~5 Hz while only the boot beachball spins so launchd / hidd / apps aren't starved on 1 vCPU
+        (hz / 5).max(100_000_000)
     }
+}
+
+#[inline]
+pub fn gui_windows_seen() -> bool {
+    unsafe { (*core::ptr::addr_of!(STATE)).gui_windows_seen }
 }
 
 #[inline]
