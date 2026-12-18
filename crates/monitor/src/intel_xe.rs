@@ -1833,6 +1833,14 @@ pub fn init_ex(run_bcs_test: bool) -> bool {
         css.rsa_offset
     );
 
+    // Fast-Test experiment: test direct Execlist BCS0/RCS0 BEFORE booting GuC to determine
+    // whether GuC v70 ukernel interferes with direct Execlist submission on Xe2 (E=40003018).
+    if run_bcs_test && pat_ok && dma_size >= 0x400000 && dma_phys & 4095 == 0 && dma_phys <= (1u64 << 48) - 0x400000 {
+        let _ = writeln!(com, "[intel-xe]   Fast-Test: skipping GuC boot to test pure Execlist mode");
+        test_bcs0_execlist(bar0, dma_phys, true);
+        return true;
+    }
+
     // 5. If GuC uKernel is already running (e.g. warm boot), still bring up BCS0/RCS0/xe2_3d
     let cur_ukernel = (guc_st_init >> GS_UKERNEL_SHIFT) & GS_UKERNEL_MASK;
     if cur_ukernel == GS_UKERNEL_READY {
