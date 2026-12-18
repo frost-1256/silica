@@ -29,6 +29,19 @@ static X2APIC_ENABLED: AtomicBool = AtomicBool::new(false);
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1); // BSP = CPU 0
 static CPU_APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
 
+const MAX_MADT_APICS: usize = 64;
+static MADT_APIC_COUNT: AtomicU32 = AtomicU32::new(0);
+static MADT_APIC_IDS: [AtomicU32; MAX_MADT_APICS] = [const { AtomicU32::new(u32::MAX) }; MAX_MADT_APICS];
+
+/// Register CPU APIC / x2APIC IDs discovered from UEFI ACPI MADT before ExitBootServices.
+pub fn set_madt_apic_ids(ids: &[u32]) {
+    let n = ids.len().min(MAX_MADT_APICS);
+    for (i, &id) in ids[..n].iter().enumerate() {
+        MADT_APIC_IDS[i].store(id, Ordering::Relaxed);
+    }
+    MADT_APIC_COUNT.store(n as u32, Ordering::Release);
+}
+
 /// Per-CPU pending GICv3 SGI/SPI bitmasks (written cross-core by `ICC_SGI1R_EL1`).
 pub static PER_CPU_PENDING_SGI: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -216,10 +229,11 @@ const AP_TRAMPOLINE_CODE: &[u8] = &[
     // Load CR3 from [0x8F00]
     0x66, 0xA1, 0x00, 0x8F,             // mov eax, [0x8F00]
     0x0F, 0x22, 0xD8,                   // mov cr3, eax
-    // Enable Long Mode (EFER.LME = bit 8, MSR 0xC0000080)
+    // Enable Long Mode + NXE (EFER.LME | EFER.NXE, MSR 0xC0000080) BEFORE CR0.PG
+    // so UEFA/firmware NX bits on PML4/PDPT/stack pages never trigger #PF RSVD on AP entry.
     0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080
     0x0F, 0x32,                         // rdmsr
-    0x66, 0x0D, 0x00, 0x01, 0x00, 0x00, // or eax, 0x100
+    0x66, 0x0D, 0x00, 0x09, 0x00, 0x00, // or eax, 0x900
     0x0F, 0x30,                         // wrmsr
     // Enable Protected Mode + Paging (CR0.PE | CR0.PG)
     0x0F, 0x20, 0xC0,                   // mov eax, cr0
@@ -263,13 +277,16 @@ fn delay_us(us: u64) {
 
 unsafe fn send_lapic_icr(lapic: u64, x2apic: bool, dest_apic: u32, icr_lo: u32) {
     if x2apic {
+        core::sync::atomic::fence(Ordering::SeqCst);
         unsafe {
             asm!(
+                "mfence",
+                "lfence",
                 "wrmsr",
                 in("ecx") 0x830u32,
                 in("eax") icr_lo,
                 in("edx") dest_apic,
-                options(nomem, nostack)
+                options(nostack)
             );
         }
     } else {
@@ -303,11 +320,37 @@ fn boot_ap_early(cpu_id: usize) -> bool {
     };
 
     let bsp_apic = CPU_APIC_IDS[0].load(Ordering::Relaxed);
-    let primary_target = if bsp_apic == cpu_id as u32 { 0 } else { cpu_id as u32 };
-    let mut candidates = [primary_target, u32::MAX];
-    if cpu_id == 1 && bsp_apic == 0 {
-        // Hybrid/non-SMT cores sometimes allocate even APIC IDs (0, 2, ...).
-        candidates[1] = 2;
+    if uefi_cr3 >= 0x1_0000_0000 {
+        let mut com = SerialPort;
+        let _ = writeln!(com, "[smp] uefi_cr3={:#x} >= 4GiB, skipping AP bringup", uefi_cr3);
+        return false;
+    }
+
+    let mut candidates = [u32::MAX; 16];
+    let mut cand_count = 0usize;
+    let push_cand = |cands: &mut [u32; 16], cnt: &mut usize, id: u32| {
+        if id == u32::MAX || id == bsp_apic || *cnt >= cands.len() {
+            return;
+        }
+        if (0..cpu_id).any(|i| CPU_APIC_IDS[i].load(Ordering::Relaxed) == id) {
+            return;
+        }
+        if !cands[..*cnt].contains(&id) {
+            cands[*cnt] = id;
+            *cnt += 1;
+        }
+    };
+
+    let madt_n = (MADT_APIC_COUNT.load(Ordering::Acquire) as usize).min(MAX_MADT_APICS);
+    for i in 0..madt_n {
+        let id = MADT_APIC_IDS[i].load(Ordering::Relaxed);
+        push_cand(&mut candidates, &mut cand_count, id);
+    }
+    if cand_count == 0 {
+        let primary_target = if bsp_apic == cpu_id as u32 { 0 } else { cpu_id as u32 };
+        for id in [primary_target, 2, 4, 8] {
+            push_cand(&mut candidates, &mut cand_count, id);
+        }
     }
 
     let x2apic = X2APIC_ENABLED.load(Ordering::Acquire);
@@ -355,11 +398,10 @@ fn boot_ap_early(cpu_id: usize) -> bool {
         write_volatile((AP_TRAMPOLINE_ADDR + 0x0F08) as *mut u64, ap_rust_entry as *const () as u64);
         write_volatile((AP_TRAMPOLINE_ADDR + 0x0F10) as *mut u64, entry_rsp);
         write_volatile((AP_TRAMPOLINE_ADDR + 0x0F18) as *mut u64, cpu_id as u64);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        asm!("mfence", options(nostack));
 
-        for &target_apic in candidates.iter() {
-            if target_apic == u32::MAX {
-                continue;
-            }
+        for &target_apic in &candidates[..cand_count] {
             CPU_APIC_IDS[cpu_id].store(target_apic, Ordering::Release);
             send_lapic_icr(lapic, x2apic, target_apic, 0x0000_4500); // INIT, level assert
             delay_us(10_000); // 10 ms INIT-SIPI delay per Intel SDM
@@ -379,6 +421,12 @@ fn boot_ap_early(cpu_id: usize) -> bool {
             }
         }
     }
+    let mut com = SerialPort;
+    let _ = writeln!(
+        com,
+        "[smp] cpu{} did not respond to INIT-SIPI (tried {:?}, x2apic={}, lapic={:#x})",
+        cpu_id, &candidates[..cand_count], x2apic, lapic
+    );
     false
 }
 
@@ -444,6 +492,42 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u64) -> ! {
         );
     }
     crate::idt::load_on_ap();
+
+    // If BSP runs in x2APIC mode, APs wake up in xAPIC mode after INIT-SIPI and MUST enable
+    // IA32_APIC_BASE bits (1 << 11) | (1 << 10) before calling `current_apic_id()` (`rdmsr 0x802`)!
+    if X2APIC_ENABLED.load(Ordering::Acquire) {
+        unsafe {
+            let mut lo: u32;
+            let hi: u32;
+            asm!(
+                "rdmsr",
+                in("ecx") 0x1Bu32,
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack)
+            );
+            if (lo & (1 << 10)) == 0 {
+                if (lo & (1 << 11)) == 0 {
+                    lo |= 1 << 11;
+                    asm!(
+                        "wrmsr",
+                        in("ecx") 0x1Bu32,
+                        in("eax") lo,
+                        in("edx") hi,
+                        options(nomem, nostack)
+                    );
+                }
+                lo |= (1 << 11) | (1 << 10);
+                asm!(
+                    "wrmsr",
+                    in("ecx") 0x1Bu32,
+                    in("eax") lo,
+                    in("edx") hi,
+                    options(nomem, nostack)
+                );
+            }
+        }
+    }
 
     CPU_APIC_IDS[id].store(current_apic_id(), Ordering::Release);
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);

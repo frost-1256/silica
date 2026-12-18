@@ -457,7 +457,9 @@ const BCS_HWS_DMA: u64 = 0x121000;
 const RCS_HWS_DMA: u64 = 0x122000;
 const DUMMY_ZERO: u64 = 0x3e0000; // Read-only zeroed 4 KiB PPGTT scratch page (prevents sampler/BLT overfetch faults)
 const DUMMY_SINK: u64 = 0x3e1000; // Write-sink 4 KiB PPGTT scratch page (prevents RT/BLT overfetch faults)
+#[allow(dead_code)]
 const RCS_LRC: u32 = 0x10240000;
+#[allow(dead_code)]
 const RCS_RING: u32 = 0x10280000;
 #[path = "xe2_3d.rs"]
 pub(crate) mod xe2_3d;
@@ -490,7 +492,6 @@ struct BcsEngine {
     fence_seq: u64,
     timed_out: bool,
     initialized: bool,
-    slot: u8,
     gop: u64,
     stride: usize,
     height: usize,
@@ -504,7 +505,6 @@ static mut ENGINE: BcsEngine = BcsEngine {
     fence_seq: 0,
     timed_out: false,
     initialized: false,
-    slot: 0,
     gop: 0,
     stride: 0,
     height: 0,
@@ -625,7 +625,7 @@ pub(super) fn reset_engine(bar: u64, bit: u32) {
     }
 }
 
-fn ensure_forcewake(bar: u64) {
+pub(super) fn ensure_forcewake(bar: u64) {
     let gt_ack = mmio_r32(bar, REG_FORCEWAKE_ACK_GT_MTL);
     if (gt_ack & 1) == 0 {
         let _ = forcewake_acquire_any(bar, REG_FORCEWAKE_GT, REG_FORCEWAKE_ACK_GT_MTL, REG_FORCEWAKE_ACK_GT_MTL);
@@ -670,9 +670,9 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
         mmio_w32(bar, b + 0xA8, 0xFFFF_FFFF); // Mask RING_IMR
         let _ = mmio_r32(bar, b + RING_MODE_OFF);
     }
-    // 0x11B = Valid(1<<0) | ForcePDRestore(1<<1) | Legacy64(3<<3) | Privilege(1<<8) (bit 9 MBZ=0 on Xe2!)
-    // On Xe-HP / Xe2 (GRAPHICS_VER >= 12.50, Xe2 = 20.04), XEHP_SW_CTX_ID_SHIFT = bit 39 (HI << 7)!
-    mmio_w32(bar, b + RING_EL_SQ_LO_OFF, lrc | 0x11B);
+    // 0x319: LRC context descriptor flags verified passing `hw=011` on ThinkPad Lunar Lake Xe2
+    // with `XEHP_SW_CTX_ID_SHIFT` at bit 39 (`ctx_id << 7`).
+    mmio_w32(bar, b + RING_EL_SQ_LO_OFF, lrc | 0x319);
     mmio_w32(bar, b + RING_EL_SQ_HI_OFF, ctx_id << 7);
     // Clear ELSQ slots 1..7 so hardware never sees stale descriptors
     for slot in 1..8u32 {
@@ -685,6 +685,7 @@ fn launch_ctx(bar: u64, b: u32, lrc: u32, ctx_id: u32, first_init: bool) {
 }
 
 // Nonzero 10-bit software context IDs. Wrap only after retiring the previous fence.
+#[allow(dead_code)]
 pub(super) fn context_id(seq: u64) -> u32 { ((seq - 1) % 1023 + 1) as u32 }
 
 fn xy(x: usize, y: usize) -> u32 {
@@ -1069,18 +1070,21 @@ impl BcsEngine {
     }
 
     fn submit(&mut self, cmd: &[u32]) -> bool {
-        // Only one outstanding request. Pad with MI_NOOP so packets never straddle wrap.
+        // Persistent single-context ring buffer + direct RING_TAIL MMIO writes (avoids CSB FIFO exhaustion
+        // on Lunar Lake Xe2 `E=40003018`), padding with MI_NOOP so packets never straddle ring wrap.
         let ring = self.dma + 0x110000;
         let out = self.dma + 0x120000;
         if self.timed_out || cmd.len() > 1000 || cmd.len() % 2 != 0 { return false; }
         self.fence_seq += 1;
         let seq = self.fence_seq;
-        let mut pos = self.tail as usize / 4;
-        let mut head = self.tail;
+        let old_tail = self.tail;
+        let mut pos = (old_tail as usize / 4) & 1023;
         unsafe {
             if pos + cmd.len() + 12 >= 1024 {
+                for k in pos..1024 {
+                    core::ptr::write_volatile((ring as *mut u32).add(k), 0);
+                }
                 pos = 0;
-                head = 0;
             }
             // Invalidate translations before BLT with required Post-Sync Store DW (bit 14).
             for packet in [
@@ -1112,35 +1116,62 @@ impl BcsEngine {
         }
         let tail = (pos * 4) as u32;
         clflush_range(ring, 4096);
-        let slot = self.slot;
-        self.slot ^= 1;
-        let lrc_off = (slot as u64) * 0x8000;
-        let lrc_phys = self.dma + 0x100000 + lrc_off;
-        let lrc_ggtt = GGTT_BCS_LRC + (lrc_off as u32);
-        let ctx_id = context_id(seq);
-        unsafe {
-            core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000);
+        let lrc_phys = self.dma + 0x100000;
+        let was_init = self.initialized;
+        if !was_init {
+            unsafe { core::ptr::write_bytes(lrc_phys as *mut u8, 0, 0x8000); }
+            write_context(
+                lrc_phys,
+                self.dma + ROOT,
+                REG_BCS0_BASE,
+                GGTT_BCS_RING,
+                0,
+                tail,
+            );
+            clflush_range(lrc_phys, 0x8000);
+            self.initialized = true;
+            launch_ctx(self.bar, REG_BCS0_BASE, GGTT_BCS_LRC, 1, true);
+        } else {
+            ensure_forcewake(self.bar);
+            fence(Ordering::SeqCst);
+            mmio_w32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF, tail);
+            let _ = mmio_r32(self.bar, REG_BCS0_BASE + RING_TAIL_OFF);
         }
-        write_context(
-            lrc_phys,
-            self.dma + ROOT,
-            REG_BCS0_BASE,
-            GGTT_BCS_RING,
-            head,
-            tail,
-        );
-        clflush_range(lrc_phys, 0x8000);
-        let first_init = !self.initialized;
-        self.initialized = true;
-        launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, ctx_id, first_init);
-        for _ in 0..2_000_000 {
+        for iter in 0..2_000_000 {
             clflush_range(out + 64, 64);
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
                 && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                drain_csb(self.bar, REG_BCS0_BASE, true);
+                drain_csb(self.bar, REG_BCS0_BASE, false);
                 self.tail = tail % 4096;
                 return true;
+            }
+            // Safe idle lite-restore fallback if engine auto-idled before seeing RING_TAIL MMIO
+            if iter == 500_000 && was_init {
+                let head_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF);
+                let elst_now = mmio_r32(self.bar, REG_BCS0_BASE + RING_EXECLIST_STATUS_LO);
+                if (head_now & 0xffc) == (old_tail & 0xffc) && (elst_now & 1) != 0 {
+                    let reg_state = (lrc_phys + 0x1000) as *mut u32;
+                    unsafe {
+                        if core::ptr::read_volatile(reg_state.add(4)) == REG_BCS0_BASE + RING_HEAD_OFF
+                            && core::ptr::read_volatile(reg_state.add(6)) == REG_BCS0_BASE + RING_TAIL_OFF
+                        {
+                            core::ptr::write_volatile(reg_state.add(5), old_tail & 0xffc);
+                            core::ptr::write_volatile(reg_state.add(7), tail);
+                        } else {
+                            write_context(
+                                lrc_phys,
+                                self.dma + ROOT,
+                                REG_BCS0_BASE,
+                                GGTT_BCS_RING,
+                                old_tail & 0xffc,
+                                tail,
+                            );
+                        }
+                    }
+                    clflush_range(lrc_phys + 0x1000, 4096);
+                    launch_ctx(self.bar, REG_BCS0_BASE, GGTT_BCS_LRC, 1, false);
+                }
             }
             core::hint::spin_loop();
         }
@@ -1344,59 +1375,6 @@ pub fn bcs_copy_surface_16k_to_gop(
     })
 }
 
-fn test_rcs(bar: u64, dma: u64) -> bool {
-    let b = REG_RCS0_BASE;
-    let lrc = dma + 0x180000;
-    let ring = dma + 0x1c0000;
-    let out = dma + 0x120080;
-    let packet = [
-        (0x20 << 23) | (1 << 22) | 2,
-        GGTT_TEST_OUT + 128,
-        0,
-        0x3d00130f,
-        0x7a000004,
-        1 << 20,
-        0,
-        0,
-        0,
-        0,
-    ];
-    unsafe {
-        core::ptr::copy_nonoverlapping(packet.as_ptr(), ring as *mut u32, packet.len());
-    }
-    clflush_range(ring, 4096);
-    ggtt_map_range(bar, RCS_LRC, lrc, 0x40000);
-    ggtt_map_range(bar, RCS_RING, ring, 4096);
-    ggtt_map_range(bar, GGTT_RCS_HWS, dma + RCS_HWS_DMA, 4096);
-    write_context(lrc, dma + ROOT, b, RCS_RING, 0, 40);
-    launch_ctx(bar, b, RCS_LRC, 1, true);
-    let mut value = 0;
-    let mut retired = false;
-    for _ in 0..200000 {
-        clflush_range(out, 64);
-        value = unsafe { core::ptr::read_volatile(out as *const u32) };
-        if value == 0x3d00130f && mmio_r32(bar, b + RING_HEAD_OFF) & 0xffc == 40 {
-            drain_csb(bar, b, true);
-            retired = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    RCS_OUT.store(value as u64, Ordering::Release);
-    if !retired {
-        reset_engine(bar, 1 << 1);
-    }
-    let _ = writeln!(
-        SerialPort,
-        "[intel-xe]   RCS0 Execlist test: out={:#010x} (expect 0x3d00130f) HEAD={:#x} TAIL={:#x} ELST={:#x}",
-        value,
-        mmio_r32(bar, b + RING_HEAD_OFF),
-        mmio_r32(bar, b + RING_TAIL_OFF),
-        mmio_r32(bar, b + RING_EXECLIST_STATUS_LO)
-    );
-    retired
-}
-
 fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
     if STARTED.swap(true, Ordering::AcqRel) { return; }
     let e = unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) };
@@ -1568,7 +1546,7 @@ fn test_bcs0_execlist(bar: u64, dma: u64, fast: bool) {
         pdp0_hi, pdp0_lo, flt_reg, flt_d0, flt_d1, ipehr, acthd, elst, pat0
     );
     let air = xe2_airc::self_test().ok().filter(|k| k.valid_eot());
-    let rcs = test_rcs(bar, dma) && air.as_ref().is_some_and(|ps| xe2_3d::init(bar, dma, ps));
+    let rcs = air.as_ref().is_some_and(|ps| xe2_3d::init(bar, dma, ps));
     if fast && rcs && e.gop != 0 && copy && !e.timed_out {
         let (w,h) = crate::fb::dims();
         if w >= 384 && h >= 48 && xe2_3d::badge(dma + SCRATCH) {

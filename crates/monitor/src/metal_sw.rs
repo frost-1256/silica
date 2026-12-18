@@ -1514,7 +1514,7 @@ unsafe fn rasterize_textured_tri(
     y2: f32,
     u2: f32,
     v2: f32,
-    alpha_mul: f32,
+    tint: [f32; 4],
     blend: bool,
 ) {
     let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
@@ -1537,7 +1537,7 @@ unsafe fn rasterize_textured_tri(
     let mut src_cache = PageCache::new();
     let mut dst_cache = PageCache::new();
     let src_bpp = src_tex.bpp();
-    let amul = (alpha_mul.clamp(0.0, 1.0) * 255.0) as u32;
+    let [rm, gm, bm, am] = tint.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
     for py in by0..by1 {
         let fy = py as f32 + 0.5;
         for px in bx0..bx1 {
@@ -1552,12 +1552,8 @@ unsafe fn rasterize_textured_tri(
                 let sy = (sv.max(0.0) as usize).min(src_tex.height - 1);
                 if let Some(spa) = unsafe { src_cache.resolve_addr(root, depth, src_tex, sy * src_tex.bpr + sx * src_bpp) } {
                     let (mut sb, mut sg, mut sr, mut sa) = unsafe { read_texel(spa, src_tex) };
-                    if amul < 255 {
-                        sb = ((sb as u32 * amul) >> 8) as u8;
-                        sg = ((sg as u32 * amul) >> 8) as u8;
-                        sr = ((sr as u32 * amul) >> 8) as u8;
-                        sa = ((sa as u32 * amul) >> 8) as u8;
-                    }
+                    let mul = |v: u8, k: u32| ((v as u32 * k + 127) / 255) as u8;
+                    (sb, sg, sr, sa) = (mul(sb, bm), mul(sg, gm), mul(sr, rm), mul(sa, am));
                     unsafe {
                         write_pixel_cached(root, depth, target, &mut dst_cache, px, py, sb, sg, sr, sa, blend);
                     }
@@ -2142,15 +2138,39 @@ unsafe fn exec_draw(
                 || src_tex.is_rg8()
                 || target.width != src_tex.width
                 || target.height != src_tex.height;
+            let default_vb1_tint = if is_screen && src_tex.is_a8() && src_tex.width >= 64 && src_tex.height >= 64 {
+                [0.0, 0.0, 0.0, 0.5]
+            } else {
+                [1.0; 4]
+            };
+            let vb1_tint_for = |verts: &[u32]| -> [f32; 4] {
+                if pos_off == 0 && uv_off != Some(4) {
+                    let color = |idx: u32| {
+                        let p = vb_base + idx as u64 * 48 + 16;
+                        [0, 4, 8, 12].map(|off| unsafe { read_gpu_f32(root, depth, p + off) })
+                    };
+                    let c = color(verts[0]);
+                    if c[3] > 0.0
+                        && c[3] <= 1.0
+                        && c[..3].iter().all(|v| (0.0..=c[3] + 1e-3).contains(v))
+                        && verts.iter().all(|&idx| color(idx) == c)
+                    {
+                        return c;
+                    }
+                }
+                default_vb1_tint
+            };
             let mut t = 0usize;
             while t < tri_count {
-                let (x0, y0, u0, v0) = read_v48(tri_vert(t, 0));
-                let (x1, y1, u1, v1) = read_v48(tri_vert(t, 1));
-                let (x2, y2, u2, v2) = read_v48(tri_vert(t, 2));
+                let (i0, i1, i2) = (tri_vert(t, 0), tri_vert(t, 1), tri_vert(t, 2));
+                let (x0, y0, u0, v0) = read_v48(i0);
+                let (x1, y1, u1, v1) = read_v48(i1);
+                let (x2, y2, u2, v2) = read_v48(i2);
                 if t + 1 < tri_count {
-                    let (ax0, ay0, au0, av0) = read_v48(tri_vert(t + 1, 0));
-                    let (ax1, ay1, au1, av1) = read_v48(tri_vert(t + 1, 1));
-                    let (ax2, ay2, au2, av2) = read_v48(tri_vert(t + 1, 2));
+                    let (j0, j1, j2) = (tri_vert(t + 1, 0), tri_vert(t + 1, 1), tri_vert(t + 1, 2));
+                    let (ax0, ay0, au0, av0) = read_v48(j0);
+                    let (ax1, ay1, au1, av1) = read_v48(j1);
+                    let (ax2, ay2, au2, av2) = read_v48(j2);
                     let xs = [x0, x1, x2, ax0, ax1, ax2];
                     let ys = [y0, y1, y2, ay0, ay1, ay2];
                     let min_x = xs.iter().copied().fold(f32::MAX, f32::min);
@@ -2172,27 +2192,7 @@ unsafe fn exec_draw(
                         } else {
                             (0.0, 1.0, 0.0, 1.0)
                         };
-                        // Recognize XYZW/RGBA/UV only when all six vertices
-                        // agree on a finite premultiplied color. Other VB1
-                        // layouts keep the existing neutral modulation.
-                        let mut tint = [1.;4];
-                        if pos_off == 0 && uv_off == Some(8) {
-                            let color = |idx:u32| {
-                                let p = vb_base + idx as u64 * 48 + 16;
-                                [0,4,8,12].map(|off|unsafe {read_gpu_f32(root,depth,p+off)})
-                            };
-                            let ids = [
-                                tri_vert(t, 0),
-                                tri_vert(t, 1),
-                                tri_vert(t, 2),
-                                tri_vert(t + 1, 0),
-                                tri_vert(t + 1, 1),
-                                tri_vert(t + 1, 2),
-                            ];
-                            let c = color(ids[0]);
-                            if c[3] > 0. && c[3] <= 1. && c[..3].iter().all(|v|(0.0..=c[3]).contains(v))
-                                && ids.iter().all(|&idx|color(idx)==c) { tint=c; }
-                        }
+                        let tint = vb1_tint_for(&[i0, i1, i2, j0, j1, j2]);
                         unsafe {
                             emit_clipped_textured_quad(
                                 root, depth, target, &src_tex,
@@ -2218,12 +2218,13 @@ unsafe fn exec_draw(
                     } else {
                         (u0, v0, u1, v1, u2, v2)
                     };
+                    let tint = vb1_tint_for(&[i0, i1, i2]);
                     unsafe {
                         rasterize_textured_tri(
                             root, depth, target, &src_tex,
                             sc_x0, sc_y0, sc_x1, sc_y1,
                             x0, y0, su0, sv0, x1, y1, su1, sv1, x2, y2, su2, sv2,
-                            1.0, alpha_blend,
+                            tint, alpha_blend || tint[3] < 1.,
                         );
                     }
                 }
@@ -2451,11 +2452,48 @@ unsafe fn exec_draw(
         (x, y, u, v, a)
     };
 
+    let a8_screen_tint: Option<[f32; 4]> = if is_screen && src_tex.is_a8() {
+        let frag_rgba = if frag_buf[0].0 != 0 {
+            unsafe { resolve_buffer(root, depth, res_table, frag_buf[0].0) }.and_then(|(bgva, blen)| {
+                let boff = frag_buf[0].1;
+                if blen == 0 || boff.saturating_add(16) <= blen {
+                    let c = [0u64, 4, 8, 12].map(|off| unsafe { read_gpu_f32(root, depth, bgva + boff + off) });
+                    if c.iter().all(|v| v.is_finite())
+                        && c[3] > 0.0
+                        && c[3] <= 1.0
+                        && c[..3].iter().all(|&v| v >= 0.0 && v <= c[3] + 1e-3)
+                    {
+                        return Some(c);
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+        if let Some(c) = frag_rgba {
+            Some(c)
+        } else if src_tex.width >= 64 && src_tex.height >= 64 {
+            // SkyLight 9-slice window drop-shadow mask (e.g. 249x249 A8): render dark shadow, not white box
+            Some([0.0, 0.0, 0.0, 1.0])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut t = 0usize;
     while t < tri_count {
         let (x0, y0, u0, v0, a0) = read_v(tri_vert(t, 0));
         let (x1, y1, u1, v1, _) = read_v(tri_vert(t, 1));
         let (x2, y2, u2, v2, _) = read_v(tri_vert(t, 2));
+        let a = a0.clamp(0.0, 1.0);
+        let tint = if let Some(c) = a8_screen_tint {
+            [c[0] * a, c[1] * a, c[2] * a, c[3] * a]
+        } else {
+            [a; 4]
+        };
         let ok = x0.is_finite() && y0.is_finite() && u0.is_finite() && v0.is_finite()
             && x1.is_finite() && y1.is_finite() && u1.is_finite() && v1.is_finite()
             && x2.is_finite() && y2.is_finite() && u2.is_finite() && v2.is_finite();
@@ -2490,7 +2528,7 @@ unsafe fn exec_draw(
                                 sc_x0, sc_y0, sc_x1, sc_y1,
                                 min_x, min_y, max_x, max_y,
                                 min_u, min_v, max_u, max_v,
-                                [a0.clamp(0.,1.);4], alpha_blend,
+                                tint, alpha_blend,
                             );
                         }
                         t += 2;
@@ -2517,7 +2555,7 @@ unsafe fn exec_draw(
                     x0, y0, su0, sv0,
                     x1, y1, su1, sv1,
                     x2, y2, su2, sv2,
-                    a0, alpha_blend,
+                    tint, alpha_blend,
                 );
             }
         }

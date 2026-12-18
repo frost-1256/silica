@@ -40,12 +40,32 @@ struct EfiMemoryDescriptor {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct EfiGuid {
     data1: u32,
     data2: u16,
     data3: u16,
     data4: [u8; 8],
+}
+
+const ACPI_20_TABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0x8868_E871,
+    data2: 0xE4F1,
+    data3: 0x11D3,
+    data4: [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
+};
+
+const ACPI_10_TABLE_GUID: EfiGuid = EfiGuid {
+    data1: 0xEB9D_2D30,
+    data2: 0x2D88,
+    data3: 0x11D3,
+    data4: [0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
+};
+
+#[repr(C)]
+struct EfiConfigurationTable {
+    vendor_guid: EfiGuid,
+    vendor_table: *const c_void,
 }
 
 const LOADED_IMAGE_PROTOCOL_GUID: EfiGuid = EfiGuid {
@@ -214,6 +234,8 @@ struct EfiSystemTable {
     std_err: *mut SimpleTextOutputProtocol,
     runtime_services: *const c_void,
     boot_services: *mut EfiBootServices,
+    number_of_table_entries: usize,
+    configuration_table: *const EfiConfigurationTable,
 }
 
 static mut MEM_MAP_BUF: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -471,7 +493,7 @@ unsafe fn discover_gop(bs: *mut EfiBootServices, boot_args: &mut Arm64BootArgs) 
         let mode = unsafe { (*gop).mode };
         if !mode.is_null() {
             let info = unsafe { (*mode).info };
-            if !info.is_null() {
+        if !info.is_null() {
                 unsafe {
                     boot_args.video.v_base_addr = (*mode).frame_buffer_base;
                     boot_args.video.v_display = 1;
@@ -483,6 +505,212 @@ unsafe fn discover_gop(bs: *mut EfiBootServices, boot_args: &mut Arm64BootArgs) 
             }
         }
     }
+}
+
+/// Discover enabled CPU Local APIC / x2APIC IDs from the UEFI ACPI MADT table (`"APIC"`)
+/// so bare-metal SMP can wake Intel hybrid cores with non-contiguous APIC IDs.
+unsafe fn discover_madt_apic_ids(
+    system_table: *const EfiSystemTable,
+    com: &mut monitor::serial::SerialPort,
+) {
+    #[inline]
+    unsafe fn valid_sdt_addr(addr: u64) -> Option<*const u8> {
+        if addr >= 0x1000 && addr < 0x0000_8000_0000_0000 {
+            Some(addr as *const u8)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    unsafe fn read_u32_le(ptr: *const u8) -> u32 {
+        u32::from_le(unsafe { core::ptr::read_unaligned(ptr as *const u32) })
+    }
+
+    #[inline]
+    unsafe fn read_u64_le(ptr: *const u8) -> u64 {
+        u64::from_le(unsafe { core::ptr::read_unaligned(ptr as *const u64) })
+    }
+
+    if system_table.is_null() {
+        return;
+    }
+    let st = unsafe { &*system_table };
+    let n_entries = st.number_of_table_entries.min(256);
+    if n_entries == 0 || st.configuration_table.is_null() {
+        return;
+    }
+
+    let mut rsdp_20: *const u8 = core::ptr::null();
+    let mut rsdp_10: *const u8 = core::ptr::null();
+    for i in 0..n_entries {
+        let entry = unsafe { core::ptr::read_unaligned(st.configuration_table.add(i)) };
+        if entry.vendor_guid == ACPI_20_TABLE_GUID && !entry.vendor_table.is_null() {
+            rsdp_20 = entry.vendor_table as *const u8;
+            break;
+        } else if entry.vendor_guid == ACPI_10_TABLE_GUID && !entry.vendor_table.is_null() {
+            rsdp_10 = entry.vendor_table as *const u8;
+        }
+    }
+    let rsdp = if !rsdp_20.is_null() { rsdp_20 } else { rsdp_10 };
+    if rsdp.is_null() {
+        return;
+    }
+
+    let sig = unsafe { core::ptr::read_unaligned(rsdp as *const [u8; 8]) };
+    if &sig != b"RSD PTR " {
+        return;
+    }
+    let revision = unsafe { core::ptr::read_unaligned(rsdp.add(15)) };
+    let rsdt_addr = unsafe { read_u32_le(rsdp.add(16)) } as u64;
+    let rsdp_len = if revision >= 2 {
+        unsafe { read_u32_le(rsdp.add(20)) }
+    } else {
+        20
+    };
+    let xsdt_addr = if revision >= 2 && rsdp_len >= 36 {
+        unsafe { read_u64_le(rsdp.add(24)) }
+    } else {
+        0
+    };
+
+    let mut madt_ptr: *const u8 = core::ptr::null();
+    let mut madt_len: usize = 0;
+
+    let try_find_madt = |sdt_addr: u64, is_xsdt: bool| -> Option<(*const u8, usize)> {
+        let base = unsafe { valid_sdt_addr(sdt_addr)? };
+        let hdr_sig = unsafe { core::ptr::read_unaligned(base as *const [u8; 4]) };
+        let expected = if is_xsdt { b"XSDT" } else { b"RSDT" };
+        if &hdr_sig != expected {
+            return None;
+        }
+        let len = unsafe { read_u32_le(base.add(4)) } as usize;
+        if len < 36 || len > 1024 * 1024 {
+            return None;
+        }
+        let entry_sz = if is_xsdt { 8usize } else { 4usize };
+        let num = ((len - 36) / entry_sz).min(128);
+        for i in 0..num {
+            let entry_addr = if is_xsdt {
+                unsafe { read_u64_le(base.add(36 + i * 8)) }
+            } else {
+                unsafe { read_u32_le(base.add(36 + i * 4)) as u64 }
+            };
+            let Some(tbl) = (unsafe { valid_sdt_addr(entry_addr) }) else {
+                continue;
+            };
+            let tbl_sig = unsafe { core::ptr::read_unaligned(tbl as *const [u8; 4]) };
+            if &tbl_sig == b"APIC" {
+                let tbl_len = unsafe { read_u32_le(tbl.add(4)) } as usize;
+                if (44..=1024 * 1024).contains(&tbl_len) {
+                    return Some((tbl, tbl_len));
+                }
+            }
+        }
+        None
+    };
+
+    if xsdt_addr != 0 {
+        if let Some((ptr, len)) = try_find_madt(xsdt_addr, true) {
+            madt_ptr = ptr;
+            madt_len = len;
+        }
+    }
+    if madt_ptr.is_null() && rsdt_addr != 0 {
+        if let Some((ptr, len)) = try_find_madt(rsdt_addr, false) {
+            madt_ptr = ptr;
+            madt_len = len;
+        }
+    }
+    if madt_ptr.is_null() {
+        return;
+    }
+
+    let mut apics = [0u32; 64];
+    let mut count = 0usize;
+    let push_unique = |apics: &mut [u32; 64], count: &mut usize, id: u32| {
+        if *count < apics.len() && !apics[..*count].contains(&id) {
+            apics[*count] = id;
+            *count += 1;
+        }
+    };
+
+    let mut off = 44usize;
+    while off + 2 <= madt_len {
+        let entry_type = unsafe { core::ptr::read_unaligned(madt_ptr.add(off)) };
+        let entry_len = unsafe { core::ptr::read_unaligned(madt_ptr.add(off + 1)) } as usize;
+        if entry_len < 2 || off + entry_len > madt_len {
+            break;
+        }
+        if entry_type == 0 && entry_len >= 8 {
+            let apic_id = unsafe { core::ptr::read_unaligned(madt_ptr.add(off + 3)) } as u32;
+            let flags = unsafe { read_u32_le(madt_ptr.add(off + 4)) };
+            if (flags & 3) != 0 {
+                push_unique(&mut apics, &mut count, apic_id);
+            }
+        } else if entry_type == 9 && entry_len >= 16 {
+            let x2apic_id = unsafe { read_u32_le(madt_ptr.add(off + 4)) };
+            let flags = unsafe { read_u32_le(madt_ptr.add(off + 8)) };
+            if (flags & 3) != 0 && x2apic_id != u32::MAX {
+                push_unique(&mut apics, &mut count, x2apic_id);
+            }
+        }
+        off += entry_len;
+    }
+
+    if count > 0 {
+        monitor::smp::set_madt_apic_ids(&apics[..count]);
+        let _ = write!(com, "[uefi] ACPI MADT: {} CPU APIC IDs [", count);
+        let shown = count.min(16);
+        for (i, &id) in apics[..shown].iter().enumerate() {
+            let _ = write!(com, "{}{}", if i > 0 { ", " } else { "" }, id);
+        }
+        if count > shown {
+            let _ = write!(com, ", ...");
+        }
+        let _ = writeln!(com, "]");
+    }
+}
+
+/// Patch `IOHIDEventDriver` personalities inside the in-memory `kernelcache` so macOS 15
+/// does not defer matching forever waiting for DriverKit (`AppleUserHIDDrivers.dext`)
+/// when booting a Preboot-less BaseSystem image.
+fn patch_iohid_match_defer(kernel: &mut [u8]) -> usize {
+    const DRIVER_TAG: &[u8] = b"<string>IOHIDEventDriver</string>";
+    const DEFER_KEY: &[u8] = b"<key>IOMatchDefer</key>";
+    const TRUE_TAG: &[u8] = b"<true/>";
+    const PATCHED_NAME: &[u8; 12] = b"IOMatchNoDef";
+
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + DRIVER_TAG.len() <= kernel.len() {
+        if &kernel[i..i + DRIVER_TAG.len()] == DRIVER_TAG {
+            let win_start = i + DRIVER_TAG.len();
+            let win_end = (win_start + 64).min(kernel.len());
+            if let Some(rel_k) = kernel[win_start..win_end]
+                .windows(DEFER_KEY.len())
+                .position(|w| w == DEFER_KEY)
+            {
+                let key_pos = win_start + rel_k;
+                let after_key = key_pos + DEFER_KEY.len();
+                let true_end = (after_key + 32).min(kernel.len());
+                if kernel[after_key..true_end]
+                    .windows(TRUE_TAG.len())
+                    .any(|w| w == TRUE_TAG)
+                {
+                    let name_off = key_pos + 5; // skip `<key>` (length of "IOMatchDefer" == 12)
+                    kernel[name_off..name_off + PATCHED_NAME.len()].copy_from_slice(PATCHED_NAME);
+                    count += 1;
+                    i = key_pos + DEFER_KEY.len();
+                    continue;
+                }
+            }
+            i = win_start;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 unsafe fn load_esp_file(
@@ -572,8 +800,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         uefi_print(con_out, "Silica - Bare-Metal Ring 0 Multi-ISA Bootloader\n");
         let mut boot_args = Arm64BootArgs::new();
 
-        // 1. Discover GOP framebuffer if present
+        // 1. Discover GOP framebuffer & ACPI MADT CPU APIC IDs before ExitBootServices
         discover_gop(bs, &mut boot_args);
+        discover_madt_apic_ids(system_table, &mut com);
 
         // 1.5. 2-second boot shortcut: SPACE or G -> Instant 3-Second Arc 130V GPU & TrackPoint Fast-Test
         //      (skips 1.5 GB disk.img & guest OS completely!). ENTER -> immediate boot.
@@ -859,6 +1088,12 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 );
             }
         }
+        let hid_patched = patch_iohid_match_defer(&mut kernel_buf[..kernel_len]);
+        let _ = writeln!(
+            com,
+            "[opencore] Patched {} IOHIDEventDriver IOMatchDefer entries",
+            hid_patched
+        );
 
         // 2c. Load Apple DeviceTree (`\EFI\Silica\devicetree.adt`) if present
         let adt_buf = &mut *core::ptr::addr_of_mut!(ADT_FILE_BUF);

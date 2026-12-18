@@ -596,12 +596,14 @@ impl Rcs3dEngine {
         }
         self.seq += 1;
         let ring = self.dma + RING;
-        let mut start = self.tail as usize / 4;
-        let mut head = self.tail;
+        let old_tail = self.tail;
+        let mut start = (old_tail as usize / 4) & 1023;
         unsafe {
             if start + words.len() >= 1024 {
+                for k in start..1024 {
+                    core::ptr::write_volatile((ring as *mut u32).add(k), 0);
+                }
                 start = 0;
-                head = 0;
             }
             core::ptr::copy_nonoverlapping(
                 words.as_ptr(),
@@ -610,36 +612,63 @@ impl Rcs3dEngine {
             );
         }
         let tail = ((start + words.len()) * 4) as u32;
-        let slot = (self.seq & 1) * SLOT as u64;
-        let lrc = self.dma + A + slot;
-        unsafe { core::ptr::write_bytes(lrc as *mut u8, 0, SLOT) }
-        write_context(
-            lrc,
-            self.dma + TABLE,
-            REG_RCS0_BASE,
-            RING_VA,
-            head,
-            tail,
-        );
-        clflush_range(lrc, SLOT);
         clflush_range(ring, 4096);
-        let first_init = !self.initialized;
-        self.initialized = true;
-        launch_ctx(
-            self.bar,
-            REG_RCS0_BASE,
-            GGTT + slot as u32,
-            super::context_id(self.seq),
-            first_init,
-        );
-        for _ in 0..2_000_000 {
+        let lrc = self.dma + A;
+        let was_init = self.initialized;
+        if !was_init {
+            unsafe { core::ptr::write_bytes(lrc as *mut u8, 0, SLOT) }
+            write_context(
+                lrc,
+                self.dma + TABLE,
+                REG_RCS0_BASE,
+                RING_VA,
+                0,
+                tail,
+            );
+            clflush_range(lrc, SLOT);
+            self.initialized = true;
+            launch_ctx(self.bar, REG_RCS0_BASE, GGTT, 2, true);
+        } else {
+            super::ensure_forcewake(self.bar);
+            fence(Ordering::SeqCst);
+            mmio_w32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF, tail);
+            let _ = mmio_r32(self.bar, REG_RCS0_BASE + RING_TAIL_OFF);
+        }
+        for iter in 0..2_000_000 {
             clflush_range(self.dma + FENCE, 64);
             if unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } == self.seq
                 && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                super::drain_csb(self.bar, REG_RCS0_BASE, true);
+                super::drain_csb(self.bar, REG_RCS0_BASE, false);
                 self.tail = tail % 4096;
                 return true;
+            }
+            // Safe idle lite-restore fallback if RCS0 auto-idled before seeing RING_TAIL MMIO
+            if iter == 500_000 && was_init {
+                let head_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF);
+                let elst_now = mmio_r32(self.bar, REG_RCS0_BASE + RING_EXECLIST_STATUS_LO);
+                if (head_now & 0xffc) == (old_tail & 0xffc) && (elst_now & 1) != 0 {
+                    let reg_state = (lrc + 0x1000) as *mut u32;
+                    unsafe {
+                        if core::ptr::read_volatile(reg_state.add(4)) == REG_RCS0_BASE + RING_HEAD_OFF
+                            && core::ptr::read_volatile(reg_state.add(6)) == REG_RCS0_BASE + RING_TAIL_OFF
+                        {
+                            core::ptr::write_volatile(reg_state.add(5), old_tail & 0xffc);
+                            core::ptr::write_volatile(reg_state.add(7), tail);
+                        } else {
+                            write_context(
+                                lrc,
+                                self.dma + TABLE,
+                                REG_RCS0_BASE,
+                                RING_VA,
+                                old_tail & 0xffc,
+                                tail,
+                            );
+                        }
+                    }
+                    clflush_range(lrc + 0x1000, 4096);
+                    launch_ctx(self.bar, REG_RCS0_BASE, GGTT, 2, false);
+                }
             }
             core::hint::spin_loop()
         }
@@ -993,6 +1022,7 @@ pub(super) fn init(bar: u64, dma: u64, ps: &KernelBlob) -> bool {
         return false;
     };
     let (ppgtt_ok, ppgtt_val) = e.probe_ppgtt();
+    super::RCS_OUT.store(if ppgtt_ok { 0x3d00130f } else { ppgtt_val as u64 }, Ordering::Release);
     let state_ok = ppgtt_ok && e.shader(0, &vs) && e.shader(4096, ps) && {
         e.state(Quad::scratch(), Quad::scratch().rt, Program::Magenta, false);
         let state = Stream::build(e.seq + 1, Program::Magenta, Quad::scratch(), false);
