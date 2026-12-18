@@ -83,7 +83,9 @@ pub mod sysreg {
     pub const TPIDRRO_EL0: u16 = encode(3, 3, 13, 0, 3);
     pub const TPIDR_EL1: u16 = encode(3, 0, 13, 0, 4);
     pub const CNTFRQ_EL0: u16 = encode(3, 3, 14, 0, 0);
+    pub const CNTPCT_EL0: u16 = encode(3, 3, 14, 0, 1);
     pub const CNTVCT_EL0: u16 = encode(3, 3, 14, 0, 2);
+    pub const PMCCNTR_EL0: u16 = encode(3, 3, 9, 13, 0);
     pub const CNTV_TVAL_EL0: u16 = encode(3, 3, 14, 3, 0);
     pub const CNTV_CTL_EL0: u16 = encode(3, 3, 14, 3, 1);
     pub const CNTV_CVAL_EL0: u16 = encode(3, 3, 14, 3, 2);

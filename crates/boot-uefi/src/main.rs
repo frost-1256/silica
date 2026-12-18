@@ -1152,7 +1152,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             }
             let cc_slice = core::slice::from_raw_parts_mut(cc_addr as *mut u8, cc_pages * 4096);
 
-            let ram_pages: usize = (settings.linux_ram_mb * 1024 * 1024) / 4096;
+            // WinPE boot.wim (593 MiB) + RAM-disk + ntoskrnl needs at least 2048 MiB when available
+            let woa_ram_mb = settings.linux_ram_mb.max(2048);
+            let mut ram_pages: usize = (woa_ram_mb * 1024 * 1024) / 4096;
             let mut ram_addr: EfiPhysicalAddress = 0;
             let mut ram_ok = false;
             for cand in [0x2_0000_0000u64, 0x1_8000_0000u64, 0x1_0000_0000u64, 0x8000_0000u64] {
@@ -1170,6 +1172,14 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                     == EFI_SUCCESS
             {
                 ram_ok = true;
+            }
+            if !ram_ok {
+                ram_pages = (1024 * 1024 * 1024) / 4096;
+                if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, ram_pages, &mut ram_addr)
+                    == EFI_SUCCESS
+                {
+                    ram_ok = true;
+                }
             }
             if !ram_ok {
                 uefi_print(con_out, "[Silica] Failed to allocate WoA guest RAM\n");

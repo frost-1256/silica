@@ -179,13 +179,16 @@ pub struct UefiShimState {
     pub part_block_io_addr: u64,
     pub disk_io_addr: u64,
     pub part_disk_io_addr: u64,
-    // Backing GPT+FAT32 disk image in guest RAM
+    // Backing GPT+FAT32 disk image in guest RAM (or bare-metal NVMe when use_nvme=true)
     pub disk_ptr: u64,
     pub disk_len: usize,
+    pub use_nvme: bool,
+    pub nvme_lbas: u64,
     pub part_start_lba: u64,
     pub part_blocks: u64,
     pub part_guid: [u8; 16],
     pub block_reads: u64,
+    pub block_bytes: u64,
     // Guest RAM allocator for AllocatePages / AllocatePool
     pub ram_base: u64,
     pub ram_end: u64,
@@ -233,10 +236,13 @@ impl UefiShimState {
             part_disk_io_addr: 0,
             disk_ptr: 0,
             disk_len: 0,
+            use_nvme: false,
+            nvme_lbas: 0,
             part_start_lba: 2048,
             part_blocks: 16384,
             part_guid: [0x01, 0x00, 0x53, 0x49, 0x4C, 0x49, 0x43, 0x41, 0x01, 0x00, 0x00, 0x00, 0x57, 0x4F, 0x41, 0x31],
             block_reads: 0,
+            block_bytes: 0,
             ram_base: 0,
             ram_end: 0,
             alloc_next_page: 0,
@@ -315,6 +321,38 @@ pub fn reset_files() {
         s.num_files = 0;
         s.disk_ptr = 0;
         s.disk_len = 0;
+        s.use_nvme = false;
+        s.nvme_lbas = 0;
+    }
+}
+
+/// Attach bare-metal NVMe (`crate::nvme`) as the backing block device for `HANDLE_DISK`/`HANDLE_ESP`.
+pub fn set_nvme_disk() {
+    if !crate::nvme::is_ready() {
+        return;
+    }
+    unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(SHIM);
+        let total_lbas = crate::nvme::capacity_sectors_512();
+        s.disk_ptr = 0;
+        s.disk_len = 0;
+        s.use_nvme = true;
+        s.nvme_lbas = total_lbas;
+        s.part_start_lba = 0;
+        s.part_blocks = total_lbas.max(1);
+        let mut sec = [0u8; 512];
+        if crate::nvme::read_sectors(1, &mut sec) && &sec[0..8] == b"EFI PART" {
+            let part_lba = u64::from_le_bytes(sec[72..80].try_into().unwrap());
+            if crate::nvme::read_sectors(part_lba, &mut sec) {
+                let first_lba = u64::from_le_bytes(sec[32..40].try_into().unwrap());
+                let last_lba = u64::from_le_bytes(sec[40..48].try_into().unwrap());
+                if first_lba > 0 && last_lba >= first_lba && (last_lba + 1) <= total_lbas {
+                    s.part_start_lba = first_lba;
+                    s.part_blocks = last_lba - first_lba + 1;
+                    s.part_guid.copy_from_slice(&sec[16..32]);
+                }
+            }
+        }
     }
 }
 
@@ -369,6 +407,8 @@ pub unsafe fn init(
     let saved_num = s.num_files;
     let saved_disk_ptr = s.disk_ptr;
     let saved_disk_len = s.disk_len;
+    let saved_use_nvme = s.use_nvme;
+    let saved_nvme_lbas = s.nvme_lbas;
     let saved_part_start = s.part_start_lba;
     let saved_part_blocks = s.part_blocks;
     let saved_part_guid = s.part_guid;
@@ -377,6 +417,8 @@ pub unsafe fn init(
     s.num_files = saved_num;
     s.disk_ptr = saved_disk_ptr;
     s.disk_len = saved_disk_len;
+    s.use_nvme = saved_use_nvme;
+    s.nvme_lbas = saved_nvme_lbas;
     s.part_start_lba = saved_part_start;
     s.part_blocks = saved_part_blocks;
     s.part_guid = saved_part_guid;
@@ -554,7 +596,12 @@ pub unsafe fn init(
     s.sfs_addr = sfs;
 
     // 5b. EFI_BLOCK_IO_PROTOCOL + EFI_BLOCK_IO_MEDIA (whole disk + partition 1) & EFI_DISK_IO_PROTOCOL
-    let total_disk_lbas = ((s.disk_len as u64) / 512).max(s.part_start_lba + s.part_blocks);
+    let total_disk_lbas = if s.use_nvme {
+        s.nvme_lbas
+    } else {
+        (s.disk_len as u64) / 512
+    }
+    .max(s.part_start_lba + s.part_blocks);
     let disk_media = alloc_fw(32);
     unsafe {
         wr32(disk_media, 1); // MediaId = 1
@@ -926,6 +973,12 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 } else {
                     let addr = (s.alloc_next_page + 0xFFF) & !0xFFF;
                     if addr.saturating_add(bytes) > s.ram_end {
+                        let _ = writeln!(
+                            com,
+                            "[uefi-arm64] AllocatePages OOM: req={}KB avail={}KB",
+                            bytes / 1024,
+                            s.ram_end.saturating_sub(addr) / 1024
+                        );
                         EFI_OUT_OF_RESOURCES
                     } else {
                         s.alloc_next_page = addr + bytes;
@@ -1011,6 +1064,12 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
             }
             SVC_BS_CHECK_EVENT => EFI_NOT_READY,
             SVC_BS_WAIT_FOR_EVENT => {
+                if s.block_bytes >= 500 * 1024 * 1024 {
+                    static WFE_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if WFE_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
+                        let _ = writeln!(com, "[uefi-arm64] WaitForEvent(n={}) after boot.wim", cpu.x[0]);
+                    }
+                }
                 let idx_ptr = cpu.x[2];
                 if idx_ptr != 0 {
                     wr64(idx_ptr, 0);
@@ -1151,7 +1210,25 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 }
                 EFI_SUCCESS
             }
-            SVC_BS_STALL => EFI_SUCCESS,
+            SVC_BS_STALL => {
+                // Real microsecond delay via RDTSC (capped at 50ms) so Windows PMCCNTR_EL0 calibration succeeds
+                let us = cpu.x[0].min(50_000);
+                if us > 0 {
+                    let hz = crate::cpuid::tsc_hz();
+                    let ticks = (hz / 1_000_000).max(1000).saturating_mul(us);
+                    let rdtsc = || -> u64 {
+                        let lo: u32;
+                        let hi: u32;
+                        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+                        ((hi as u64) << 32) | (lo as u64)
+                    };
+                    let start = rdtsc();
+                    while rdtsc().wrapping_sub(start) < ticks {
+                        core::hint::spin_loop();
+                    }
+                }
+                EFI_SUCCESS
+            }
             SVC_BS_COPY_MEM => {
                 let dst = cpu.x[0];
                 let src = cpu.x[1];
@@ -1230,7 +1307,15 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 }
                 EFI_SUCCESS
             }
-            SVC_CON_IN_READ_KEY => EFI_NOT_READY,
+            SVC_CON_IN_READ_KEY => {
+                if s.block_bytes >= 500 * 1024 * 1024 {
+                    static KEY_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if KEY_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
+                        let _ = writeln!(com, "[uefi-arm64] ConIn::ReadKeyStroke after boot.wim");
+                    }
+                }
+                EFI_NOT_READY
+            }
             // GOP
             SVC_GOP_QUERY_MODE => {
                 let sz_ptr = cpu.x[2];
@@ -1414,11 +1499,14 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 let abs_lba = if is_part { lba.saturating_add(s.part_start_lba) } else { lba };
                 let byte_off = (abs_lba as usize).saturating_mul(512);
                 s.block_reads += 1;
-                if s.block_reads <= 12 {
+                let prev_mb = s.block_bytes / (64 * 1024 * 1024);
+                s.block_bytes += len as u64;
+                let cur_mb = s.block_bytes / (64 * 1024 * 1024);
+                if s.block_reads <= 6 || cur_mb > prev_mb {
                     let _ = writeln!(
                         com,
-                        "[uefi-arm64] BlockIo::ReadBlocks(part={}, lba={}, len={})",
-                        u8::from(is_part), lba, len
+                        "[uefi-arm64] BlockIo::ReadBlocks(part={}, lba={}, len={}, total={}MiB, reads={})",
+                        u8::from(is_part), lba, len, s.block_bytes / (1024 * 1024), s.block_reads
                     );
                 }
                 if dst == 0 {
@@ -1426,6 +1514,22 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 } else if s.disk_ptr != 0 && byte_off.saturating_add(len) <= s.disk_len {
                     copy_nonoverlapping((s.disk_ptr + byte_off as u64) as *const u8, dst as *mut u8, len);
                     EFI_SUCCESS
+                } else if s.use_nvme && crate::nvme::is_ready() {
+                    let out = core::slice::from_raw_parts_mut(dst as *mut u8, len);
+                    let mut done = 0usize;
+                    let mut ok = true;
+                    while done < len {
+                        let chunk = (len - done).min(64 * 1024);
+                        if !crate::nvme::read_sectors(abs_lba + (done / 512) as u64, &mut out[done..done + chunk]) {
+                            ok = false;
+                            break;
+                        }
+                        done += chunk;
+                    }
+                    if len >= 1024 * 1024 {
+                        let _ = writeln!(com, "[uefi-arm64] ReadBlocks({}MiB) DONE ok={} dst={:#x}", len / (1024 * 1024), ok, dst);
+                    }
+                    if ok { EFI_SUCCESS } else { EFI_UNSUPPORTED }
                 } else {
                     write_bytes(dst as *mut u8, 0, len);
                     EFI_SUCCESS
@@ -1444,6 +1548,19 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                     EFI_INVALID_PARAMETER
                 } else if s.disk_ptr != 0 && abs_off.saturating_add(len) <= s.disk_len {
                     copy_nonoverlapping((s.disk_ptr + abs_off as u64) as *const u8, dst as *mut u8, len);
+                    EFI_SUCCESS
+                } else if s.use_nvme && crate::nvme::is_ready() {
+                    let mut done = 0usize;
+                    let mut sec = [0u8; 512];
+                    while done < len {
+                        let cur = abs_off + done;
+                        let lba = (cur / 512) as u64;
+                        let in_sec = cur % 512;
+                        let take = (512 - in_sec).min(len - done);
+                        let _ = crate::nvme::read_sectors(lba, &mut sec);
+                        copy_nonoverlapping(sec.as_ptr().add(in_sec), (dst as *mut u8).add(done), take);
+                        done += take;
+                    }
                     EFI_SUCCESS
                 } else {
                     write_bytes(dst as *mut u8, 0, len);

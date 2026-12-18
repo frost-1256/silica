@@ -803,6 +803,9 @@ pub fn boot_arm64_woa(
             uefi_arm64::set_disk_image(phys, dimg.len());
             file_cursor += dimg.len();
         }
+    } else if nvme::init() {
+        uefi_arm64::set_nvme_disk();
+        let _ = writeln!(com, "[woa] NVMe disk attached ({} MiB)", nvme::capacity_sectors_512() / 2048);
     }
     let alloc_start = (arena_base + file_cursor as u64 + 0xFFFFF) & !0xFFFFF;
 
@@ -1004,6 +1007,17 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
             if now_tsc.wrapping_sub(last_hud_tsc) >= (hz / 4).max(100_000_000) {
                 last_hud_tsc = now_tsc;
                 draw_live_hud(el0_eret_count, cpu.pc);
+                if uefi_arm64::is_active() {
+                    static WOA_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    let wt = WOA_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if (wt & 3) == 0 && wt <= 40 {
+                        let _ = writeln!(
+                            com,
+                            "[woa-hb] t={}s pc={:#x} sp={:#x} elr={:#x} esr={:#x} far={:#x} vbar={:#x}",
+                            wt / 4, cpu.pc, cpu.sp, cpu.elr_el1, cpu.esr_el1, cpu.far_el1, cpu.vbar_el1
+                        );
+                    }
+                }
             }
             // Poll i8042 PS/2 at ~500 Hz once desktop windows appear (~200 Hz during boot)
             let ps2_interval = if pv_gpu::gui_windows_seen() {

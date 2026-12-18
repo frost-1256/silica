@@ -637,12 +637,19 @@ where
             }
             Insn::Mrs { rt, sysreg: sr } => {
                 match sr {
-                    sysreg::CNTVCT_EL0 => {
-                        // Direct zero-exit hardware TSC read scaled >> 11 (16x slower virtual clock for DBT)
+                    sysreg::CNTVCT_EL0 | sysreg::CNTPCT_EL0 => {
+                        // Direct zero-exit hardware TSC read scaled >> 7
                         asm.rdtscp();
                         asm.shl_ri(Reg64::Rdx, 32);
                         asm.or_rr(Reg64::Rax, Reg64::Rdx, true);
                         asm.shr_ri(Reg64::Rax, 7);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::PMCCNTR_EL0 => {
+                        // Direct zero-exit host CPU cycle counter for Windows ARM64 perf calibration
+                        asm.rdtscp();
+                        asm.shl_ri(Reg64::Rdx, 32);
+                        asm.or_rr(Reg64::Rax, Reg64::Rdx, true);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
                     sysreg::DCZID_EL0 => {
