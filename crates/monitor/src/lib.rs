@@ -542,7 +542,7 @@ impl core::fmt::Write for HudBuf {
     }
 }
 
-fn draw_live_hud(el0_eret: u64, pc: u64) {
+fn draw_live_hud(el0_eret: u64, _pc: u64) {
     let io = virtio_blk::io_count();
     let (swaps, fmt) = pv_gpu::swap_stats();
     let [bf, bc, rs, rt, ra, sw] = metal_sw::gpu_stats();
@@ -552,12 +552,15 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
         0 => "-",
         _ => "oth",
     };
+    let bcs_ok = u8::from(intel_xe::bcs_copy_ready() || intel_xe::bcs_fill_ready());
+    let rcs_ok = u8::from(intel_xe::xe2_3d::ready());
     let b10 = u8::from(intel_xe::xe2_3d::bgr10_ready());
+    let rej = metal_sw::last_reject_code();
     let (m_sent, m_avail) = virtio_input::mouse_stats();
     let mut hud = HudBuf::new();
     let _ = write!(
         hud,
-        "[Silica] io={} swp={}({}) gpu=({},{},{},{},{},{}) b10={} m={}/{} el0={}k pc={:#x}",
+        "[Silica] io={} swp={}({}) gpu=({},{},{},{},{},{}) hw={}{}{} r={:x} m={}/{} el0={}k",
         io,
         swaps,
         fmt_tag,
@@ -567,11 +570,13 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
         rt,
         ra,
         sw,
+        bcs_ok,
+        rcs_ok,
         b10,
+        rej,
         m_sent,
         m_avail,
-        el0_eret / 1000,
-        pc
+        el0_eret / 1000
     );
     fb::draw_hud_line(hud.as_str(), false);
 }

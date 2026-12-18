@@ -54,8 +54,16 @@ static RCS_BGR10_READY: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SurfFmt {
     Bgra8,   // 0x0c0: B8G8R8A8_UNORM
+    Rgba8,   // 0x0c7: R8G8B8A8_UNORM
     Bgr10A2, // 0x0d1: B10G10R10A2_UNORM (B[9:0], G[19:10], R[29:20], A[31:30])
     A8,      // 0x144: A8_UNORM
+}
+
+static LAST_RCS_FAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn last_fail_code() -> u32 {
+    LAST_RCS_FAIL.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy)]
@@ -247,6 +255,7 @@ fn surface(addr: u32, fmt: SurfFmt, layout: Layout) -> [u32; 16] {
     let mut s = [0; 16];
     let hw_fmt = match fmt {
         SurfFmt::Bgra8 => 0x0c0,   // ISL_FORMAT_B8G8R8A8_UNORM
+        SurfFmt::Rgba8 => 0x0c7,   // ISL_FORMAT_R8G8B8A8_UNORM
         SurfFmt::Bgr10A2 => 0x0d1, // ISL_FORMAT_B10G10R10A2_UNORM (209)
         SurfFmt::A8 => 0x144,      // ISL_FORMAT_A8_UNORM
     };
@@ -543,10 +552,11 @@ impl Rcs3dEngine {
         self.seq += 1;
         let ring = self.dma + RING;
         let mut start = self.tail as usize / 4;
+        let mut head = self.tail;
         unsafe {
-            if start + words.len() > 1024 {
-                core::ptr::write_bytes((ring as *mut u32).add(start), 0, 1024 - start);
-                start = 0
+            if start + words.len() >= 1024 {
+                start = 0;
+                head = 0;
             }
             core::ptr::copy_nonoverlapping(
                 words.as_ptr(),
@@ -554,7 +564,7 @@ impl Rcs3dEngine {
                 words.len(),
             );
         }
-        let tail = ((start + words.len()) * 4 % 4096) as u32;
+        let tail = ((start + words.len()) * 4) as u32;
         let slot = (self.seq & 1) * SLOT as u64;
         let lrc = self.dma + A + slot;
         unsafe { core::ptr::write_bytes(lrc as *mut u8, 0, SLOT) }
@@ -563,7 +573,7 @@ impl Rcs3dEngine {
             self.dma + TABLE,
             REG_RCS0_BASE,
             RING_VA,
-            self.tail,
+            head,
             tail,
         );
         clflush_range(lrc, SLOT);
@@ -575,18 +585,19 @@ impl Rcs3dEngine {
             context_id(self.seq),
             false,
         );
-        for _ in 0..200000 {
+        for _ in 0..2_000_000 {
             clflush_range(self.dma + FENCE, 64);
             if unsafe { core::ptr::read_volatile((self.dma + FENCE) as *const u64) } == self.seq
-                && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == tail
+                && mmio_r32(self.bar, REG_RCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                self.tail = tail;
+                self.tail = tail % 4096;
 
                 return true;
             }
             core::hint::spin_loop()
         }
         self.timed_out = true;
+        LAST_RCS_FAIL.store(0xA, Ordering::Relaxed);
         RCS_3D_READY.store(false, Ordering::Release);
         false
     }
@@ -672,9 +683,15 @@ impl Rcs3dEngine {
         src: impl FnMut(usize) -> Option<u64>,
     ) -> bool {
         let Some(n) = q.rt.bytes(false) else {
+            LAST_RCS_FAIL.store(6, Ordering::Relaxed);
             return false;
         };
-        if !q.valid() || !self.map_guest_window(true, n, q.touched_pages(), dst) {
+        if !q.valid() {
+            LAST_RCS_FAIL.store(6, Ordering::Relaxed);
+            return false;
+        }
+        if !self.map_guest_window(true, n, q.touched_pages(), dst) {
+            LAST_RCS_FAIL.store(7, Ordering::Relaxed);
             return false;
         }
         let dma = self.dma;
@@ -686,16 +703,23 @@ impl Rcs3dEngine {
             unsafe { core::slice::from_raw_parts_mut((dma + PFNS) as *mut u64, rt.len() / 4) };
         let src_pt = if program != Program::Color {
             let Some(m) = tex.bytes(program == Program::Glyph) else {
+                LAST_RCS_FAIL.store(8, Ordering::Relaxed);
                 return false;
             };
             if !self.map_guest_window(false, m, 0..m.div_ceil(16384), src) {
+                LAST_RCS_FAIL.store(8, Ordering::Relaxed);
                 return false;
             }
             snapshot(TEX_PT, m)
         } else {
             &[]
         };
-        if !disjoint(rt, src_pt, keys) || !self.submit(q, tex, program, true) {
+        if !disjoint(rt, src_pt, keys) {
+            LAST_RCS_FAIL.store(9, Ordering::Relaxed);
+            return false;
+        }
+        if !self.submit(q, tex, program, true) {
+            LAST_RCS_FAIL.store(0xA, Ordering::Relaxed);
             return false;
         }
         for i in q.touched_pages() {
@@ -985,7 +1009,12 @@ fn dispatch(
             }
             Program::Magenta | Program::Constant | Program::Raw | Program::Fixed => false,
         };
-    if !ready() || !cap || LOCK.swap(true, Ordering::Acquire) {
+    if !ready() {
+        LAST_RCS_FAIL.store(4, Ordering::Relaxed);
+        return false;
+    }
+    if !cap || LOCK.swap(true, Ordering::Acquire) {
+        LAST_RCS_FAIL.store(5, Ordering::Relaxed);
         return false;
     }
     let e = unsafe { &mut *core::ptr::addr_of_mut!(RCS) };

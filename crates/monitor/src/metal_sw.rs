@@ -241,10 +241,18 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const BGRA: u32 = 0x4247_5241;
 
 static GPU_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static GPU_LAST_REJECT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Snapshot of `[bcs_fill, bcs_copy, rcs_solid, rcs_tex, rcs_a8, sw_fallback]` draw counters.
 pub fn gpu_stats() -> [u64; 6] {
     GPU_COUNTS.each_ref().map(|n| n.load(Relaxed))
+}
+
+/// Last hardware-acceleration rejection code (`0`=none, `1`=rt_fmt, `2`=src_fmt, `3`=small,
+/// `4..A`=RCS gate/map/disjoint/timeout, `C`=tri_fallback).
+pub fn last_reject_code() -> u32 {
+    let r = xe2_3d::last_fail_code();
+    if r != 0 { r } else { GPU_LAST_REJECT.load(Relaxed) }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -274,6 +282,8 @@ impl TexInfo {
     fn surf_fmt(&self) -> Option<SurfFmt> {
         if self.pixfmt == BGRA {
             Some(SurfFmt::Bgra8)
+        } else if self.is_rgba8() {
+            Some(SurfFmt::Rgba8)
         } else if self.is_bgr10() {
             Some(SurfFmt::Bgr10A2)
         } else if self.pixfmt == 0x4138_2020 {
@@ -397,12 +407,15 @@ unsafe fn gpu_texture(
     let area = w.saturating_mul(h);
     let glyph = src.pixfmt == 0x4138_2020;
     let Some(rt_fmt) = target.surf_fmt().filter(|&f| f != SurfFmt::A8) else {
+        GPU_LAST_REJECT.store(1, Relaxed);
         return false;
     };
     let Some(src_fmt) = src.surf_fmt() else {
+        GPU_LAST_REJECT.store(2, Relaxed);
         return false;
     };
     if area < if glyph { 64 } else { 512 } {
+        GPU_LAST_REJECT.store(3, Relaxed);
         return false;
     }
     let exact = s - u == w as f32 && t - v == h as f32;
@@ -1921,23 +1934,25 @@ unsafe fn exec_draw(
                         let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
                         let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
                         let ry1 = ((max_y + 0.5).max(0.0) as usize).min(sc_y1);
+                        let is_clear = r < 0.001 && g < 0.001 && b < 0.001 && a < 0.001;
                         unsafe {
                             fill_solid_rect(
                                 root, depth, target, rx0, ry0, rx1, ry1,
                                 f32_to_u8(b), f32_to_u8(g), f32_to_u8(r), f32_to_u8(a),
-                                a < 0.999,
+                                !is_clear && a < 0.999,
                             );
                         }
                         t += 2;
                         continue;
                     }
                 }
+                let is_clear = r < 0.001 && g < 0.001 && b < 0.001 && a < 0.001;
                 unsafe {
                     rasterize_solid_tri(
                         root, depth, target, sc_x0, sc_y0, sc_x1, sc_y1,
                         x0, y0, x1, y1, x2, y2,
                         f32_to_u8(b), f32_to_u8(g), f32_to_u8(r), f32_to_u8(a),
-                        a < 0.999,
+                        !is_clear && a < 0.999,
                     );
                 }
             }

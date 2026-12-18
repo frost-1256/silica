@@ -910,10 +910,11 @@ impl BcsEngine {
         self.fence_seq += 1;
         let seq = self.fence_seq;
         let mut pos = self.tail as usize / 4;
+        let mut head = self.tail;
         unsafe {
-            if pos + cmd.len() + 10 > 1024 {
-                core::ptr::write_bytes((ring as *mut u32).add(pos), 0, 1024 - pos);
+            if pos + cmd.len() + 10 >= 1024 {
                 pos = 0;
+                head = 0;
             }
             // Invalidate translations before BLT. Post-sync qword store to GGTT after draining writes.
             for packet in [
@@ -936,7 +937,7 @@ impl BcsEngine {
                 pos += packet.len();
             }
         }
-        let tail = (pos * 4 % 4096) as u32;
+        let tail = (pos * 4) as u32;
         clflush_range(ring, 4096);
         // Alternate between two 32 KiB LRC slots (A/B) with unique monotonically advancing
         // SW_CTX_ID and zero+clflush the slot before reuse so prior hardware context-save
@@ -955,19 +956,19 @@ impl BcsEngine {
             self.dma + ROOT,
             REG_BCS0_BASE,
             GGTT_BCS_RING,
-            self.tail,
+            head,
             tail,
         );
         clflush_range(lrc_phys, 0x8000);
         let first_init = !self.initialized;
         self.initialized = true;
         launch_ctx(self.bar, REG_BCS0_BASE, lrc_ggtt, ctx_id, first_init);
-        for _ in 0..200000 {
+        for _ in 0..2_000_000 {
             clflush_range(out + 64, 64);
             if unsafe { core::ptr::read_volatile((out + 64) as *const u64) } == seq
-                && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == tail
+                && mmio_r32(self.bar, REG_BCS0_BASE + RING_HEAD_OFF) & 0xffc == (tail & 0xffc)
             {
-                self.tail = tail;
+                self.tail = tail % 4096;
                 return true;
             }
             core::hint::spin_loop();
