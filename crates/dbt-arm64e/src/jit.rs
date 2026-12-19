@@ -3507,7 +3507,9 @@ where
                         }
                         VecShiftKind::Sshr => {
                             if shift > 0 {
-                                asm.sar_ri(Reg64::Rax, shift);
+                                // x86_64 SAR masks imm8 to 6 bits (64 -> 0); clamp to 63 so
+                                // ARM64 SSHR #64 sign-fills the lane with 0 or -1.
+                                asm.sar_ri(Reg64::Rax, shift.min((elem_bytes * 8 - 1) as u8));
                             }
                         }
                     }

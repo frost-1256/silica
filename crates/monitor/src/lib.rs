@@ -47,6 +47,102 @@ static GUEST_RAM_END: AtomicU64 = AtomicU64::new(0x2_8000_0000);
 /// Selected guest CPU identity profile (configured from UEFI Setup Utility).
 /// 0 = Apple M1, 1 = Apple M4, 2 = Cortex-A76, 3 = Neoverse N2, 4 = Snapdragon X
 static GUEST_CPU_PROFILE: AtomicU8 = AtomicU8::new(0);
+static mut EL0_SVC_RING: [(u64, u64, u64, u64, u64, u64, u64, [u8; 64], u8); 32] =
+    [(0, 0, 0, 0, 0, 0, 0, [0; 64], 0); 32];
+static mut EL0_SVC_RING_IDX: usize = 0;
+static mut EL0_SVC_TOTAL: u64 = 0;
+
+fn read_guest_u16_safe(cpu: &CpuState, va: u64) -> Option<u16> {
+    if va == 0 || va >= 0x0000_8000_0000_0000 || (va & 0xFFF) > 0xFFE {
+        return None;
+    }
+    let par = mmu::translate_at(
+        va,
+        cpu.ttbr0_el1,
+        cpu.ttbr1_el1,
+        cpu.mair_el1,
+        cpu.tcr_el1,
+        (cpu.sctlr_el1 & 1) != 0,
+    );
+    if (par & 1) != 0 {
+        return None;
+    }
+    let pa = (par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF);
+    Some(unsafe { (pa as *const u16).read_unaligned() })
+}
+
+fn read_guest_u64_safe(cpu: &CpuState, va: u64) -> Option<u64> {
+    if va == 0 || va >= 0x0000_8000_0000_0000 || (va & 0xFFF) > 0xFF8 {
+        return None;
+    }
+    let par = mmu::translate_at(
+        va,
+        cpu.ttbr0_el1,
+        cpu.ttbr1_el1,
+        cpu.mair_el1,
+        cpu.tcr_el1,
+        (cpu.sctlr_el1 & 1) != 0,
+    );
+    if (par & 1) != 0 {
+        return None;
+    }
+    let pa = (par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF);
+    Some(unsafe { (pa as *const u64).read_unaligned() })
+}
+
+fn read_guest_obj_attr_name(cpu: &CpuState, obj_attr_ptr: u64, out: &mut [u8; 64]) -> u8 {
+    let Some(ustr_ptr) = read_guest_u64_safe(cpu, obj_attr_ptr.wrapping_add(16)) else {
+        return 0;
+    };
+    let Some(ulen_bytes) = read_guest_u16_safe(cpu, ustr_ptr) else {
+        return 0;
+    };
+    let Some(buf_ptr) = read_guest_u64_safe(cpu, ustr_ptr.wrapping_add(8)) else {
+        return 0;
+    };
+    let ulen = (ulen_bytes as usize) / 2;
+    if ulen == 0 {
+        return 0;
+    }
+    let n = ulen.min(64);
+    for i in 0..n {
+        let Some(ch) = read_guest_u16_safe(cpu, buf_ptr.wrapping_add((i * 2) as u64)) else {
+            return i as u8;
+        };
+        out[i] = if (0x20..=0x7E).contains(&ch) { ch as u8 } else { b'?' };
+    }
+    n as u8
+}
+
+/// Dump the last 32 EL0 syscalls (`SVC`) for diagnosing WoA `0xc000021a` (`smss.exe` exit).
+pub fn dump_el0_svc_ring(com: &mut SerialPort) {
+    let total = unsafe { EL0_SVC_TOTAL };
+    let idx = unsafe { EL0_SVC_RING_IDX };
+    let _ = writeln!(com, "[el0-ring] Total EL0 SVCs = {} (last 32):", total);
+    let count = (total as usize).min(32);
+    for i in 0..count {
+        let slot = (idx + 32 - count + i) & 31;
+        let (seq, imm, x0, x1, x2, pc, lr, name, nlen) = unsafe { EL0_SVC_RING[slot] };
+        let name_str = if nlen > 0 {
+            core::str::from_utf8(&name[..nlen as usize]).unwrap_or("")
+        } else {
+            ""
+        };
+        if !name_str.is_empty() {
+            let _ = writeln!(
+                com,
+                "[el0-ring]   #{} SVC {:#x} X0={:#x} X1={:#x} X2={:#x} PC={:#x} LR={:#x} \"{}\"",
+                seq, imm, x0, x1, x2, pc, lr, name_str
+            );
+        } else {
+            let _ = writeln!(
+                com,
+                "[el0-ring]   #{} SVC {:#x} X0={:#x} X1={:#x} X2={:#x} PC={:#x} LR={:#x}",
+                seq, imm, x0, x1, x2, pc, lr
+            );
+        }
+    }
+}
 static mut GUEST_HOST_NAME_BUF: [u8; 32] = [0; 32];
 static GUEST_HOST_NAME_LEN: AtomicU8 = AtomicU8::new(0);
 static mut GUEST_CPU_NAME_BUF: [u8; 32] = [0; 32];
@@ -902,12 +998,18 @@ pub fn boot_arm64_woa(
         }
     }
     if let Some(dimg) = disk_image {
-        file_cursor = (file_cursor + 0xFFF) & !0xFFF;
-        if file_cursor + dimg.len() <= kernel_load_arena.len() {
-            kernel_load_arena[file_cursor..file_cursor + dimg.len()].copy_from_slice(dimg);
-            let phys = arena_base + file_cursor as u64;
-            uefi_arm64::set_disk_image(phys, dimg.len());
-            file_cursor += dimg.len();
+        // Zero-copy: large USB WoA images (e.g. 662 MiB boot.wim) stay in their own UEFI
+        // allocation so they don't consume Windows' guest RAM arena.
+        if dimg.len() > 32 * 1024 * 1024 {
+            uefi_arm64::set_disk_image(dimg.as_ptr() as u64, dimg.len());
+        } else {
+            file_cursor = (file_cursor + 0xFFF) & !0xFFF;
+            if file_cursor + dimg.len() <= kernel_load_arena.len() {
+                kernel_load_arena[file_cursor..file_cursor + dimg.len()].copy_from_slice(dimg);
+                let phys = arena_base + file_cursor as u64;
+                uefi_arm64::set_disk_image(phys, dimg.len());
+                file_cursor += dimg.len();
+            }
         }
     } else if nvme::init() {
         uefi_arm64::set_nvme_disk();
@@ -1502,7 +1604,68 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                 if cpu.current_el == 0 && cpu.vbar_el1 != 0 {
                     // User-space (EL0) syscall (`SVC #0x80`) -> VBAR_EL1 + 0x400
                     el0_svc_count += 1;
-                    if el0_svc_count <= 3 || (el0_svc_count % 50000) == 0 {
+                    // Inspect NtRaiseHardError(0xC000021A) params from smss.exe if triggered
+                    // If smss.exe raises 0xC000021A via NtRaiseHardError(status, nparams, mask, params, ...),
+                    // print the exact failing subsystem/DLL name (UNICODE_STRING) and NTSTATUS!
+                    if cpu.exit_arg == 0x167 && (cpu.x[0] as u32) == 0xC000_021A {
+                        let _ = writeln!(
+                            com,
+                            "[woa-21a] NtRaiseHardError(status={:#x}, nparams={}, mask={:#x}, params={:#x}, opt={}, resp={:#x})",
+                            cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]
+                        );
+                        if cpu.x[3] != 0 && cpu.x[3] < 0x0000_8000_0000_0000 {
+                            let p = cpu.x[3] as *const u64;
+                            let p0 = unsafe { p.read_unaligned() };
+                            let p1 = unsafe { p.add(1).read_unaligned() };
+                            let p2 = unsafe { p.add(2).read_unaligned() };
+                            let p3 = unsafe { p.add(3).read_unaligned() };
+                            let _ = writeln!(
+                                com,
+                                "[woa-21a] params=[{:#x}, {:#x}, {:#x}, {:#x}]",
+                                p0, p1, p2, p3
+                            );
+                            if (cpu.x[2] & 1) != 0 && p0 != 0 && p0 < 0x0000_8000_0000_0000 {
+                                let ustr = p0 as *const u16;
+                                let ulen = unsafe { ustr.read_unaligned() } as usize / 2;
+                                let buf_ptr = unsafe { (p0 as *const u64).add(1).read_unaligned() };
+                                if buf_ptr != 0 && buf_ptr < 0x0000_8000_0000_0000 && ulen > 0 {
+                                    let mut s = [0u8; 128];
+                                    let n = ulen.min(127);
+                                    for i in 0..n {
+                                        let ch = unsafe { (buf_ptr as *const u16).add(i).read_unaligned() };
+                                        s[i] = if (0x20..=0x7E).contains(&ch) { ch as u8 } else { b'?' };
+                                    }
+                                    if let Ok(txt) = core::str::from_utf8(&s[..n]) {
+                                        let _ = writeln!(com, "[woa-21a] param0=\"{}\"", txt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        let slot = EL0_SVC_RING_IDX & 31;
+                        let mut name = [0u8; 64];
+                        let nlen = match cpu.exit_arg {
+                            0x12 | 0x33 | 0x37 | 0x55 | 0x1d | 0x48 => {
+                                read_guest_obj_attr_name(&cpu, cpu.x[2], &mut name)
+                            }
+                            _ => 0,
+                        };
+                        EL0_SVC_RING[slot] = (
+                            el0_svc_count,
+                            cpu.exit_arg,
+                            cpu.x[0],
+                            cpu.x[1],
+                            cpu.x[2],
+                            cpu.pc,
+                            cpu.x[30],
+                            name,
+                            nlen,
+                        );
+                        EL0_SVC_RING_IDX = (slot + 1) & 31;
+                        EL0_SVC_TOTAL = el0_svc_count;
+                    }
+                    if el0_svc_count <= 60 || (el0_svc_count % 50000) == 0 {
                         let _ = writeln!(
                             com,
                             "[el0] SVC #{:#x} #{} X16={} X0={:#x} X1={:#x} X2={:#x} PC={:#x} LR={:#x}",
@@ -1810,12 +1973,16 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                 cache.clear_last_slot();
                 let vec_off = if from_el0 { 0x400 } else if old_sel == 1 { 0x200 } else { 0x000 };
                 cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
-                if data_abort_count <= 5 || (data_abort_count % 50000) == 0 {
-                    let _ = writeln!(
-                        com,
-                        "[exc] Guest Data Abort #{} (el0={}): FAR={:#x} ELR={:#x} ESR={:#x} -> VBAR+{:#x}={:#x}",
-                        data_abort_count, from_el0, cpu.far_el1, cpu.elr_el1, cpu.esr_el1, vec_off, cpu.pc
-                    );
+                if data_abort_count <= 5 || from_el0 || (data_abort_count % 50000) == 0 {
+                    static EL0_DA_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    let log_el0 = from_el0 && EL0_DA_LOGS.fetch_add(1, Ordering::Relaxed) < 30;
+                    if data_abort_count <= 5 || log_el0 || (data_abort_count % 50000) == 0 {
+                        let _ = writeln!(
+                            com,
+                            "[exc] Guest Data Abort #{} (el0={}): FAR={:#x} ELR={:#x} ESR={:#x} -> VBAR+{:#x}={:#x}",
+                            data_abort_count, from_el0, cpu.far_el1, cpu.elr_el1, cpu.esr_el1, vec_off, cpu.pc
+                        );
+                    }
                 }
             }
             ExitReason::Eret => {
@@ -1938,11 +2105,11 @@ fn shadow_fetch_va(addr: u64) -> u64 {
             ExitReason::Brk => {
                 if uefi_arm64::boot_services_exited() {
                     static NTOS_BRK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                    if NTOS_BRK.fetch_add(1, Ordering::Relaxed) < 8 {
+                    if NTOS_BRK.fetch_add(1, Ordering::Relaxed) < 24 {
                         let _ = writeln!(
                             com,
-                            "[ntos-brk] imm={:#x} pc={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x}",
-                            cpu.exit_arg, cpu.pc, cpu.x[30], cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4]
+                            "[ntos-brk] el={} imm={:#x} pc={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x}",
+                            cpu.current_el >> 2, cpu.exit_arg, cpu.pc, cpu.x[30], cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4]
                         );
                         if cpu.x[4] >= 0xFFFF_8000_0000_0000 {
                             let p = cpu.x[4] as *const u64;

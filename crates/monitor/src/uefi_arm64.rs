@@ -1339,6 +1339,7 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
             SVC_RT_SET_VARIABLE => EFI_SUCCESS,
             SVC_RT_RESET_SYSTEM => {
                 let _ = writeln!(com, "[uefi-arm64] RT->ResetSystem(type={})", cpu.x[0]);
+                crate::dump_el0_svc_ring(&mut com);
                 EFI_SUCCESS
             }
             // ConOut / ConIn

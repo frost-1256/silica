@@ -1713,7 +1713,11 @@ pub unsafe extern "sysv64" fn exec_vec_shift_acc(cpu: *mut CpuState, packed: u64
         let res: u64 = match op {
             6 => {
                 // SRI: insert top (bits - shift) of u into bottom of d
-                let keep_mask = if shift >= 64 { 0 } else { mask << (bits as u32 - shift) };
+                let keep_mask = if shift >= bits as u32 {
+                    mask
+                } else {
+                    mask << (bits as u32 - shift)
+                };
                 let ins = if shift >= 64 { 0 } else { u >> shift };
                 (d & (keep_mask & mask)) | ins
             }

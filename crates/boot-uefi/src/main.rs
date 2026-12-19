@@ -478,6 +478,18 @@ unsafe fn load_esp_disk_img(
     con_out: *mut SimpleTextOutputProtocol,
     com: &mut monitor::serial::SerialPort,
 ) -> Option<(u64, u64)> {
+    unsafe { load_esp_disk_img_rel(bs, image_handle, con_out, com, "disk.img") }
+}
+
+/// Load any large disk image `\EFI\Silica\<rel_path>` (e.g. `disk.img` or `woa\woa.img`)
+/// into contiguous high RAM (`>= 8 GiB`, or any available RAM) using exact UEFI file size.
+unsafe fn load_esp_disk_img_rel(
+    bs: *mut EfiBootServices,
+    image_handle: EfiHandle,
+    con_out: *mut SimpleTextOutputProtocol,
+    com: &mut monitor::serial::SerialPort,
+    rel_path: &str,
+) -> Option<(u64, u64)> {
     let mut loaded_img_ptr: *mut c_void = core::ptr::null_mut();
     if unsafe {
         ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_PROTOCOL_GUID, &mut loaded_img_ptr)
@@ -505,7 +517,7 @@ unsafe fn load_esp_disk_img(
         return None;
     }
 
-    let file = unsafe { open_esp_rel(root, "disk.img") };
+    let file = unsafe { open_esp_rel(root, rel_path) };
     if file.is_null() {
         unsafe { ((*root).close)(root) };
         return None;
@@ -529,14 +541,16 @@ unsafe fn load_esp_disk_img(
         find_free_high_ram(bs, 0x3_0000_0000, 0x0020_0000, pages)
             .or_else(|| find_free_high_ram(bs, 0x2_8000_0000, 0x0020_0000, pages))
             .or_else(|| find_free_high_ram(bs, 0x2_0000_0000, 0x0020_0000, pages))
+            .or_else(|| find_free_high_ram(bs, 0x1_0000_0000, 0x0020_0000, pages))
     }) else {
         let _ = writeln!(
             com,
-            "[uefi] Found disk.img ({} MiB) but insufficient high RAM >= 8 GiB; falling back to NVMe",
+            "[uefi] Found {} ({} MiB) but insufficient high RAM; falling back to NVMe",
+            rel_path,
             file_size / (1024 * 1024)
         );
         unsafe {
-            uefi_print(con_out, "[Silica] Not enough high RAM for disk.img (need >=8GB); falling back to NVMe\n");
+            uefi_print(con_out, "[Silica] Not enough high RAM for USB image; falling back to NVMe\n");
             ((*file).close)(file);
             ((*root).close)(root);
         }
@@ -556,11 +570,16 @@ unsafe fn load_esp_disk_img(
 
     let _ = write!(
         com,
-        "[uefi] Loading \\EFI\\Silica\\disk.img ({} MiB @ {:#x}) [USB Live] ",
+        "[uefi] Loading \\EFI\\Silica\\{} ({} MiB @ {:#x}) [USB Live] ",
+        rel_path,
         file_size / (1024 * 1024),
         disk_addr
     );
-    unsafe { uefi_print(con_out, "[Silica] Loading USB Live disk.img into RAM ") };
+    unsafe {
+        uefi_print(con_out, "[Silica] Loading USB image \\EFI\\Silica\\");
+        uefi_print(con_out, rel_path);
+        uefi_print(con_out, " into RAM ");
+    }
 
     let dst = unsafe { core::slice::from_raw_parts_mut(disk_addr as *mut u8, file_size as usize) };
     let mut total_read = 0usize;
@@ -1253,19 +1272,24 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 }
             }
 
-            // Load optional GPT+FAT32 WoA boot disk image (\EFI\Silica\woa\woa.img, up to 32 MiB)
-            let mut disk_opt: Option<&[u8]> = None;
-            let mut dimg_addr: EfiPhysicalAddress = 0;
-            let dimg_pages: usize = 8192; // 32 MiB
-            if ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, dimg_pages, &mut dimg_addr)
-                == EFI_SUCCESS
-            {
-                let dimg_buf = core::slice::from_raw_parts_mut(dimg_addr as *mut u8, dimg_pages * 4096);
-                if let Some(dlen) = load_esp_file(bs, image_handle, "woa\\woa.img", dimg_buf) {
-                    disk_opt = Some(&dimg_buf[..dlen]);
-                    uefi_print(con_out, "[Silica] Loaded \\EFI\\Silica\\woa\\woa.img\n");
-                }
-            }
+            // Load optional GPT+FAT32 WoA boot disk image (\EFI\Silica\woa\woa.img) dynamically
+            // into high RAM so the full 662 MiB WinPE image boots directly off USB without NVMe!
+            let disk_opt: Option<&[u8]> = load_esp_disk_img_rel(
+                bs,
+                image_handle,
+                con_out,
+                &mut com,
+                "woa\\woa.img",
+            )
+            .map(|(addr, len)| {
+                let _ = writeln!(
+                    com,
+                    "[uefi] Using USB WoA disk image ({} MiB @ {:#x})",
+                    len / (1024 * 1024),
+                    addr
+                );
+                core::slice::from_raw_parts(addr as *const u8, len as usize)
+            });
 
             let mut map_key: usize = 0;
             let mut desc_size: usize = 0;
