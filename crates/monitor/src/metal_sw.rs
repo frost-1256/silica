@@ -2406,7 +2406,9 @@ unsafe fn exec_draw(
                 }
                 t += 1;
             }
-        } else if pos_off == 0 && frag_tex[..16].iter().all(|&id| id == 0) {
+        } else if pos_off == 0
+            && (0..16).all(|s| (frag_tex_fresh_mask & (1 << s)) == 0 || frag_tex[s] == 0)
+        {
             // CoreAnimation untextured solid-color indexed CALayer (`XYZW` at +0, premultiplied `RGBA` at +16)
             let read_c = |idx: u32| -> [f32; 4] {
                 let p = vb_base + (idx as u64) * 48 + 16;
@@ -2565,7 +2567,17 @@ unsafe fn exec_draw(
         && f5.abs() < 0.01
         && f11.abs() < 0.01;
     let stride: u64 = if is_stride24 { 24 } else { 16 };
-    let alpha_blend = true;
+    // SkyLight triple-buffer damage copies (`1280x800 b3a8 -> b3a8`, stride 16, no ftex[3]/fb[0])
+    // must overwrite stale pixels including transparent/cleared `a == 0` regions.
+    let is_swapchain_copy = is_screen
+        && !is_stride24
+        && src_tex.width == target.width
+        && src_tex.height == target.height
+        && src_tex.is_bgr10()
+        && target.is_bgr10()
+        && frag_tex[3] == 0
+        && frag_buf[0].0 == 0;
+    let alpha_blend = !is_swapchain_copy;
 
     let read_v = |idx: u32| -> (f32, f32, f32, f32, f32) {
         let p = vb_base + (idx as u64) * stride;
