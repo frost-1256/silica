@@ -1205,10 +1205,15 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 continue;
             }
         }
-        let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
-            (cpu.ttbr1_el1 >> 48) as u16
-        } else {
-            (cpu.ttbr0_el1 >> 48) as u16
+        let cur_asid = {
+            let t0_asid = (cpu.ttbr0_el1 >> 48) as u16;
+            if t0_asid != 0 {
+                t0_asid
+            } else if (cpu.tcr_el1 & (1 << 22)) != 0 {
+                (cpu.ttbr1_el1 >> 48) as u16
+            } else {
+                0
+            }
         };
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
@@ -1519,6 +1524,8 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                                 cache.set_asid_shared_dyld(asid, false);
                             }
                             unsafe { ASID_TTBR0[slot] = cpu.ttbr0_el1 };
+                        } else if uefi_arm64::boot_services_exited() {
+                            cache.invalidate_user_blocks();
                         }
                     }
                     sysreg::TTBR1_EL1 => {
@@ -1609,10 +1616,15 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
                         } else if (va >> 63) == 0 {
-                            let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
-            (cpu.ttbr1_el1 >> 48) as u16
-        } else {
-            (cpu.ttbr0_el1 >> 48) as u16
+                            let cur_asid = {
+            let t0_asid = (cpu.ttbr0_el1 >> 48) as u16;
+            if t0_asid != 0 {
+                t0_asid
+            } else if (cpu.tcr_el1 & (1 << 22)) != 0 {
+                (cpu.ttbr1_el1 >> 48) as u16
+            } else {
+                0
+            }
         };
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
@@ -2096,10 +2108,15 @@ pub fn run_ap_vcpu(
             }
             continue;
         }
-        let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
-            (cpu.ttbr1_el1 >> 48) as u16
-        } else {
-            (cpu.ttbr0_el1 >> 48) as u16
+        let cur_asid = {
+            let t0_asid = (cpu.ttbr0_el1 >> 48) as u16;
+            if t0_asid != 0 {
+                t0_asid
+            } else if (cpu.tcr_el1 & (1 << 22)) != 0 {
+                (cpu.ttbr1_el1 >> 48) as u16
+            } else {
+                0
+            }
         };
         let func = if let Some(f) = cache.lookup_fast(cur_asid, cpu.pc) {
             f
@@ -2289,10 +2306,15 @@ pub fn run_ap_vcpu(
                             cache.invalidate_all();
                             mmu::signal_icache_shootdown(true);
                         } else if (va >> 63) == 0 {
-                            let cur_asid = if (cpu.tcr_el1 & (1 << 22)) != 0 {
-            (cpu.ttbr1_el1 >> 48) as u16
-        } else {
-            (cpu.ttbr0_el1 >> 48) as u16
+                            let cur_asid = {
+            let t0_asid = (cpu.ttbr0_el1 >> 48) as u16;
+            if t0_asid != 0 {
+                t0_asid
+            } else if (cpu.tcr_el1 & (1 << 22)) != 0 {
+                (cpu.ttbr1_el1 >> 48) as u16
+            } else {
+                0
+            }
         };
                             cache.invalidate_user_page(cur_asid, va);
                             mmu::signal_icache_shootdown(false);
