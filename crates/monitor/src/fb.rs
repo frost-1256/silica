@@ -740,9 +740,18 @@ pub fn blit_bgra_paged_ex(
     }
 }
 
+static HUD_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+pub fn set_hud_enabled(enabled: bool) {
+    HUD_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 /// Draw a compact single-line live status HUD at the bottom edge (or top edge for fatal errors)
 /// directly on UEFI GOP so real bare-metal hardware shows telemetry without covering the macOS menu bar.
 pub fn draw_hud_line(text: &str, fatal: bool) {
+    if !fatal && !HUD_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     // Fatal banners must never deadlock if another CPU or caller holds FB_LOCK!
     let _g = if fatal { None } else { Some(FbGuard::acquire()) };
     unsafe {

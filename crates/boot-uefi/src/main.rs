@@ -332,8 +332,8 @@ unsafe fn load_boot_settings(
                 if let Some(s) = BootSettings::parse(&buf[..n]) {
                     let _ = writeln!(
                         com,
-                        "[setup] Loaded from ESP \\EFI\\Silica\\setup.cfg ({}B, default_linux={}, ram={}MiB)",
-                        n, s.default_linux, s.linux_ram_mb
+                        "[setup] Loaded from ESP \\EFI\\Silica\\setup.cfg ({}B, default={}, ram={}MiB, smp={}, hud={}, xe2={})",
+                        n, s.default_os.label(), s.linux_ram_mb, s.smp_cores, s.show_hud, s.xe2_hw
                     );
                     return (s, "Loaded from ESP");
                 }
@@ -357,8 +357,8 @@ unsafe fn load_boot_settings(
             if let Some(s) = BootSettings::parse(&buf[..n]) {
                 let _ = writeln!(
                     com,
-                    "[setup] Loaded from UEFI NVRAM ({}B, default_linux={}, ram={}MiB)",
-                    n, s.default_linux, s.linux_ram_mb
+                    "[setup] Loaded from UEFI NVRAM ({}B, default={}, ram={}MiB, smp={}, hud={}, xe2={})",
+                    n, s.default_os.label(), s.linux_ram_mb, s.smp_cores, s.show_hud, s.xe2_hw
                 );
                 return (s, "Loaded from NVRAM");
             }
@@ -685,6 +685,7 @@ unsafe fn discover_gop(bs: *mut EfiBootServices, boot_args: &mut Arm64BootArgs) 
 unsafe fn discover_madt_apic_ids(
     system_table: *const EfiSystemTable,
     com: &mut monitor::serial::SerialPort,
+    max_cores: u8,
 ) {
     #[inline]
     unsafe fn valid_sdt_addr(addr: u64) -> Option<*const u8> {
@@ -832,13 +833,18 @@ unsafe fn discover_madt_apic_ids(
     }
 
     if count > 0 {
-        monitor::smp::set_madt_apic_ids(&apics[..count]);
-        let _ = write!(com, "[uefi] ACPI MADT: {} CPU APIC IDs [", count);
-        let shown = count.min(16);
+        let used = if max_cores > 0 {
+            count.min(max_cores as usize)
+        } else {
+            count
+        };
+        monitor::smp::set_madt_apic_ids(&apics[..used]);
+        let _ = write!(com, "[uefi] ACPI MADT: {}/{} CPU APIC IDs [", used, count);
+        let shown = used.min(16);
         for (i, &id) in apics[..shown].iter().enumerate() {
             let _ = write!(com, "{}{}", if i > 0 { ", " } else { "" }, id);
         }
-        if count > shown {
+        if used > shown {
             let _ = write!(com, ", ...");
         }
         let _ = writeln!(com, "]");
@@ -973,9 +979,8 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         uefi_print(con_out, "Silica - Bare-Metal Ring 0 Multi-ISA Bootloader\n");
         let mut boot_args = Arm64BootArgs::new();
 
-        // 1. Discover GOP framebuffer & ACPI MADT CPU APIC IDs before ExitBootServices
+        // 1. Discover GOP framebuffer before UI
         discover_gop(bs, &mut boot_args);
-        discover_madt_apic_ids(system_table, &mut com);
 
         // 1.5. Load persisted Setup settings & run modern GOP Pixel-Drawn UEFI UI
         let rt = (*system_table).runtime_services;
@@ -1003,6 +1008,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 core::arch::asm!("hlt", options(nomem, nostack));
             }
         }
+        // Apply global runtime settings (HUD visibility & SMP core limit)
+        monitor::fb::set_hud_enabled(settings.show_hud);
+        discover_madt_apic_ids(system_table, &mut com, settings.smp_cores);
         let gpu_fast_test = action == BootAction::GpuFastTest;
         let boot_linux = action == BootAction::Linux;
 
@@ -1561,38 +1569,42 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
 
         // 2d-bis. Load optional Intel Xe2 GuC firmware (`\EFI\Silica\fw\lnl_guc.bin`)
         // and allocate a 4 MiB physically contiguous DMA arena below 4 GiB for bare-metal
-        // Intel Arc 130V (Xe2-LPG) GGTT / GuC / BCS / RCS acceleration.
-        let mut guc_buf_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
-        let guc_buf_pages: usize = 128; // 512 KiB (lnl_guc.bin is ~353 KiB)
-        if ((*bs).allocate_pages)(
-            EFI_ALLOCATE_MAX_ADDRESS,
-            EFI_LOADER_DATA,
-            guc_buf_pages,
-            &mut guc_buf_addr,
-        ) == EFI_SUCCESS
-        {
-            let guc_slice =
-                core::slice::from_raw_parts_mut(guc_buf_addr as *mut u8, guc_buf_pages * 4096);
-            if let Some(guc_len) = load_esp_file(bs, image_handle, "fw\\lnl_guc.bin", guc_slice) {
-                monitor::intel_xe::set_guc_firmware(guc_buf_addr, guc_len);
-                let _ = writeln!(
-                    com,
-                    "[uefi] Loaded \\EFI\\Silica\\fw\\lnl_guc.bin ({} bytes @ {:#x})",
-                    guc_len, guc_buf_addr
-                );
+        // Intel Arc 130V (Xe2-LPG) GGTT / GuC / BCS / RCS acceleration (unless disabled in Setup).
+        if settings.xe2_hw {
+            let mut guc_buf_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let guc_buf_pages: usize = 128; // 512 KiB (lnl_guc.bin is ~353 KiB)
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                guc_buf_pages,
+                &mut guc_buf_addr,
+            ) == EFI_SUCCESS
+            {
+                let guc_slice =
+                    core::slice::from_raw_parts_mut(guc_buf_addr as *mut u8, guc_buf_pages * 4096);
+                if let Some(guc_len) = load_esp_file(bs, image_handle, "fw\\lnl_guc.bin", guc_slice) {
+                    monitor::intel_xe::set_guc_firmware(guc_buf_addr, guc_len);
+                    let _ = writeln!(
+                        com,
+                        "[uefi] Loaded \\EFI\\Silica\\fw\\lnl_guc.bin ({} bytes @ {:#x})",
+                        guc_len, guc_buf_addr
+                    );
+                }
             }
-        }
-        let mut xe_dma_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
-        let xe_dma_pages: usize = 1024; // 4 MiB contiguous DMA scratch (RSA/ADS/CTB/LRC/BCS)
-        if ((*bs).allocate_pages)(
-            EFI_ALLOCATE_MAX_ADDRESS,
-            EFI_LOADER_DATA,
-            xe_dma_pages,
-            &mut xe_dma_addr,
-        ) == EFI_SUCCESS
-        {
-            core::ptr::write_bytes(xe_dma_addr as *mut u8, 0, xe_dma_pages * 4096);
-            monitor::intel_xe::set_dma_arena(xe_dma_addr, (xe_dma_pages * 4096) as u64);
+            let mut xe_dma_addr: EfiPhysicalAddress = 0x7FFF_FFFF;
+            let xe_dma_pages: usize = 1024; // 4 MiB contiguous DMA scratch (RSA/ADS/CTB/LRC/BCS)
+            if ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_DATA,
+                xe_dma_pages,
+                &mut xe_dma_addr,
+            ) == EFI_SUCCESS
+            {
+                core::ptr::write_bytes(xe_dma_addr as *mut u8, 0, xe_dma_pages * 4096);
+                monitor::intel_xe::set_dma_arena(xe_dma_addr, (xe_dma_pages * 4096) as u64);
+            }
+        } else {
+            let _ = writeln!(com, "[uefi] Intel Xe2 HW acceleration disabled in Setup (SW Metal only)");
         }
 
         // 2d-ter. Load optional USB Live disk image (`\EFI\Silica\disk.img`) into high RAM.
