@@ -9,7 +9,9 @@ pub use adt_read::{
     AdtSummary, inspect_adt, prepare_adt_for_boot, prepare_adt_for_boot_with_maps,
     prepare_adt_for_boot_with_maps_smp, sanitize_adt_in_place,
 };
-pub use config::{BootConfig, KernelPatch, KextEntry, apply_kernel_patches};
+pub use config::{
+    BootConfig, KernelPatch, KextEntry, apply_kernel_patches, patch_avp_xart_no_ean,
+};
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;

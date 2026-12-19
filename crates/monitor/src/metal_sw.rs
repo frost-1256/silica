@@ -2236,6 +2236,7 @@ unsafe fn exec_draw(
                 }
             }
         }
+        let mut unit_quad = false;
         let probe_verts = [v0_i, v1_i, v2_i, v3_i];
         for cand in [0usize, 2, 4, 6, 8, 10] {
             let mut min_x = f32::MAX;
@@ -2259,9 +2260,24 @@ unsafe fn exec_draw(
             if ok {
                 if !found_pos && (max_x - min_x) > 1e-3 && (max_y - min_y) > 1e-3 {
                     pos_off = cand;
-                    pos_ndc = min_x >= -1.05 && max_x <= 1.05 && min_y >= -1.05 && max_y <= 1.05
-                        && (max_x - min_x) <= 2.1 && (max_y - min_y) <= 2.1;
+                    let in_ndc_box = min_x >= -1.05
+                        && max_x <= 1.05
+                        && min_y >= -1.05
+                        && max_y <= 1.05
+                        && (max_x - min_x) <= 2.1
+                        && (max_y - min_y) <= 2.1;
+                    // Unit-square [0..1, 0..1] quads (used by CoreAnimation solid/selection
+                    // CALayers with a per-layer affine MVP) are NOT raw Metal NDC [-1..+1]:
+                    // treating [0..1] as NDC paints a giant box over the upper-right quadrant.
+                    let is_unit_quad =
+                        in_ndc_box && min_x >= -0.05 && min_y >= -0.05;
+                    pos_ndc = in_ndc_box && !is_unit_quad;
                     found_pos = true;
+                    if is_unit_quad {
+                        // Mark via sentinel so the MVP scanner uses unit-quad scale bounds
+                        // and skips the draw if no affine MVP is found.
+                        unit_quad = true;
+                    }
                 } else if found_pos && uv_off.is_none() && ((max_x - min_x) > 1e-3 || (max_y - min_y) > 1e-3) {
                     uv_off = Some(cand);
                     break;
@@ -2275,10 +2291,11 @@ unsafe fn exec_draw(
         // for a 4x4 orthographic/affine MVP matrix mapping CoreAnimation window-local vertices into Metal NDC.
         let mut mvp: Option<(f32, f32, f32, f32, f32, f32)> = None; // (ax, bx, tx, ay, by, ty)
         if !pos_ndc {
-            let sx_lo = 0.45 / tw_f;
-            let sx_hi = 4.5 / tw_f;
-            let sy_lo = 0.45 / th_f;
-            let sy_hi = 4.5 / th_f;
+            let (sx_lo, sx_hi, sy_lo, sy_hi) = if unit_quad {
+                (0.002f32, 2.5f32, 0.002f32, 2.5f32)
+            } else {
+                (0.45 / tw_f, 4.5 / tw_f, 0.45 / th_f, 4.5 / th_f)
+            };
             let cands: [(u8, u32, u64); 6] = [
                 (2, vert_buf[2].0, vert_buf[2].1),
                 (0, vert_buf[0].0, vert_buf[0].1),
@@ -2352,6 +2369,9 @@ unsafe fn exec_draw(
                     }
                 }
             }
+        }
+        if unit_quad && mvp.is_none() {
+            return;
         }
         let read_v48 = |idx: u32| -> (f32, f32, f32, f32) {
             let p = vb_base + (idx as u64) * 48;

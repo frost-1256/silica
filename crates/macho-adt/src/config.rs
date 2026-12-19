@@ -207,9 +207,88 @@ pub fn apply_kernel_patches(image: &mut [u8], cfg: &BootConfig) -> usize {
     applied
 }
 
+/// Patch `AppleVirtualPlatformXART::callPlatformFunctionGated` so it skips `load()` and `save()`
+/// against `AppleNVMeEAN`.
+///
+/// On a non-Apple NVMe controller (no `AppleNVMeEAN` service), `AppleVirtualPlatformXART::ean()`
+/// calls `IOService::waitForMatchingService("AppleNVMeEAN", -1)`, sleeping forever in `Us` state
+/// while `AppleKeyStore::handleOpen` -> `late_init` holds `AppleKeyStore`'s `workLoop` gate lock.
+/// That deadlocks `containermanagerd_system` -> `fskitd` -> `diskarbitrationd` -> `storagekitd`
+/// -> `authd` -> `RecoveryOS Agent`.
+///
+/// Skipping `load()` and `save()` lets `AppleVirtualPlatformXART` operate cleanly in-memory
+/// without blocking on `AppleNVMeEAN`.
+///
+/// Returns the number of call sites patched (2 on macOS 15.5 vma2 kernelcache).
+pub fn patch_avp_xart_no_ean(image: &mut [u8]) -> usize {
+    // NOP = 0xd503201f -> [0x1f, 0x20, 0x03, 0xd5]
+    const NOP: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+
+    // AppleVirtualPlatformXART::callPlatformFunctionGated -> bl load() at +12:
+    //   ldrb w8, [x19, #137]  (68 26 42 39)
+    //   tbnz w8, #0, #20      (a8 00 00 37)
+    //   mov  x0, x19          (e0 03 13 aa)
+    //   bl   load()           (b5 fc ff 97)  -> NOP
+    //   mov  w8, #1           (28 00 80 52)
+    //   strb w8, [x19, #137]  (68 26 02 39)
+    const LOAD_CALL: [u8; 24] = [
+        0x68, 0x26, 0x42, 0x39, 0xa8, 0x00, 0x00, 0x37, 0xe0, 0x03, 0x13, 0xaa, 0xb5, 0xfc, 0xff,
+        0x97, 0x28, 0x00, 0x80, 0x52, 0x68, 0x26, 0x02, 0x39,
+    ];
+
+    // AppleVirtualPlatformXART::callPlatformFunctionGated -> bl save() at +8:
+    //   ldr  w23, [sp, #12]   (f7 0f 40 b9)
+    //   mov  x0, x19          (e0 03 13 aa)
+    //   bl   save()           (6a fd ff 97)  -> NOP
+    //   mov  x0, x23          (e0 03 17 aa)
+    //   ldp  x29, x30, [sp,#64](fd 7b 44 a9)
+    //   ldp  x20, x19, [sp,#48](f4 4f 43 a9)
+    const SAVE_CALL: [u8; 24] = [
+        0xf7, 0x0f, 0x40, 0xb9, 0xe0, 0x03, 0x13, 0xaa, 0x6a, 0xfd, 0xff, 0x97, 0xe0, 0x03, 0x17,
+        0xaa, 0xfd, 0x7b, 0x44, 0xa9, 0xf4, 0x4f, 0x43, 0xa9,
+    ];
+
+    let mut patched = 0usize;
+    let mut pos = 0usize;
+    while pos + 24 <= image.len() {
+        let slice = &mut image[pos..pos + 24];
+        if slice == &LOAD_CALL {
+            slice[12..16].copy_from_slice(&NOP);
+            patched += 1;
+            pos += 24;
+        } else if slice == &SAVE_CALL {
+            slice[8..12].copy_from_slice(&NOP);
+            patched += 1;
+            pos += 24;
+        } else {
+            pos += 4;
+        }
+    }
+    patched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_avp_xart_load_and_save_calls() {
+        let mut img = [0u8; 96];
+        let load_pat: [u8; 24] = [
+            0x68, 0x26, 0x42, 0x39, 0xa8, 0x00, 0x00, 0x37, 0xe0, 0x03, 0x13, 0xaa, 0xb5, 0xfc,
+            0xff, 0x97, 0x28, 0x00, 0x80, 0x52, 0x68, 0x26, 0x02, 0x39,
+        ];
+        let save_pat: [u8; 24] = [
+            0xf7, 0x0f, 0x40, 0xb9, 0xe0, 0x03, 0x13, 0xaa, 0x6a, 0xfd, 0xff, 0x97, 0xe0, 0x03,
+            0x17, 0xaa, 0xfd, 0x7b, 0x44, 0xa9, 0xf4, 0x4f, 0x43, 0xa9,
+        ];
+        img[8..32].copy_from_slice(&load_pat);
+        img[40..64].copy_from_slice(&save_pat);
+        assert_eq!(patch_avp_xart_no_ean(&mut img), 2);
+        assert_eq!(&img[20..24], &[0x1f, 0x20, 0x03, 0xd5]);
+        assert_eq!(&img[48..52], &[0x1f, 0x20, 0x03, 0xd5]);
+        assert_eq!(patch_avp_xart_no_ean(&mut img), 0);
+    }
 
     #[test]
     fn parses_opencore_style_config_and_applies_kernel_patch() {

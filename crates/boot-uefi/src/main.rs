@@ -1602,6 +1602,12 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
             "[opencore] Patched {} IOHIDEventDriver IOMatchDefer entries",
             hid_patched
         );
+        let xart_patched = macho_adt::patch_avp_xart_no_ean(&mut kernel_buf[..kernel_len]);
+        let _ = writeln!(
+            com,
+            "[opencore] Patched {} AppleVirtualPlatformXART EAN load/save sites",
+            xart_patched
+        );
 
         // 2c. Load Apple DeviceTree (`\EFI\Silica\devicetree.adt`) if present
         let adt_buf = &mut *core::ptr::addr_of_mut!(ADT_FILE_BUF);
