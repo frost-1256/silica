@@ -1011,14 +1011,26 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 last_hud_tsc = now_tsc;
                 draw_live_hud(el0_eret_count, cpu.pc);
                 if uefi_arm64::is_active() {
-                    static WOA_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                    let wt = WOA_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-                    if (wt & 3) == 0 && wt <= 40 {
-                        let _ = writeln!(
-                            com,
-                            "[woa-hb] t={}s pc={:#x} sp={:#x} elr={:#x} esr={:#x} far={:#x} vbar={:#x}",
-                            wt / 4, cpu.pc, cpu.sp, cpu.elr_el1, cpu.esr_el1, cpu.far_el1, cpu.vbar_el1
-                        );
+                    if uefi_arm64::boot_services_exited() {
+                        static NTOS_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        let nt = NTOS_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if (nt & 3) == 1 && nt <= 24 {
+                            let _ = writeln!(
+                                com,
+                                "[ntos-hb] t={}s pc={:#x} lr={:#x} sp={:#x} elr={:#x} esr={:#x} far={:#x} daif={:#x} x0={:#x} vbar={:#x}",
+                                nt / 4, cpu.pc, cpu.x[30], cpu.sp, cpu.elr_el1, cpu.esr_el1, cpu.far_el1, cpu.daif, cpu.x[0], cpu.vbar_el1
+                            );
+                        }
+                    } else {
+                        static WOA_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        let wt = WOA_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if (wt & 3) == 0 && wt <= 40 {
+                            let _ = writeln!(
+                                com,
+                                "[woa-hb] t={}s pc={:#x} sp={:#x} elr={:#x} esr={:#x} far={:#x} vbar={:#x}",
+                                wt / 4, cpu.pc, cpu.sp, cpu.elr_el1, cpu.esr_el1, cpu.far_el1, cpu.vbar_el1
+                            );
+                        }
                     }
                 }
             }
@@ -1047,7 +1059,7 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
         // checking `pending_sgi`/`pending_spi_hi` so continuous PCIe/UART IRQs can never starve the timer!
         if timer_via_gic_irq
             && (cpu.exit_arg == 0xD503_207F || (loop_iters & 0xF) == 0)
-            && (cpu.cntv_ctl_el0 & 3) == 1
+            && ((cpu.cntv_ctl_el0 & 3) == 1 || (cpu.cntp_ctl_el0 & 3) == 1)
             && cpu.vbar_el1 != 0
         {
             if cpu.exit_arg == 0xD503_207F {
@@ -1064,8 +1076,11 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 );
                 (((hi as u64) << 32) | (lo as u64)) >> 7
             };
-            if now >= cpu.cntv_cval_el0 {
+            if (cpu.cntv_ctl_el0 & 3) == 1 && now >= cpu.cntv_cval_el0 {
                 cpu.pending_sgi |= 1u64 << 27;
+            }
+            if (cpu.cntp_ctl_el0 & 3) == 1 && now >= cpu.cntp_cval_el0 {
+                cpu.pending_sgi |= 1u64 << 30;
             }
         }
         if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
@@ -1730,6 +1745,34 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                 halt_forever();
             }
             ExitReason::Brk => {
+                if uefi_arm64::boot_services_exited() {
+                    static NTOS_BRK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if NTOS_BRK.fetch_add(1, Ordering::Relaxed) < 8 {
+                        let _ = writeln!(
+                            com,
+                            "[ntos-brk] imm={:#x} pc={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x}",
+                            cpu.exit_arg, cpu.pc, cpu.x[30], cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4]
+                        );
+                        if cpu.x[4] >= 0xFFFF_8000_0000_0000 {
+                            let p = cpu.x[4] as *const u64;
+                            let (e0, e1, e2, e3, e4, e5) = unsafe {
+                                (
+                                    p.read_unaligned(),
+                                    p.add(1).read_unaligned(),
+                                    p.add(2).read_unaligned(),
+                                    p.add(3).read_unaligned(),
+                                    p.add(4).read_unaligned(),
+                                    p.add(5).read_unaligned(),
+                                )
+                            };
+                            let _ = writeln!(
+                                com,
+                                "[ntos-brk] *x4(ExRec)=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
+                                e0, e1, e2, e3, e4, e5
+                            );
+                        }
+                    }
+                }
                 if deliver_el0_brk(&mut cpu, cache) {
                     static mut EL0_BRK_COUNT: u64 = 0;
                     let cnt = unsafe {

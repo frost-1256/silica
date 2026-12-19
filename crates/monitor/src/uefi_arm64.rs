@@ -773,6 +773,11 @@ pub fn is_active() -> bool {
     unsafe { (*core::ptr::addr_of!(SHIM)).active }
 }
 
+#[inline]
+pub fn boot_services_exited() -> bool {
+    unsafe { (*core::ptr::addr_of!(SHIM)).boot_services_exited }
+}
+
 unsafe fn read_guid(addr: u64) -> Option<[u8; 16]> {
     if addr == 0 {
         return None;

@@ -24,9 +24,9 @@ impl AcpiConfig {
     pub const fn silica_default(base_phys: u64) -> Self {
         Self {
             base_phys,
-            gicd_base: 0x0800_0000,
-            gicr_base: 0x080A_0000,
-            gicr_size: 0x0002_0000,
+            gicd_base: 0x1000_0000,
+            gicr_base: 0x1001_0000,
+            gicr_size: 0x0004_0000,
             uart_base: 0x0900_0000,
             uart_intid: 33,
             pcie_ecam_base: 0x4000_0000,

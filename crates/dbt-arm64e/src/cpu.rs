@@ -59,6 +59,11 @@ pub mod sysreg {
 
     pub const MIDR_EL1: u16 = encode(3, 0, 0, 0, 0);
     pub const MPIDR_EL1: u16 = encode(3, 0, 0, 0, 5);
+    pub const ID_AA64PFR0_EL1: u16 = encode(3, 0, 0, 4, 0);
+    pub const ID_AA64DFR0_EL1: u16 = encode(3, 0, 0, 5, 0);
+    pub const ID_AA64ISAR0_EL1: u16 = encode(3, 0, 0, 6, 0);
+    pub const ID_AA64MMFR0_EL1: u16 = encode(3, 0, 0, 7, 0);
+    pub const CTR_EL0: u16 = encode(3, 3, 0, 0, 1);
     pub const DCZID_EL0: u16 = encode(3, 3, 0, 0, 7);
     pub const SCTLR_EL1: u16 = encode(3, 0, 1, 0, 0);
     pub const CPACR_EL1: u16 = encode(3, 0, 1, 0, 2);
@@ -85,6 +90,9 @@ pub mod sysreg {
     pub const CNTFRQ_EL0: u16 = encode(3, 3, 14, 0, 0);
     pub const CNTPCT_EL0: u16 = encode(3, 3, 14, 0, 1);
     pub const CNTVCT_EL0: u16 = encode(3, 3, 14, 0, 2);
+    pub const CNTP_TVAL_EL0: u16 = encode(3, 3, 14, 2, 0);
+    pub const CNTP_CTL_EL0: u16 = encode(3, 3, 14, 2, 1);
+    pub const CNTP_CVAL_EL0: u16 = encode(3, 3, 14, 2, 2);
     pub const PMCCNTR_EL0: u16 = encode(3, 3, 9, 13, 0);
     pub const CNTV_TVAL_EL0: u16 = encode(3, 3, 14, 3, 0);
     pub const CNTV_CTL_EL0: u16 = encode(3, 3, 14, 3, 1);
@@ -163,6 +171,9 @@ pub struct CpuState {
     pub chain_budget: i64,
     /// Pointer to per-CPU 1024-entry L1 indirect branch cache (`[IndirectCacheEntry; 1024]`, 0 = disabled)
     pub indirect_cache: u64,
+    /// ARM Generic EL1 Physical Timer (`CNTP_CTL_EL0` & `CNTP_CVAL_EL0` -> PPI 30 for Windows ARM64)
+    pub cntp_ctl_el0: u64,
+    pub cntp_cval_el0: u64,
 }
 
 impl CpuState {
@@ -208,6 +219,8 @@ impl CpuState {
             excl_val_hi: 0,
             chain_budget: 256,
             indirect_cache: 0,
+            cntp_ctl_el0: 0,
+            cntp_cval_el0: u64::MAX,
         }
     }
 
@@ -252,6 +265,8 @@ impl CpuState {
     pub const OFF_EXCL_VAL_HI: i32 = 130 * 8;
     pub const OFF_CHAIN_BUDGET: i32 = 131 * 8;
     pub const OFF_INDIRECT_CACHE: i32 = 132 * 8;
+    pub const OFF_CNTP_CTL_EL0: i32 = 133 * 8;
+    pub const OFF_CNTP_CVAL_EL0: i32 = 134 * 8;
 
     #[inline]
     pub const fn reg_offset(reg: u8) -> i32 {

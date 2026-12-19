@@ -657,6 +657,31 @@ where
                         asm.mov_ri64(Reg64::Rax, 4);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
+                    sysreg::CTR_EL0 => {
+                        // 64-byte I/D cache lines (IminLine=4, DminLine=4, PIPT, CWG=4, ERG=4)
+                        asm.mov_ri64(Reg64::Rax, 0x8444_C004);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::ID_AA64PFR0_EL1 => {
+                        // EL0=AArch64(1), EL1=AArch64(1), FP=0, AdvSIMD=0, GICv3 sysreg=1
+                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0100_0011);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::ID_AA64MMFR0_EL1 => {
+                        // PARange=5 (48-bit PA), ASIDBits=2 (16-bit), TGran16=1, TGran4=0, TGran64=0
+                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0010_0025);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::ID_AA64ISAR0_EL1 => {
+                        // AES+PMULL(2), SHA1(1), SHA2(1), CRC32(1), LSE Atomics(2)
+                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0021_1120);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::ID_AA64DFR0_EL1 => {
+                        // DebugVer=6 (ARMv8), PMUv3=1, 6 BRPs, 4 WRPs
+                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0030_5106);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
                     sysreg::ISR_EL1 => {
                         // ISR_EL1[6] (F=0x40): Virtual Timer FIQ pending ((ctl & 3) == 1 && now >= cval)
                         // ISR_EL1[7] (I=0x80): GICv3 SGI IRQ pending (pending_sgi != 0)
@@ -704,17 +729,22 @@ where
                         terminated = true;
                         break;
                     }
-                    sysreg::CNTV_CTL_EL0 => {
+                    sysreg::CNTV_CTL_EL0 | sysreg::CNTP_CTL_EL0 => {
+                        let (ctl_off, cval_off) = if sr == sysreg::CNTP_CTL_EL0 {
+                            (CpuState::OFF_CNTP_CTL_EL0, CpuState::OFF_CNTP_CVAL_EL0)
+                        } else {
+                            (CpuState::OFF_CNTV_CTL_EL0, CpuState::OFF_CNTV_CVAL_EL0)
+                        };
                         // Return (ctl & 3) | (ISTATUS=4 if ENABLE && now >= cval)
                         asm.rdtscp();
                         asm.shl_ri(Reg64::Rdx, 32);
                         asm.or_rr(Reg64::Rax, Reg64::Rdx, true);
                         asm.shr_ri(Reg64::Rax, 7); // RAX = now (scaled)
-                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_CNTV_CVAL_EL0);
+                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, cval_off);
                         asm.cmp_rr(Reg64::Rax, Reg64::Rcx, true); // now >= cval?
                         asm.setcc_r8(0x3, Reg64::Rdx); // SETAE -> DL = 1 if now >= cval
                         asm.movzx8_rr(Reg64::Rdx, Reg64::Rdx);
-                        asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::OFF_CNTV_CTL_EL0);
+                        asm.mov_rm(Reg64::Rax, Reg64::Rbx, ctl_off);
                         asm.mov_ri64(Reg64::Rcx, 3);
                         asm.and_rr(Reg64::Rax, Reg64::Rcx, true);
                         asm.mov_rr(Reg64::Rcx, Reg64::Rax);
@@ -723,18 +753,28 @@ where
                         asm.or_rr(Reg64::Rax, Reg64::Rcx, true);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
-                    sysreg::CNTV_TVAL_EL0 => {
+                    sysreg::CNTV_TVAL_EL0 | sysreg::CNTP_TVAL_EL0 => {
+                        let cval_off = if sr == sysreg::CNTP_TVAL_EL0 {
+                            CpuState::OFF_CNTP_CVAL_EL0
+                        } else {
+                            CpuState::OFF_CNTV_CVAL_EL0
+                        };
                         asm.rdtscp();
                         asm.shl_ri(Reg64::Rdx, 32);
                         asm.or_rr(Reg64::Rax, Reg64::Rdx, true);
                         asm.shr_ri(Reg64::Rax, 7); // RAX = now (scaled)
-                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_CNTV_CVAL_EL0);
+                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, cval_off);
                         asm.sub_rr(Reg64::Rcx, Reg64::Rax, true);
                         asm.mov32_rr(Reg64::Rax, Reg64::Rcx);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
-                    sysreg::CNTV_CVAL_EL0 => {
-                        asm.mov_rm(Reg64::Rax, Reg64::Rbx, CpuState::OFF_CNTV_CVAL_EL0);
+                    sysreg::CNTV_CVAL_EL0 | sysreg::CNTP_CVAL_EL0 => {
+                        let cval_off = if sr == sysreg::CNTP_CVAL_EL0 {
+                            CpuState::OFF_CNTP_CVAL_EL0
+                        } else {
+                            CpuState::OFF_CNTV_CVAL_EL0
+                        };
+                        asm.mov_rm(Reg64::Rax, Reg64::Rbx, cval_off);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
                     _ => {
@@ -778,8 +818,13 @@ where
                 }
             }
             Insn::Msr { rt, sysreg: sr } => {
-                if sr == sysreg::CNTV_TVAL_EL0 {
-                    // CNTV_CVAL_EL0 = now + sign_extend_32(Xt)
+                if sr == sysreg::CNTV_TVAL_EL0 || sr == sysreg::CNTP_TVAL_EL0 {
+                    let cval_off = if sr == sysreg::CNTP_TVAL_EL0 {
+                        CpuState::OFF_CNTP_CVAL_EL0
+                    } else {
+                        CpuState::OFF_CNTV_CVAL_EL0
+                    };
+                    // CNT*_CVAL_EL0 = now + sign_extend_32(Xt)
                     asm.rdtscp();
                     asm.shl_ri(Reg64::Rdx, 32);
                     asm.or_rr(Reg64::Rax, Reg64::Rdx, true);
@@ -788,7 +833,7 @@ where
                     asm.shl_ri(Reg64::Rcx, 32);
                     asm.sar_ri(Reg64::Rcx, 32); // sign-extend 32-bit TVAL
                     asm.add_rr(Reg64::Rax, Reg64::Rcx, true);
-                    asm.mov_mr(Reg64::Rbx, CpuState::OFF_CNTV_CVAL_EL0, Reg64::Rax);
+                    asm.mov_mr(Reg64::Rbx, cval_off, Reg64::Rax);
                 } else if sr == sysreg::SPSEL {
                     // Register-form `MSR SPSel, Xt`: swap banked SP_EL0 / SP_EL1 if bit 0 changes!
                     load_gpr(&mut asm, Reg64::Rax, rt, false);
@@ -839,6 +884,8 @@ where
                     sysreg::SPSR_EL1 => Some(CpuState::OFF_SPSR_EL1),
                     sysreg::CNTV_CTL_EL0 => Some(CpuState::OFF_CNTV_CTL_EL0),
                     sysreg::CNTV_CVAL_EL0 => Some(CpuState::OFF_CNTV_CVAL_EL0),
+                    sysreg::CNTP_CTL_EL0 => Some(CpuState::OFF_CNTP_CTL_EL0),
+                    sysreg::CNTP_CVAL_EL0 => Some(CpuState::OFF_CNTP_CVAL_EL0),
                     sysreg::APPLE_SPRR_PERM_EL1 => Some(CpuState::OFF_SPRR_PERM_EL1),
                     _ => None,
                 };
