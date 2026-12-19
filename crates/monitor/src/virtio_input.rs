@@ -776,10 +776,15 @@ unsafe fn mmio_write_dev(s: &mut VirtioInputState, off: u64, val: u64, size: u8)
             };
         }
         0x0034 => if valid_q { s.queues[qidx].used_addr = (s.queues[qidx].used_addr & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32); }
-        // NOTIFY_CFG (+0x1000..+0x1FFF): consume statusq LED updates if queue 1 notified
+        // NOTIFY_CFG (+0x1000..+0x1FFF): drain eventq (q == 0) or statusq LEDs (q == 1)
         0x1000..=0x1FFF => {
             let q = ((off - 0x1000) / 4) as usize;
-            if q == 1 {
+            if q == 0 && s.kind == InputKind::Mouse {
+                if unsafe { drain_mouse_pending_with(s, crate::valid_guest_range) } {
+                    s.isr_status |= 1;
+                    s.irq_pending = true;
+                }
+            } else if q == 1 {
                 unsafe { drain_status_queue(s) };
             }
         }
@@ -984,6 +989,8 @@ unsafe fn push_event_with(
     let ring_slot = (q.last_avail_idx % qsize) as u64;
     let head = unsafe { read_volatile((q.avail_addr + 4 + ring_slot * 2) as *const u16) };
     if head >= qsize {
+        // Advance past poisoned descriptor slot so eventq never stalls permanently.
+        q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         return false;
     }
 
@@ -1011,6 +1018,8 @@ unsafe fn push_event_with(
         cur_idx = next;
     }
     if target_pa == 0 {
+        // Skip unresolvable/unwritable descriptor chain instead of wedging eventq forever.
+        q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         return false;
     }
 

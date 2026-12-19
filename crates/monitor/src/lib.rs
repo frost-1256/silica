@@ -43,6 +43,9 @@ static ASID_DYLD_SHARED: [AtomicU8; 4096] = [const { AtomicU8::new(0) }; 4096];
 /// where 2 GiB free RAM may live at any address above 4 GiB, not only `0x2_0000_0000`).
 static GUEST_RAM_BASE: AtomicU64 = AtomicU64::new(0x2_0000_0000);
 static GUEST_RAM_END: AtomicU64 = AtomicU64::new(0x2_8000_0000);
+/// Per-SPI active mask for GICv3 INTIDs 64..128 so one un-EOI'd SPI never starves
+/// unrelated VirtIO-Input (67/68), VirtIO-Blk, VirtIO-Net, or AppleParavirtGPU (81) IRQs.
+static ICC_ACTIVE_SPI_HI: AtomicU64 = AtomicU64::new(0);
 
 /// Selected guest CPU identity profile (configured from UEFI Setup Utility).
 /// 0 = Apple M1, 1 = Apple M4, 2 = Cortex-A76, 3 = Neoverse N2, 4 = Snapdragon X
@@ -1299,10 +1302,13 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 cpu.pending_sgi |= 1u64 << 30;
             }
         }
-        let gic_unmasked = cpu.icc_active_mask == 0
+        let active_spi_hi = ICC_ACTIVE_SPI_HI.load(Ordering::Acquire);
+        let avail_sgi = cpu.pending_sgi & !cpu.icc_active_mask;
+        let avail_spi_hi = cpu.pending_spi_hi & !active_spi_hi;
+        let gic_unmasked = (!timer_via_gic_irq || cpu.icc_active_mask == 0)
             && (cpu.icc_igrpen1_el1 & 1) != 0
             && (cpu.icc_pmr_el1 & 0xFF) > 0x00;
-        if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0)
+        if (avail_sgi != 0 || avail_spi_hi != 0)
             && gic_unmasked
             && (cpu.daif & 0x80) == 0
             && cpu.vbar_el1 != 0
@@ -1735,18 +1741,20 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                         }
                     }
                     sysreg::ICC_IAR1_EL1 if !is_write => {
+                        let active_spi_hi = ICC_ACTIVE_SPI_HI.load(Ordering::Acquire);
                         let avail_sgi = cpu.pending_sgi & !cpu.icc_active_mask;
+                        let avail_spi_hi = cpu.pending_spi_hi & !active_spi_hi;
                         let intid = if avail_sgi != 0 {
                             let id = avail_sgi.trailing_zeros() as u64;
                             cpu.pending_sgi &= !(1u64 << id);
-                            if id < 63 {
+                            if id < 64 {
                                 cpu.icc_active_mask |= 1u64 << id;
                             }
                             id
-                        } else if cpu.pending_spi_hi != 0 && (cpu.icc_active_mask & (1u64 << 63)) == 0 {
-                            let bit = cpu.pending_spi_hi.trailing_zeros() as u64;
+                        } else if avail_spi_hi != 0 {
+                            let bit = avail_spi_hi.trailing_zeros() as u64;
                             cpu.pending_spi_hi &= !(1u64 << bit);
-                            cpu.icc_active_mask |= 1u64 << 63;
+                            ICC_ACTIVE_SPI_HI.fetch_or(1u64 << bit, Ordering::Release);
                             64 + bit
                         } else {
                             1023
@@ -1758,10 +1766,10 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                     sysreg::ICC_EOIR1_EL1 if is_write => {
                         let val = if rt < 31 { cpu.x[rt] } else { 0 };
                         let id = val & 0x3FF;
-                        if id < 63 {
+                        if id < 64 {
                             cpu.icc_active_mask &= !(1u64 << id);
-                        } else if id < 1020 {
-                            cpu.icc_active_mask &= !(1u64 << 63);
+                        } else if id < 128 {
+                            ICC_ACTIVE_SPI_HI.fetch_and(!(1u64 << (id - 64)), Ordering::Release);
                         }
                     }
                     sysreg::TTBR0_EL1 => {

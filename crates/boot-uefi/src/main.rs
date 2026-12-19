@@ -877,33 +877,52 @@ fn patch_iohid_match_defer(kernel: &mut [u8]) -> usize {
     const DRIVER_TAG: &[u8] = b"<string>IOHIDEventDriver</string>";
     const DEFER_KEY: &[u8] = b"<key>IOMatchDefer</key>";
     const TRUE_TAG: &[u8] = b"<true/>";
+    const DICT_OPEN: &[u8] = b"<dict>";
+    const DICT_CLOSE: &[u8] = b"</dict>";
     const PATCHED_NAME: &[u8; 12] = b"IOMatchNoDef";
 
     let mut count = 0usize;
     let mut i = 0usize;
     while i + DRIVER_TAG.len() <= kernel.len() {
         if &kernel[i..i + DRIVER_TAG.len()] == DRIVER_TAG {
-            let win_start = i + DRIVER_TAG.len();
-            let win_end = (win_start + 64).min(kernel.len());
-            if let Some(rel_k) = kernel[win_start..win_end]
-                .windows(DEFER_KEY.len())
-                .position(|w| w == DEFER_KEY)
-            {
-                let key_pos = win_start + rel_k;
-                let after_key = key_pos + DEFER_KEY.len();
-                let true_end = (after_key + 32).min(kernel.len());
-                if kernel[after_key..true_end]
-                    .windows(TRUE_TAG.len())
-                    .any(|w| w == TRUE_TAG)
+            // Find enclosing <dict> ... </dict> around this IOHIDEventDriver personality
+            // so IOMatchDefer is patched whether it appears before or >64B after DRIVER_TAG.
+            let back_start = i.saturating_sub(2048);
+            let dict_start = kernel[back_start..i]
+                .windows(DICT_OPEN.len())
+                .rposition(|w| w == DICT_OPEN)
+                .map(|rel| back_start + rel)
+                .unwrap_or(i);
+            let fwd_end = (i + DRIVER_TAG.len() + 2048).min(kernel.len());
+            let dict_end = kernel[i + DRIVER_TAG.len()..fwd_end]
+                .windows(DICT_CLOSE.len())
+                .position(|w| w == DICT_CLOSE)
+                .map(|rel| i + DRIVER_TAG.len() + rel)
+                .unwrap_or((i + DRIVER_TAG.len() + 64).min(kernel.len()));
+
+            let mut scan = dict_start;
+            while scan + DEFER_KEY.len() <= dict_end {
+                if let Some(rel_k) = kernel[scan..dict_end]
+                    .windows(DEFER_KEY.len())
+                    .position(|w| w == DEFER_KEY)
                 {
-                    let name_off = key_pos + 5; // skip `<key>` (length of "IOMatchDefer" == 12)
-                    kernel[name_off..name_off + PATCHED_NAME.len()].copy_from_slice(PATCHED_NAME);
-                    count += 1;
-                    i = key_pos + DEFER_KEY.len();
-                    continue;
+                    let key_pos = scan + rel_k;
+                    let after_key = key_pos + DEFER_KEY.len();
+                    let true_end = (after_key + 32).min(dict_end);
+                    if kernel[after_key..true_end]
+                        .windows(TRUE_TAG.len())
+                        .any(|w| w == TRUE_TAG)
+                    {
+                        let name_off = key_pos + 5; // skip `<key>` (len("IOMatchDefer") == 12)
+                        kernel[name_off..name_off + PATCHED_NAME.len()].copy_from_slice(PATCHED_NAME);
+                        count += 1;
+                    }
+                    scan = after_key;
+                } else {
+                    break;
                 }
             }
-            i = win_start;
+            i = dict_end.max(i + DRIVER_TAG.len());
         } else {
             i += 1;
         }
