@@ -62,6 +62,7 @@ pub struct LinuxDtbConfig<'a> {
     pub initrd_end: u64,
     pub bootargs: &'a str,
     pub model: &'a str,
+    pub cpu_name: &'a str,
     pub cpu_compatible: &'a str,
     pub fb_base: u64,
     pub fb_width: u32,
@@ -301,6 +302,9 @@ pub fn build_arm64_linux_dtb(dst: &mut [u8], cfg: &LinuxDtbConfig<'_>) -> Option
     let mut b = FdtBuilder::new();
     b.begin_node("");
     b.prop_str("model", cfg.model);
+    if !cfg.cpu_name.is_empty() {
+        b.prop_str("silica,cpu-name", cfg.cpu_name);
+    }
     b.prop_str_list("compatible", &["silica,arm64-virt", "linux,dummy-virt"]);
     b.prop_u32("#address-cells", 2);
     b.prop_u32("#size-cells", 2);
@@ -445,6 +449,7 @@ mod tests {
             initrd_end: 0x2_0480_0000,
             bootargs: "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init",
             model: "Silica VirtualMac (Apple M1)",
+            cpu_name: "Apple M1",
             cpu_compatible: "apple,firestorm",
             fb_base: 0x0000_0000_8000_0000,
             fb_width: 1920,

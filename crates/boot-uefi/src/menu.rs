@@ -131,7 +131,9 @@ pub struct BootSettings {
     pub linux_ram_mb: usize,    // 512, 1024, 2048, 3072, 4096
     pub smp_cores: u8,          // 0 = Auto (All), 1, 2, 4
     pub cpu_profile: u8,        // 0=Apple M1, 1=Apple M4, 2=Cortex-A76, 3=Neoverse N2, 4=Snapdragon X
-    pub cpu_name: [u8; 32],     // Optional custom ASCII CPU/model display name
+    pub host_name: [u8; 32],    // Optional custom ASCII Host/Model display name (DTB /model)
+    pub host_name_len: u8,      // 0 = use preset label
+    pub cpu_name: [u8; 32],     // Optional custom ASCII CPU display name (fastfetch CPU:)
     pub cpu_name_len: u8,       // 0 = use preset label
     pub show_hud: bool,         // true = show [Silica] HUD bar
     pub xe2_hw: bool,           // true = Intel Xe2 HW accel (macOS), false = SW only
@@ -149,6 +151,8 @@ impl BootSettings {
             linux_ram_mb: 1024,
             smp_cores: 0,
             cpu_profile: 0,
+            host_name: [0; 32],
+            host_name_len: 0,
             cpu_name: [0; 32],
             cpu_name_len: 0,
             show_hud: true,
@@ -168,6 +172,32 @@ impl BootSettings {
             4 => "Snapdragon X",
             _ => "Apple M1",
         }
+    }
+
+    pub fn host_name_str(&self) -> &str {
+        let n = (self.host_name_len as usize).min(24);
+        if n > 0 {
+            if let Ok(s) = core::str::from_utf8(&self.host_name[..n]) {
+                return s;
+            }
+        }
+        self.cpu_preset_label()
+    }
+
+    pub fn set_host_name(&mut self, s: &str) {
+        let b = s.as_bytes();
+        let mut n = 0usize;
+        self.host_name = [0; 32];
+        for &ch in b {
+            if n >= 24 {
+                break;
+            }
+            if (0x20..=0x7E).contains(&ch) {
+                self.host_name[n] = ch;
+                n += 1;
+            }
+        }
+        self.host_name_len = n as u8;
     }
 
     pub fn cpu_name_str(&self) -> &str {
@@ -237,6 +267,11 @@ impl BootSettings {
             4 => "4\n",
             _ => "0\n",
         });
+        if self.host_name_len > 0 {
+            push("host_name=");
+            push(self.host_name_str());
+            push("\n");
+        }
         if self.cpu_name_len > 0 {
             push("cpu_name=");
             push(self.cpu_name_str());
@@ -318,6 +353,9 @@ impl BootSettings {
                         "4" => 4,
                         _ => 0,
                     };
+                }
+                "host_name" => {
+                    s.set_host_name(v);
                 }
                 "cpu_name" => {
                     s.set_cpu_name(v);
@@ -779,36 +817,42 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
     }
 }
 
-unsafe fn draw_cpu_identity_card(c: &GopCanvas, settings: &BootSettings, editing_cpu: bool) {
+unsafe fn draw_text_edit_card(c: &GopCanvas, settings: &BootSettings, field: usize, editing: bool) {
     let total_w = (c.w.saturating_sub(80)).min(960);
     let cx = (c.w - total_w) / 2;
     let col_gap = 18;
     let col_w = (total_w - col_gap) / 2;
-    let start_y = 122;
-    let row_h = 46;
-    let gap = 8;
-    let x = cx;
-    let y = start_y + 4 * (row_h + gap);
+    let start_y = 114;
+    let row_h = 42;
+    let gap = 7;
+    let x = cx + (field / 8) * (col_w + col_gap);
+    let y = start_y + (field % 8) * (row_h + gap);
 
-    let mut cpu_id_buf = [0u8; 32];
-    let val: &str = if editing_cpu {
-        let n = (settings.cpu_name_len as usize).min(24);
-        cpu_id_buf[..n].copy_from_slice(&settings.cpu_name[..n]);
-        cpu_id_buf[n] = b'_';
-        core::str::from_utf8(&cpu_id_buf[..n + 1]).unwrap_or("_")
+    let (label, raw_bytes, raw_len, fallback) = if field == 4 {
+        ("Host Name", &settings.host_name, settings.host_name_len as usize, settings.host_name_str())
     } else {
-        settings.cpu_name_str()
+        ("CPU Name", &settings.cpu_name, settings.cpu_name_len as usize, settings.cpu_name_str())
+    };
+
+    let mut id_buf = [0u8; 32];
+    let val: &str = if editing {
+        let n = raw_len.min(24);
+        id_buf[..n].copy_from_slice(&raw_bytes[..n]);
+        id_buf[n] = b'_';
+        core::str::from_utf8(&id_buf[..n + 1]).unwrap_or("_")
+    } else {
+        fallback
     };
 
     c.draw_round_card(x, y, col_w, row_h, COL_CARD_SEL, COL_ACCENT, 2);
-    c.fill_rect(x + 2, y + 7, 5, row_h - 14, COL_ACCENT);
-    c.draw_text(x + 18, y + 15, "CPU Identity", COL_TEXT, 2);
+    c.fill_rect(x + 2, y + 6, 5, row_h - 12, COL_ACCENT);
+    c.draw_text(x + 18, y + 13, label, COL_TEXT, 2);
 
-    let vcol = if editing_cpu { COL_ACCENT } else { COL_BADGE_ON };
-    let pbg = if editing_cpu { COL_HEADER } else { COL_BADGE_BG };
+    let vcol = if editing { COL_ACCENT } else { COL_BADGE_ON };
+    let pbg = if editing { COL_HEADER } else { COL_BADGE_BG };
     let pw = val.len() * 8 + 24;
     if pw + 16 < col_w {
-        c.draw_pill(x + col_w - pw - 14, y + 12, val, pbg, vcol, 1);
+        c.draw_pill(x + col_w - pw - 14, y + 10, val, pbg, vcol, 1);
     }
 }
 
@@ -818,7 +862,7 @@ unsafe fn draw_setup_page(
     settings: &BootSettings,
     status_note: &str,
     dirty: bool,
-    editing_cpu: bool,
+    editing_field: Option<usize>,
 ) {
     draw_chrome(
         c,
@@ -830,14 +874,14 @@ unsafe fn draw_setup_page(
     let cx = (c.w - total_w) / 2;
     let col_gap = 18;
     let col_w = (total_w - col_gap) / 2;
-    let start_y = 122;
+    let start_y = 114;
 
-    c.draw_text(cx, start_y - 28, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
+    c.draw_text(cx, start_y - 26, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
     let badge_text = if dirty { "Unsaved (F10 Save / ESC Discard)" } else { status_note };
     let badge_col = if dirty { COL_BADGE_WARN } else { COL_BADGE_ON };
     let bw = badge_text.len() * 8 + 24;
     if bw < total_w {
-        c.draw_pill(cx + total_w - bw, start_y - 32, badge_text, COL_BADGE_BG, badge_col, 1);
+        c.draw_pill(cx + total_w - bw, start_y - 30, badge_text, COL_BADGE_BG, badge_col, 1);
     }
 
     let timeout_str = match settings.boot_timeout_sec {
@@ -859,8 +903,17 @@ unsafe fn draw_setup_page(
         4 => "4 Cores",
         _ => "Auto (All)",
     };
+    let mut host_id_buf = [0u8; 32];
+    let host_id_str: &str = if editing_field == Some(4) {
+        let n = (settings.host_name_len as usize).min(24);
+        host_id_buf[..n].copy_from_slice(&settings.host_name[..n]);
+        host_id_buf[n] = b'_';
+        core::str::from_utf8(&host_id_buf[..n + 1]).unwrap_or("_")
+    } else {
+        settings.host_name_str()
+    };
     let mut cpu_id_buf = [0u8; 32];
-    let cpu_id_str: &str = if editing_cpu {
+    let cpu_id_str: &str = if editing_field == Some(5) {
         let n = (settings.cpu_name_len as usize).min(24);
         cpu_id_buf[..n].copy_from_slice(&settings.cpu_name[..n]);
         cpu_id_buf[n] = b'_';
@@ -874,8 +927,8 @@ unsafe fn draw_setup_page(
         _ => "Normal",
     };
 
-    // 14 items arranged in 2 columns x 7 rows (0..7 left, 7..14 right)
-    let items: [(&str, &str, bool, &str); 14] = [
+    // 15 items arranged in 2 columns x 8 rows (0..8 left, 8..15 right)
+    let items: [(&str, &str, bool, &str); 15] = [
         (
             "Boot OS",
             settings.default_os.label(),
@@ -901,13 +954,23 @@ unsafe fn draw_setup_page(
             "Maximum host CPU cores exposed via ACPI MADT / DT to guest OS.",
         ),
         (
-            "CPU Identity",
+            "Host Name",
+            host_id_str,
+            true,
+            if editing_field == Some(4) {
+                "Type Host name (max 24 chars)  |  Bksp: Delete  |  Enter: Done  |  ESC: Cancel"
+            } else {
+                "DTB /model (fastfetch Host:)  |  Enter: Edit  |  Space: Preset  |  Bksp: Clear"
+            },
+        ),
+        (
+            "CPU Name",
             cpu_id_str,
             true,
-            if editing_cpu {
-                "Type custom name (max 24 chars)  |  Bksp: Delete  |  Enter: Done  |  ESC: Cancel"
+            if editing_field == Some(5) {
+                "Type CPU name (max 24 chars)  |  Bksp: Delete  |  Enter: Done  |  ESC: Cancel"
             } else {
-                "Enter: Edit custom name  |  Space: Cycle preset  |  Bksp: Reset to preset"
+                "fastfetch CPU: & MIDR_EL1  |  Enter: Edit  |  Space: Preset  |  Bksp: Clear"
             },
         ),
         (
@@ -966,11 +1029,11 @@ unsafe fn draw_setup_page(
         ),
     ];
 
-    let row_h = 46;
-    let gap = 8;
+    let row_h = 42;
+    let gap = 7;
     for (idx, (label, val, highlight, _)) in items.iter().enumerate() {
-        let col = idx / 7;
-        let row = idx % 7;
+        let col = idx / 8;
+        let row = idx % 8;
         let x = cx + col * (col_w + col_gap);
         let y = start_y + row * (row_h + gap);
         let is_sel = idx == selected;
@@ -978,11 +1041,12 @@ unsafe fn draw_setup_page(
         let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
         c.draw_round_card(x, y, col_w, row_h, bg, border, if is_sel { 2 } else { 1 });
         if is_sel {
-            c.fill_rect(x + 2, y + 7, 5, row_h - 14, COL_ACCENT);
+            c.fill_rect(x + 2, y + 6, 5, row_h - 12, COL_ACCENT);
         }
-        c.draw_text(x + 18, y + 15, label, COL_TEXT, 2);
+        c.draw_text(x + 18, y + 13, label, COL_TEXT, 2);
 
-        let vcol = if editing_cpu && idx == 4 {
+        let is_editing = editing_field == Some(idx);
+        let vcol = if is_editing {
             COL_ACCENT
         } else if *highlight {
             COL_BADGE_ON
@@ -991,17 +1055,17 @@ unsafe fn draw_setup_page(
         };
         let pw = val.len() * 8 + 24;
         if pw + 16 < col_w {
-            let pbg = if editing_cpu && idx == 4 { COL_HEADER } else { COL_BADGE_BG };
-            c.draw_pill(x + col_w - pw - 14, y + 12, val, pbg, vcol, 1);
+            let pbg = if is_editing { COL_HEADER } else { COL_BADGE_BG };
+            c.draw_pill(x + col_w - pw - 14, y + 10, val, pbg, vcol, 1);
         }
     }
 
     // Bottom help strip describing the selected option
-    let help_y = start_y + 7 * (row_h + gap) + 6;
-    if help_y + 34 < c.h - 46 {
-        c.draw_round_card(cx, help_y, total_w, 34, COL_CARD, COL_CARD_BORDER, 1);
+    let help_y = start_y + 8 * (row_h + gap) + 6;
+    if help_y + 32 < c.h - 46 {
+        c.draw_round_card(cx, help_y, total_w, 32, COL_CARD, COL_CARD_BORDER, 1);
         let desc = items[selected.min(items.len() - 1)].3;
-        c.draw_text(cx + 16, help_y + 13, desc, COL_MUTED, 1);
+        c.draw_text(cx + 16, help_y + 12, desc, COL_MUTED, 1);
     }
 }
 
@@ -1022,8 +1086,8 @@ pub unsafe fn run_boot_menu(
     let mut setup_snapshot = settings;
     let mut setup_status: &'static str = loaded_from;
     let mut setup_dirty = false;
-    let mut editing_cpu = false;
-    let mut edit_cpu_backup: ([u8; 32], u8) = ([0; 32], 0);
+    let mut editing_field: Option<usize> = None;
+    let mut edit_backup: ([u8; 32], u8) = ([0; 32], 0);
     if con_in.is_null() {
         return (BootAction::MacOs, settings);
     }
@@ -1089,9 +1153,9 @@ pub unsafe fn run_boot_menu(
                                 setup_sel = 0;
                                 setup_snapshot = settings;
                                 setup_dirty = false;
-                                editing_cpu = false;
+                                editing_field = None;
                                 if let Some(ref c) = canvas {
-                                    draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                                    draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                                 }
                             }
                             _ => return (BootAction::Reboot, settings),
@@ -1146,43 +1210,48 @@ pub unsafe fn run_boot_menu(
                     }
                 }
                 MenuPage::Setup => {
-                    // Inline text editor for custom CPU Identity name
-                    if editing_cpu {
+                    // Inline text editor for custom Host Name (4) or CPU Name (5)
+                    if let Some(field) = editing_field {
                         let mut text_changed = false;
                         let mut exit_edit = false;
+                        let (buf, len_ref) = if field == 4 {
+                            (&mut settings.host_name, &mut settings.host_name_len)
+                        } else {
+                            (&mut settings.cpu_name, &mut settings.cpu_name_len)
+                        };
                         if sc == 0x17 {
                             // ESC: cancel edit
-                            settings.cpu_name = edit_cpu_backup.0;
-                            settings.cpu_name_len = edit_cpu_backup.1;
-                            editing_cpu = false;
+                            *buf = edit_backup.0;
+                            *len_ref = edit_backup.1;
+                            editing_field = None;
                             exit_edit = true;
                         } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
                             // Enter: commit edit
-                            editing_cpu = false;
-                            if settings.cpu_name != edit_cpu_backup.0 || settings.cpu_name_len != edit_cpu_backup.1 {
+                            editing_field = None;
+                            if *buf != edit_backup.0 || *len_ref != edit_backup.1 {
                                 setup_dirty = true;
                             }
                             exit_edit = true;
                         } else if ch == 0x08 || sc == 0x08 {
                             // Backspace (do not redraw when already empty)
-                            if settings.cpu_name_len > 0 {
-                                settings.cpu_name_len -= 1;
-                                settings.cpu_name[settings.cpu_name_len as usize] = 0;
+                            if *len_ref > 0 {
+                                *len_ref -= 1;
+                                buf[*len_ref as usize] = 0;
                                 text_changed = true;
                             }
-                        } else if (0x20..=0x7E).contains(&ch) && settings.cpu_name_len < 24 {
-                            let idx = settings.cpu_name_len as usize;
-                            settings.cpu_name[idx] = ch as u8;
-                            settings.cpu_name_len += 1;
+                        } else if (0x20..=0x7E).contains(&ch) && *len_ref < 24 {
+                            let idx = *len_ref as usize;
+                            buf[idx] = ch as u8;
+                            *len_ref += 1;
                             text_changed = true;
                         }
                         if exit_edit {
                             if let Some(ref c) = canvas {
-                                draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                                draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                             }
                         } else if text_changed {
                             if let Some(ref c) = canvas {
-                                draw_cpu_identity_card(c, &settings, true);
+                                draw_text_edit_card(c, &settings, field, true);
                             }
                         }
                         let _ = stall(10_000);
@@ -1210,29 +1279,37 @@ pub unsafe fn run_boot_menu(
                             draw_main_page(c, main_sel, None, max_ticks, &settings);
                         }
                     } else if sc == 0x01 {
-                        setup_sel = (setup_sel + 13) % 14;
+                        setup_sel = (setup_sel + 14) % 15;
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                         }
                     } else if sc == 0x02 {
-                        setup_sel = (setup_sel + 1) % 14;
+                        setup_sel = (setup_sel + 1) % 15;
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                         }
                     } else if sc == 0x03 || sc == 0x04 {
-                        setup_sel = (setup_sel + 7) % 14;
+                        let next = if setup_sel < 8 {
+                            (setup_sel + 8).min(14)
+                        } else {
+                            setup_sel - 8
+                        };
+                        setup_sel = next;
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                         }
-                    } else if (ch == 0x08 || sc == 0x08) && setup_sel == 4 {
-                        // Backspace/Delete clears custom name back to preset
-                        if settings.cpu_name_len > 0 {
+                    } else if (ch == 0x08 || sc == 0x08) && (setup_sel == 4 || setup_sel == 5) {
+                        if setup_sel == 4 && settings.host_name_len > 0 {
+                            settings.host_name = [0; 32];
+                            settings.host_name_len = 0;
+                            setup_dirty = true;
+                        } else if setup_sel == 5 && settings.cpu_name_len > 0 {
                             settings.cpu_name = [0; 32];
                             settings.cpu_name_len = 0;
                             setup_dirty = true;
                         }
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                         }
                     } else if ch == b' ' as u16 || ch == b'\r' as u16 || ch == b'\n' as u16 {
                         match setup_sel {
@@ -1270,50 +1347,63 @@ pub unsafe fn run_boot_menu(
                             }
                             4 => {
                                 if ch == b' ' as u16 {
-                                    // Space cycles preset and clears custom override
+                                    settings.cpu_profile = (settings.cpu_profile + 1) % 5;
+                                    settings.host_name = [0; 32];
+                                    settings.host_name_len = 0;
+                                    setup_dirty = true;
+                                } else {
+                                    edit_backup = (settings.host_name, settings.host_name_len);
+                                    if settings.host_name_len == 0 {
+                                        let preset = settings.cpu_preset_label();
+                                        settings.set_host_name(preset);
+                                    }
+                                    editing_field = Some(4);
+                                }
+                            }
+                            5 => {
+                                if ch == b' ' as u16 {
                                     settings.cpu_profile = (settings.cpu_profile + 1) % 5;
                                     settings.cpu_name = [0; 32];
                                     settings.cpu_name_len = 0;
                                     setup_dirty = true;
                                 } else {
-                                    // Enter starts inline text editing
-                                    edit_cpu_backup = (settings.cpu_name, settings.cpu_name_len);
+                                    edit_backup = (settings.cpu_name, settings.cpu_name_len);
                                     if settings.cpu_name_len == 0 {
                                         let preset = settings.cpu_preset_label();
                                         settings.set_cpu_name(preset);
                                     }
-                                    editing_cpu = true;
+                                    editing_field = Some(5);
                                 }
                             }
-                            5 => {
+                            6 => {
                                 settings.show_hud = !settings.show_hud;
                                 setup_dirty = true;
                             }
-                            6 => {
+                            7 => {
                                 settings.xe2_hw = !settings.xe2_hw;
                                 setup_dirty = true;
                             }
-                            7 => {
+                            8 => {
                                 settings.linux_fb_console = !settings.linux_fb_console;
                                 setup_dirty = true;
                             }
-                            8 => {
+                            9 => {
                                 settings.linux_kpti_off = !settings.linux_kpti_off;
                                 setup_dirty = true;
                             }
-                            9 => {
+                            10 => {
                                 settings.linux_direct_sh = !settings.linux_direct_sh;
                                 setup_dirty = true;
                             }
-                            10 => {
+                            11 => {
                                 settings.linux_loglevel = (settings.linux_loglevel + 1) % 3;
                                 setup_dirty = true;
                             }
-                            11 => {
+                            12 => {
                                 settings = BootSettings::default_settings();
                                 setup_dirty = true;
                             }
-                            12 => {
+                            13 => {
                                 // Discard & Exit (no save)
                                 settings = setup_snapshot;
                                 setup_dirty = false;
@@ -1340,7 +1430,7 @@ pub unsafe fn run_boot_menu(
                             }
                         }
                         if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_field);
                         }
                     }
                 }

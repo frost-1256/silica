@@ -266,6 +266,36 @@ if [ -d /sys/class/net/eth0 ]; then
     ) &
 fi
 
+# Configure fastfetch custom CPU name from Silica UEFI Setup (via DTB /silica,cpu-name)
+if [ -r /sys/firmware/devicetree/base/silica,cpu-name ]; then
+    SILICA_CPU=$(tr -d '\000' < /sys/firmware/devicetree/base/silica,cpu-name | tr -d '"\\')
+    if [ -n "$SILICA_CPU" ]; then
+        mkdir -p /root/.config/fastfetch
+        cat > /root/.config/fastfetch/config.jsonc <<EOF
+{
+  "logo": { "type": "auto" },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "host",
+    "kernel",
+    "uptime",
+    "shell",
+    "display",
+    { "type": "cpu", "format": "$SILICA_CPU" },
+    "memory",
+    "swap",
+    "disk",
+    "locale",
+    "break",
+    "colors"
+  ]
+}
+EOF
+    fi
+fi
+
 # Print welcome banner + fastfetch directly to /dev/tty0 and /dev/console
 show_banner() {
     echo ""
@@ -275,7 +305,11 @@ show_banner() {
     echo "=================================================================="
     echo ""
     if command -v fastfetch >/dev/null 2>&1; then
-        fastfetch --logo alpine 2>/dev/null || fastfetch 2>/dev/null
+        if [ -f /root/.config/fastfetch/config.jsonc ]; then
+            fastfetch --config /root/.config/fastfetch/config.jsonc --logo alpine 2>/dev/null || fastfetch 2>/dev/null
+        else
+            fastfetch --logo alpine 2>/dev/null || fastfetch 2>/dev/null
+        fi
     fi
     echo ""
     echo "PCI devices:"

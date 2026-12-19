@@ -1008,9 +1008,12 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 core::arch::asm!("hlt", options(nomem, nostack));
             }
         }
-        // Apply global runtime settings (HUD visibility, CPU identity & SMP core limit)
+        // Apply global runtime settings (HUD visibility, Host/CPU identity & SMP core limit)
         monitor::fb::set_hud_enabled(settings.show_hud);
         monitor::set_guest_cpu_profile(settings.cpu_profile);
+        if settings.host_name_len > 0 {
+            monitor::set_guest_host_name(settings.host_name_str());
+        }
         if settings.cpu_name_len > 0 {
             monitor::set_guest_cpu_name(settings.cpu_name_str());
         }
