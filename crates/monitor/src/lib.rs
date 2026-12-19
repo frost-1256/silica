@@ -845,7 +845,10 @@ pub fn boot_arm64_woa(
     cpu.sp = stack_top;
     cpu.sp_el1 = stack_top;
     cpu.daif = 0x3C0;
+    // Start with SCTLR_EL1.M=0 so bootaa64.efi builds its own 4KB page tables cleanly,
+    // and preset TCR_EL1 to ARM64 Windows' 4KB / 47-bit VA layout (TG0=4K, TG1=4K, T0SZ=17, T1SZ=17, IPS=48b).
     cpu.sctlr_el1 = 0;
+    cpu.tcr_el1 = (5u64 << 32) | (2u64 << 30) | (17u64 << 16) | 17u64;
     cpu.x[0] = img_handle;
     cpu.x[1] = sys_table;
     cpu.x[30] = fw_phys + 29 * 8;
@@ -1412,7 +1415,7 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                             cpu.ttbr1_el1,
                             cpu.mair_el1,
                             cpu.tcr_el1,
-                            (cpu.sctlr_el1 & 1) != 0,
+                            (cpu.sctlr_el1 & 1) != 0 && (cpu.ttbr0_el1 != 0 || cpu.ttbr1_el1 != 0),
                         );
                         // BlockCache is ASID-tagged: normal context switches keep all processes hot!
                         // Only invalidate a single ASID if XNU rebinds that ASID to a new TTBR0 page table.
@@ -1433,29 +1436,45 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                     }
                     sysreg::TTBR1_EL1 => {
                         static mut LAST_TTBR1_BASE: u64 = 0;
-                        let new_base = cpu.ttbr1_el1 & 0x0000_FFFF_FFFF_F000;
-                        let base_changed = unsafe {
+                        static mut LAST_NONZERO_TTBR1: u64 = 0;
+                        static mut TTBR1_LOG_COUNT: u32 = 0;
+                        let new_base = cpu.ttbr1_el1 & 0x0000_FFFF_FFFF_FFC0;
+                        let (base_changed, nonzero_changed) = unsafe {
                             let changed = LAST_TTBR1_BASE != new_base;
                             LAST_TTBR1_BASE = new_base;
-                            changed
+                            let nz_changed = new_base != 0 && LAST_NONZERO_TTBR1 != new_base;
+                            if new_base != 0 {
+                                LAST_NONZERO_TTBR1 = new_base;
+                            }
+                            (changed, nz_changed)
                         };
                         if base_changed {
-                            let _ = writeln!(com, "[mmu] Guest MSR TTBR1_EL1 = {:#x}", cpu.ttbr1_el1);
+                            let n = unsafe { TTBR1_LOG_COUNT += 1; TTBR1_LOG_COUNT };
+                            if n <= 6 {
+                                let _ = writeln!(com, "[mmu] Guest MSR TTBR1_EL1 = {:#x} (TCR={:#x} SCTLR={:#x})", cpu.ttbr1_el1, cpu.tcr_el1, cpu.sctlr_el1);
+                            }
                         }
+                        if uefi_arm64::is_active() && cpu.ttbr1_el1 != 0 {
+                            cpu.sctlr_el1 |= 1;
+                        }
+                        let mmu_on = (cpu.sctlr_el1 & 1) != 0 && (cpu.ttbr0_el1 != 0 || cpu.ttbr1_el1 != 0);
                         mmu::sync_guest_mmu(
                             cpu.ttbr0_el1,
                             cpu.ttbr1_el1,
                             cpu.mair_el1,
                             cpu.tcr_el1,
-                            (cpu.sctlr_el1 & 1) != 0,
+                            mmu_on,
                         );
-                        if base_changed {
+                        if nonzero_changed {
                             cache.invalidate_all();
                         }
                     }
                     sysreg::SCTLR_EL1 => {
                         static mut SCTLR_LOG_COUNT: u32 = 0;
-                        let mmu_on = (cpu.sctlr_el1 & 1) != 0;
+                        if uefi_arm64::is_active() && cpu.ttbr1_el1 != 0 {
+                            cpu.sctlr_el1 |= 1;
+                        }
+                        let mmu_on = (cpu.sctlr_el1 & 1) != 0 && (cpu.ttbr0_el1 != 0 || cpu.ttbr1_el1 != 0);
                         let active = mmu::sync_guest_mmu(
                             cpu.ttbr0_el1,
                             cpu.ttbr1_el1,
@@ -1463,9 +1482,11 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                             cpu.tcr_el1,
                             mmu_on,
                         );
-                        cache.clear_indirect_all();
+                        if mmu_on || active {
+                            cache.clear_indirect_all();
+                        }
                         let n = unsafe { SCTLR_LOG_COUNT += 1; SCTLR_LOG_COUNT };
-                        if n <= 2 {
+                        if n <= 6 {
                             let _ = writeln!(
                                 com,
                                 "[mmu] Guest MSR SCTLR_EL1 = {:#x} (MMU={}, ShadowCR3={}, TCR={:#x} T0SZ={} T1SZ={})",
@@ -1513,6 +1534,11 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                         cache.invalidate_user_blocks();
                         mmu::signal_icache_shootdown(false);
                     }
+                    continue;
+                }
+                // When MMU is OFF (e.g. UEFI bootaa64.efi context switches), TLBI is a no-op;
+                // flushing the JIT BlockCache here would re-compile all code thousands of times!
+                if (cpu.sctlr_el1 & 1) == 0 || (cpu.ttbr0_el1 == 0 && cpu.ttbr1_el1 == 0) {
                     continue;
                 }
                 let tlbi_asid = (rt_val >> 48) as u16;
@@ -2089,7 +2115,7 @@ pub fn run_ap_vcpu(
                             cpu.ttbr1_el1,
                             cpu.mair_el1,
                             cpu.tcr_el1,
-                            (cpu.sctlr_el1 & 1) != 0,
+                            (cpu.sctlr_el1 & 1) != 0 && (cpu.ttbr0_el1 != 0 || cpu.ttbr1_el1 != 0),
                         );
                         cache.clear_last_slot();
                         cache.clear_indirect_user();
@@ -2111,7 +2137,7 @@ pub fn run_ap_vcpu(
                             cpu.ttbr1_el1,
                             cpu.mair_el1,
                             cpu.tcr_el1,
-                            (cpu.sctlr_el1 & 1) != 0,
+                            (cpu.sctlr_el1 & 1) != 0 && (cpu.ttbr0_el1 != 0 || cpu.ttbr1_el1 != 0),
                         );
                         cache.invalidate_all();
                     }
@@ -2160,6 +2186,11 @@ pub fn run_ap_vcpu(
                         cache.invalidate_user_blocks();
                         mmu::signal_icache_shootdown(false);
                     }
+                    continue;
+                }
+                // When MMU is OFF (e.g. UEFI bootaa64.efi context switches), TLBI is a no-op;
+                // flushing the JIT BlockCache here would re-compile all code thousands of times!
+                if (cpu.sctlr_el1 & 1) == 0 || (cpu.ttbr0_el1 == 0 && cpu.ttbr1_el1 == 0) {
                     continue;
                 }
                 let tlbi_asid = (rt_val >> 48) as u16;

@@ -296,7 +296,6 @@ where
     F: FnMut(u64) -> u64,
     V: FnMut(u64) -> bool,
 {
-    let root_base = ttbr_val & 0x0000_FFFF_FFFF_F000;
     let is_high = (va >> 63) != 0;
     let raw_tsz = if is_high {
         ((tcr_el1 >> 16) & 0x3F) as u32
@@ -305,6 +304,17 @@ where
     };
     let tsz = if raw_tsz == 0 { 16 } else { raw_tsz };
     let va_bits = 64u32.saturating_sub(tsz);
+    // ARMv8-A 4KB stage-1 root table alignment: table size is `8 << root_bits` (min 64B).
+    // Windows ARM64 winload.efi uses T0SZ/T1SZ=17 (47-bit VA -> 256-entry 2 KiB L0 table at +0x800!).
+    let root_bits = if va_bits <= 30 {
+        va_bits.saturating_sub(21).min(9)
+    } else if va_bits <= 39 {
+        (va_bits - 30).min(9)
+    } else {
+        (va_bits - 39).min(9)
+    };
+    let root_align = (8u64 << root_bits).max(64);
+    let root_base = (ttbr_val & 0x0000_FFFF_FFFF_FFFF) & !(root_align - 1);
     let device_mask = device_attr_mask_from_mair(mair_el1);
 
     let root_dfsc = if va_bits <= 30 {
