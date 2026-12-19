@@ -84,6 +84,7 @@ fn prepare_node(
     trustcache: Option<(u64, u64)>,
     max_cpus: u32,
 ) -> Option<()> {
+    let node_start = *rpos;
     let n_props = read_u32(src, rpos)?;
     let n_children = read_u32(src, rpos)?;
 
@@ -91,7 +92,7 @@ fn prepare_node(
     write_u32_dst(dst, wpos, n_props)?;
     write_u32_dst(dst, wpos, n_children)?;
 
-    let mut is_chosen = false;
+    let mut is_chosen = is_named_node(src, node_start, "chosen");
     let mut is_cpus = false;
     let mut is_pcie = false;
     let mut has_dram_base = false;
@@ -174,6 +175,17 @@ fn prepare_node(
             let buuid = b"9F3096A1-7A20-4DFA-9FEB-B4FD6BF198E6\0";
             dst[*wpos..*wpos + aligned].fill(0);
             dst[*wpos..*wpos + buuid.len()].copy_from_slice(buuid);
+        } else if is_chosen && name == "osenvironment" && size >= 11 {
+            // Populate iBoot's `chosen/osenvironment` so macOS 15.5 knows it is in RecoveryOS
+            let env = b"recoveryos\0";
+            dst[*wpos..*wpos + aligned].fill(0);
+            dst[*wpos..*wpos + env.len()].copy_from_slice(env);
+        } else if is_chosen && name == "sepfw-load-at-boot" && size == 4 {
+            // `recovery-environment/no-sepfw-load-at-boot`: tell ACM/SEPBooter SEP is not loaded
+            dst[*wpos..*wpos + 4].copy_from_slice(&0u32.to_le_bytes());
+        } else if is_chosen && name == "use-recovery-securityd" && size == 4 {
+            // `recovery-environment/use-recovery-securityd`: use RecoveryOS securityd mode
+            dst[*wpos..*wpos + 4].copy_from_slice(&1u32.to_le_bytes());
         } else if name == "nvram-bank-size" && size == 4 && val[..4] == [0, 0, 0, 0] {
             // Populate iBoot's zeroed NVRAM bank size (8 KiB) so IONVRAM.cpp initializes cleanly
             dst[*wpos..*wpos + 4].copy_from_slice(&0x2000u32.to_le_bytes());
@@ -235,7 +247,10 @@ fn prepare_node(
             added += 1;
         }
         if !has_nvram_proxy {
-            // Inject an 8 KiB erased NVRAM bank (`0xFF`) matching `nvram-bank-size = 0x2000`
+            // Inject a valid 8 KiB CHRP NVRAM bank matching `nvram-bank-size = 0x2000`
+            // with `40A0DDD2-77F8-4392-B4A3-1E7304206516:recovery-boot-mode=unused` in the
+            // `system` partition so `recoveryosd` launches Language Chooser -> Recovery Springboard
+            // instead of stalling on the missing Boot Picker.
             let nvram_len = 0x2000usize;
             if *wpos + 36 + nvram_len <= dst.len() {
                 dst[*wpos..*wpos + 32].fill(0);
@@ -243,7 +258,7 @@ fn prepare_node(
                 dst[*wpos..*wpos + nm.len()].copy_from_slice(nm);
                 *wpos += 32;
                 write_u32_dst(dst, wpos, nvram_len as u32)?;
-                dst[*wpos..*wpos + nvram_len].fill(0xFF);
+                build_recovery_nvram_bank(&mut dst[*wpos..*wpos + nvram_len]);
                 *wpos += nvram_len;
                 added += 1;
             }
@@ -292,6 +307,109 @@ fn prepare_node(
         }
     }
     Some(())
+}
+
+/// Compute the CHRP 16-byte partition header checksum (sum of byte 0 and bytes 2..16 with carry fold).
+fn chrp_header_checksum(hdr: &[u8; 16]) -> u8 {
+    let mut sum: u32 = hdr[0] as u32;
+    for &b in &hdr[2..16] {
+        sum += b as u32;
+    }
+    while sum > 0xFF {
+        sum = (sum & 0xFF) + (sum >> 8);
+    }
+    sum as u8
+}
+
+/// Standard Adler-32 checksum used by XNU `IONVRAMCHRPHandler`.
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+/// Populate an 8 KiB CHRP NVRAM bank (`apple_nvram_header` + `system` + `common` partitions)
+/// with `recovery-boot-mode=unused` in the Apple System NVRAM (`40A0DDD2-...`) partition.
+fn build_recovery_nvram_bank(buf: &mut [u8]) {
+    buf.fill(0);
+    if buf.len() < 0x2000 {
+        return;
+    }
+
+    // Partition 1: `system` (offset 0x20..0x1000, 254 x 16-byte blocks = 4064 bytes)
+    {
+        let mut hdr = [0u8; 16];
+        hdr[0] = 0x70; // NVRAM_CHRP_SIG_SYSTEM
+        hdr[2..4].copy_from_slice(&254u16.to_le_bytes());
+        hdr[4..10].copy_from_slice(b"system");
+        hdr[1] = chrp_header_checksum(&hdr);
+        buf[0x20..0x30].copy_from_slice(&hdr);
+
+        let entry = b"recovery-boot-mode=unused\0";
+        buf[0x30..0x30 + entry.len()].copy_from_slice(entry);
+    }
+
+    // Partition 2: `common` (offset 0x1000..0x2000, 256 x 16-byte blocks = 4096 bytes)
+    {
+        let mut hdr = [0u8; 16];
+        hdr[0] = 0x70; // NVRAM_CHRP_SIG_SYSTEM
+        hdr[2..4].copy_from_slice(&256u16.to_le_bytes());
+        hdr[4..10].copy_from_slice(b"common");
+        hdr[1] = chrp_header_checksum(&hdr);
+        buf[0x1000..0x1010].copy_from_slice(&hdr);
+    }
+
+    // Outer `apple_nvram_header` (offset 0x00..0x20)
+    {
+        let mut hdr = [0u8; 16];
+        hdr[0] = 0x5A; // NVRAM_CHRP_SIG_APPLE
+        hdr[2..4].copy_from_slice(&2u16.to_le_bytes()); // 2 x 16 = 32 bytes
+        hdr[4..9].copy_from_slice(b"nvram");
+        hdr[1] = chrp_header_checksum(&hdr);
+        buf[0x00..0x10].copy_from_slice(&hdr);
+        // generation = 1 at offset 0x14..0x18 (padding 0x18..0x20 = 0)
+        buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        // adler32 over bytes [0x14..buf.len()] stored at 0x10..0x14
+        let csum = adler32(&buf[0x14..]);
+        buf[0x10..0x14].copy_from_slice(&csum.to_le_bytes());
+    }
+}
+
+/// Pre-scan a node's property list to check if its `name` property equals `target`,
+/// so `chosen` overrides work regardless of property ordering in the ADT.
+fn is_named_node(src: &[u8], start_pos: usize, target: &str) -> bool {
+    let mut pos = start_pos;
+    let Some(n_props) = read_u32(src, &mut pos) else {
+        return false;
+    };
+    let Some(_) = read_u32(src, &mut pos) else {
+        return false;
+    };
+    for _ in 0..n_props {
+        if pos + 36 > src.len() {
+            return false;
+        }
+        let name = cstr_prefix(&src[pos..pos + 32]);
+        pos += 32;
+        let Some(raw_size) = read_u32(src, &mut pos) else {
+            return false;
+        };
+        let size = (raw_size & 0x7FFF_FFFF) as usize;
+        let aligned = (size + 3) & !3;
+        if pos + aligned > src.len() {
+            return false;
+        }
+        if name == "name" && cstr_prefix(&src[pos..pos + size]) == target {
+            return true;
+        }
+        pos += aligned;
+    }
+    false
 }
 
 /// Detect iBoot's unpopulated `/vram` template node (`name == "vram"` and zeroed `reg`).
@@ -494,5 +612,36 @@ mod tests {
         let summary = inspect_adt(&buf[..len]).unwrap();
         assert_eq!(summary.node_count, 2);
         assert_eq!(summary.uart_phys_base, Some(0x0900_0000));
+    }
+
+    #[test]
+    fn prepares_recovery_chosen_and_chrp_nvram_bank() {
+        let mut src = [0u8; 4096];
+        let mut b = AdtBuilder::new(&mut src);
+        b.begin_node(1, 1).unwrap();
+        b.prop_str("name", "device-tree").unwrap();
+        b.begin_node(4, 0).unwrap();
+        b.prop_u32("sepfw-load-at-boot", 1).unwrap();
+        b.prop_u32("use-recovery-securityd", 0).unwrap();
+        b.prop_bytes("osenvironment", &[0u8; 32]).unwrap();
+        b.prop_str("name", "chosen").unwrap();
+        let src_len = b.len();
+
+        let mut dst = [0u8; 16384];
+        let out_len = prepare_adt_for_boot(&src[..src_len], &mut dst, 0x8_0000_0000, 0x1_0000_0000).unwrap();
+        assert!(out_len > 0x2000);
+
+        // Verify CHRP NVRAM bank checksums & recovery-boot-mode=unused
+        let mut bank = [0u8; 0x2000];
+        build_recovery_nvram_bank(&mut bank);
+        assert_eq!(bank[0], 0x5A);
+        assert_eq!(bank[1], chrp_header_checksum(bank[0..16].try_into().unwrap()));
+        let stored_adler = u32::from_le_bytes(bank[0x10..0x14].try_into().unwrap());
+        assert_eq!(stored_adler, adler32(&bank[0x14..]));
+        assert_eq!(bank[0x20], 0x70);
+        assert_eq!(&bank[0x24..0x2A], b"system");
+        assert!(bank[0x30..0x50].starts_with(b"recovery-boot-mode=unused\0"));
+        assert_eq!(bank[0x1000], 0x70);
+        assert_eq!(&bank[0x1004..0x100A], b"common");
     }
 }
