@@ -849,6 +849,7 @@ pub fn boot_arm64_woa(
     // and preset TCR_EL1 to ARM64 Windows' 4KB / 47-bit VA layout (TG0=4K, TG1=4K, T0SZ=17, T1SZ=17, IPS=48b).
     cpu.sctlr_el1 = 0;
     cpu.tcr_el1 = (5u64 << 32) | (2u64 << 30) | (17u64 << 16) | 17u64;
+    cpu.mair_el1 = 0x0000_0000_FFBB_4400; // EDK2 ARM64 UEFI standard: Attr0=Device, Attr1=NC, Attr2=WT, Attr3=WB
     cpu.x[0] = img_handle;
     cpu.x[1] = sys_table;
     cpu.x[30] = fw_phys + 29 * 8;
@@ -1076,14 +1077,27 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                 );
                 (((hi as u64) << 32) | (lo as u64)) >> 7
             };
-            if (cpu.cntv_ctl_el0 & 3) == 1 && now >= cpu.cntv_cval_el0 {
+            if (cpu.cntv_ctl_el0 & 3) == 1
+                && (cpu.icc_active_mask & (1u64 << 27)) == 0
+                && now >= cpu.cntv_cval_el0
+            {
                 cpu.pending_sgi |= 1u64 << 27;
             }
-            if (cpu.cntp_ctl_el0 & 3) == 1 && now >= cpu.cntp_cval_el0 {
+            if (cpu.cntp_ctl_el0 & 3) == 1
+                && (cpu.icc_active_mask & (1u64 << 30)) == 0
+                && now >= cpu.cntp_cval_el0
+            {
                 cpu.pending_sgi |= 1u64 << 30;
             }
         }
-        if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0) && (cpu.daif & 0x80) == 0 && cpu.vbar_el1 != 0 {
+        let gic_unmasked = cpu.icc_active_mask == 0
+            && (cpu.icc_igrpen1_el1 & 1) != 0
+            && (cpu.icc_pmr_el1 & 0xFF) > 0x00;
+        if (cpu.pending_sgi != 0 || cpu.pending_spi_hi != 0)
+            && gic_unmasked
+            && (cpu.daif & 0x80) == 0
+            && cpu.vbar_el1 != 0
+        {
             sgi_irq_count += 1;
             let from_el0 = cpu.current_el == 0;
             let old_sel = cpu.sp_sel & 1;
@@ -1135,8 +1149,10 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
             };
             if now >= cpu.cntv_cval_el0 {
                 if timer_via_gic_irq {
-                    // ARM64 Linux expects Virtual Timer as GICv3 PPI 27 (Group 1 NS IRQ)
-                    cpu.pending_sgi |= 1u64 << 27;
+                    // ARM64 Linux/Windows expects Virtual Timer as GICv3 PPI 27 (Group 1 NS IRQ)
+                    if (cpu.icc_active_mask & (1u64 << 27)) == 0 {
+                        cpu.pending_sgi |= 1u64 << 27;
+                    }
                 } else {
                     timer_fiq_count += 1;
                     let from_el0 = cpu.current_el == 0;
@@ -1280,6 +1296,48 @@ fn draw_live_hud(el0_eret: u64, pc: u64) {
                         cache.set_asid_shared_dyld(cur_asid, false);
                     }
                 }
+            } else if uefi_arm64::boot_services_exited() && (cpu.sctlr_el1 & 1) != 0 && cpu.vbar_el1 != 0 {
+                // Demand-paged EL1 kernel code (Windows ntoskrnl PAGE section / paged drivers):
+                // deliver architectural EL1 Instruction Abort (EC=0x21) so MmAccessFault pages it in!
+                let par = mmu::translate_at(
+                    cpu.pc,
+                    cpu.ttbr0_el1,
+                    cpu.ttbr1_el1,
+                    cpu.mair_el1,
+                    cpu.tcr_el1,
+                    true,
+                );
+                if (par & 1) != 0 {
+                    let dfsc = ((par >> 1) & 0x3F).max(0x07);
+                    let old_sel = cpu.sp_sel & 1;
+                    cpu.far_el1 = cpu.pc;
+                    cpu.elr_el1 = cpu.pc;
+                    cpu.spsr_el1 = (cpu.nzcv & 0xF000_0000)
+                        | (cpu.daif & 0x3C0)
+                        | (cpu.pan & (1 << 22))
+                        | if old_sel == 1 { 0x5 } else { 0x4 };
+                    cpu.esr_el1 = (0x21u64 << 26) | (1u64 << 25) | dfsc;
+                    if (cpu.sctlr_el1 & (1 << 23)) == 0 {
+                        cpu.pan = 1 << 22;
+                    }
+                    cpu.current_el = 1 << 2;
+                    if old_sel == 0 {
+                        cpu.sp_el0 = cpu.sp;
+                        cpu.sp = cpu.sp_el1;
+                        cpu.sp_sel = 1;
+                    }
+                    cpu.daif |= 0x3C0;
+                    cpu.excl_addr = 0;
+                    cache.clear_last_slot();
+                    let vec_off = if old_sel == 1 { 0x200 } else { 0x000 };
+                    cpu.pc = cpu.vbar_el1.wrapping_add(vec_off);
+                    static EL1_IABT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    let cnt = EL1_IABT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cnt <= 5 || (cnt % 500) == 0 {
+                        let _ = writeln!(com, "[exc] EL1 Insn Abort #{}: FAR={:#x} ESR={:#x}", cnt, cpu.far_el1, cpu.esr_el1);
+                    }
+                    continue;
+                }
             }
 #[inline]
 fn shadow_fetch_va(addr: u64) -> u64 {
@@ -1402,19 +1460,33 @@ fn shadow_fetch_va(addr: u64) -> u64 {
                         }
                     }
                     sysreg::ICC_IAR1_EL1 if !is_write => {
-                        let intid = if cpu.pending_sgi != 0 {
-                            let id = cpu.pending_sgi.trailing_zeros() as u64;
+                        let avail_sgi = cpu.pending_sgi & !cpu.icc_active_mask;
+                        let intid = if avail_sgi != 0 {
+                            let id = avail_sgi.trailing_zeros() as u64;
                             cpu.pending_sgi &= !(1u64 << id);
+                            if id < 63 {
+                                cpu.icc_active_mask |= 1u64 << id;
+                            }
                             id
-                        } else if cpu.pending_spi_hi != 0 {
+                        } else if cpu.pending_spi_hi != 0 && (cpu.icc_active_mask & (1u64 << 63)) == 0 {
                             let bit = cpu.pending_spi_hi.trailing_zeros() as u64;
                             cpu.pending_spi_hi &= !(1u64 << bit);
+                            cpu.icc_active_mask |= 1u64 << 63;
                             64 + bit
                         } else {
                             1023
                         };
                         if rt < 31 {
                             cpu.x[rt] = intid;
+                        }
+                    }
+                    sysreg::ICC_EOIR1_EL1 if is_write => {
+                        let val = if rt < 31 { cpu.x[rt] } else { 0 };
+                        let id = val & 0x3FF;
+                        if id < 63 {
+                            cpu.icc_active_mask &= !(1u64 << id);
+                        } else if id < 1020 {
+                            cpu.icc_active_mask &= !(1u64 << 63);
                         }
                     }
                     sysreg::TTBR0_EL1 => {

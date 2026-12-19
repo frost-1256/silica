@@ -976,8 +976,10 @@ pub fn handle_tlbi(raw_opcode: u32, rt_val: u64) -> u8 {
             let cur_s = state.cur_user_slot;
             let kern_alloc = &state.alloc;
             let usr_alloc = &state.user_slots[cur_s].user_alloc;
-            // Map 48-bit ARM64 Linux non-canonical VAs to their x86_64 LA48 shadow alias
-            let shadow_va = if (0xFFFF_0000_0000_0000..0xFFFF_2000_0000_0000).contains(&page_va) {
+            // Map 48-bit ARM64 Linux (T1SZ=16) non-canonical VAs to their x86_64 LA48 shadow alias.
+            // Must NOT alias when T1SZ >= 17 (e.g. Windows ARM64 T1SZ=17 uses 0xFFFF_C000..0xFFFF_E000 for MiPteBase!).
+            let t1sz = (state.tcr_el1 >> 16) & 0x3F;
+            let shadow_va = if t1sz == 16 && (0xFFFF_0000_0000_0000..0xFFFF_2000_0000_0000).contains(&page_va) {
                 page_va | 0x0000_C000_0000_0000
             } else if (0x0000_8000_0000_0000..0x0001_0000_0000_0000).contains(&page_va) {
                 page_va ^ (1u64 << 47)
@@ -1450,12 +1452,14 @@ pub fn handle_page_fault(
             return PfResult::Fatal;
         };
 
-        // Un-alias 48-bit ARM64 Linux VAs mapped into x86_64 LA48 canonical alias windows:
-        // - High linear map: `0xFFFF_C000..0xFFFF_E000` -> `0xFFFF_0000..0xFFFF_2000`
-        // - Low user space (PIE/stack): `0x0000_2000..0x0000_8000` -> `0x0000_A000..0x0001_0000`
-        let guest_va = if (0xFFFF_C000_0000_0000..0xFFFF_E000_0000_0000).contains(&cr2) {
+        // Un-alias 48-bit ARM64 Linux (T1SZ=16) VAs mapped into x86_64 LA48 canonical alias windows:
+        // - High linear map: `0xFFFF_C000..0xFFFF_E000` -> `0xFFFF_0000..0xFFFF_2000` (ONLY when T1SZ == 16!)
+        // - Low user space (PIE/stack): `0x0000_2000..0x0000_8000` -> `0x0000_A000..0x0001_0000` (ONLY when T0SZ == 16!)
+        let t1sz = (state.tcr_el1 >> 16) & 0x3F;
+        let t0sz = state.tcr_el1 & 0x3F;
+        let guest_va = if t1sz == 16 && (0xFFFF_C000_0000_0000..0xFFFF_E000_0000_0000).contains(&cr2) {
             cr2 & !0x0000_C000_0000_0000
-        } else if (0x0000_2000_0000_0000..0x0000_8000_0000_0000).contains(&cr2) {
+        } else if t0sz == 16 && (0x0000_2000_0000_0000..0x0000_8000_0000_0000).contains(&cr2) {
             cr2 | (1u64 << 47)
         } else {
             cr2
@@ -1605,23 +1609,31 @@ pub fn handle_page_fault(
                     // GICD registers
                     let off = full_phys - 0x1000_0000;
                     match off {
-                        0x0000 => 0x0000_0037, // GICD_CTLR: ARE_NS | ARE_S | EnableGrp1NS/1S/0
-                        0x0004 => 0x0000_000F, // GICD_TYPER: ITLinesNumber=15 (512 IRQs)
+                        0x0000 => 0x0000_0053, // GICD_CTLR: DS | ARE_NS | EnableGrp1A | EnableGrp1
+                        0x0004 => 0x0078_000F, // GICD_TYPER: IDbits=15 (16-bit INTIDs), ITLinesNumber=15 (512 IRQs)
                         0x0008 => 0x0100_043B, // GICD_IIDR: ARM GICv3
                         0xFFE8 => 0x0000_0030, // GICD_PIDR2: ArchRev=3 (GICv3)
                         _ => 0,
                     }
                 } else {
-                    // GICR registers (0x20000 stride per CPU starting at 0x1001_0000)
-                    let rel = full_phys - 0x1001_0000;
+                    // GICR registers (0x20000 stride per CPU: 0x1002_0000 for WoA ACPI, 0x1001_0000 for Linux/macOS FDT)
+                    let gicr_base = if crate::uefi_arm64::is_active() {
+                        0x1002_0000u64
+                    } else {
+                        0x1001_0000u64
+                    };
+                    let rel = full_phys.saturating_sub(gicr_base);
                     let gicr_cpu = rel / 0x20000;
                     let off = rel % 0x20000;
-                    let last_bit = if gicr_cpu + 1 >= (crate::smp::guest_cpu_count() as u64) {
+                    let last_bit = if crate::uefi_arm64::is_active()
+                        || gicr_cpu + 1 >= (crate::smp::guest_cpu_count() as u64)
+                    {
                         0x10u64
                     } else {
                         0u64
                     };
                     match off {
+                        0x0000 => 0x0000_0000, // GICR_CTLR
                         0x0004 => 0x0100_043B, // GICR_IIDR
                         0x0008 => (gicr_cpu << 32) | (gicr_cpu << 8) | last_bit, // GICR_TYPER
                         0x000C => gicr_cpu, // GICR_TYPER high 32 bits (32-bit read)

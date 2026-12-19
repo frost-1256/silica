@@ -65,6 +65,9 @@ pub mod sysreg {
     pub const ID_AA64MMFR0_EL1: u16 = encode(3, 0, 0, 7, 0);
     pub const CTR_EL0: u16 = encode(3, 3, 0, 0, 1);
     pub const DCZID_EL0: u16 = encode(3, 3, 0, 0, 7);
+    pub const CLIDR_EL1: u16 = encode(3, 1, 0, 0, 1);
+    pub const CCSIDR_EL1: u16 = encode(3, 1, 0, 0, 0);
+    pub const CSSELR_EL1: u16 = encode(3, 2, 0, 0, 0);
     pub const SCTLR_EL1: u16 = encode(3, 0, 1, 0, 0);
     pub const CPACR_EL1: u16 = encode(3, 0, 1, 0, 2);
     pub const TTBR0_EL1: u16 = encode(3, 0, 2, 0, 0);
@@ -103,6 +106,11 @@ pub mod sysreg {
     pub const ICC_EOIR1_EL1: u16 = encode(3, 0, 12, 12, 1);
     pub const ICC_SGI1R_EL1: u16 = encode(3, 0, 12, 11, 5);
     pub const ICC_SRE_EL1: u16 = encode(3, 0, 12, 12, 5);
+    pub const ICC_PMR_EL1: u16 = encode(3, 0, 4, 6, 0);
+    pub const ICC_RPR_EL1: u16 = encode(3, 0, 12, 11, 3);
+    pub const ICC_BPR1_EL1: u16 = encode(3, 0, 12, 12, 3);
+    pub const ICC_CTLR_EL1: u16 = encode(3, 0, 12, 12, 4);
+    pub const ICC_IGRPEN1_EL1: u16 = encode(3, 0, 12, 12, 7);
     /// Apple Silicon SPRR_PERM_EL1 (`S3_6_C15_C1_5`)
     pub const APPLE_SPRR_PERM_EL1: u16 = encode(3, 6, 15, 1, 5);
 }
@@ -174,6 +182,12 @@ pub struct CpuState {
     /// ARM Generic EL1 Physical Timer (`CNTP_CTL_EL0` & `CNTP_CVAL_EL0` -> PPI 30 for Windows ARM64)
     pub cntp_ctl_el0: u64,
     pub cntp_cval_el0: u64,
+    /// GICv3 CPU Interface Priority Mask (`ICC_PMR_EL1`, default 0xFF = unmask all)
+    pub icc_pmr_el1: u64,
+    /// GICv3 active INTID bitmask (0..63): set on ICC_IAR1_EL1 read, cleared on ICC_EOIR1_EL1 write
+    pub icc_active_mask: u64,
+    /// GICv3 Group 1 Interrupt Enable (`ICC_IGRPEN1_EL1`, default 1)
+    pub icc_igrpen1_el1: u64,
 }
 
 impl CpuState {
@@ -221,6 +235,9 @@ impl CpuState {
             indirect_cache: 0,
             cntp_ctl_el0: 0,
             cntp_cval_el0: u64::MAX,
+            icc_pmr_el1: 0xFF,
+            icc_active_mask: 0,
+            icc_igrpen1_el1: 1,
         }
     }
 
@@ -267,6 +284,9 @@ impl CpuState {
     pub const OFF_INDIRECT_CACHE: i32 = 132 * 8;
     pub const OFF_CNTP_CTL_EL0: i32 = 133 * 8;
     pub const OFF_CNTP_CVAL_EL0: i32 = 134 * 8;
+    pub const OFF_ICC_PMR_EL1: i32 = 135 * 8;
+    pub const OFF_ICC_ACTIVE_MASK: i32 = 136 * 8;
+    pub const OFF_ICC_IGRPEN1_EL1: i32 = 137 * 8;
 
     #[inline]
     pub const fn reg_offset(reg: u8) -> i32 {

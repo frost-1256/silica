@@ -1005,7 +1005,13 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 let dsz_ptr = cpu.x[3];
                 let dver_ptr = cpu.x[4];
                 const DESC_SZ: u64 = 48;
-                let total_sz = DESC_SZ * 2;
+                // 5 descriptors:
+                // 0: ram_base..ram_base+1MB           -> EfiLoaderData (2)
+                // 1: ram_base+1MB..ram_base+2MB       -> EfiRuntimeServicesCode (5) + EFI_MEMORY_RUNTIME
+                // 2: ram_base+2MB..ram_base+2MB+64KB  -> EfiACPIReclaimMemory (9)
+                // 3: ram_base+2MB+64KB..alloc_next    -> EfiLoaderData (2)
+                // 4: alloc_next..ram_end              -> EfiConventionalMemory (7)
+                let total_sz = DESC_SZ * 5;
                 if sz_ptr == 0 {
                     EFI_INVALID_PARAMETER
                 } else {
@@ -1023,22 +1029,25 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                     if cap < total_sz || map_ptr == 0 {
                         EFI_BUFFER_TOO_SMALL
                     } else {
-                        // Descriptor 0: EfiLoaderData (firmware + loaded image)
-                        let used_pages = (s.alloc_next_page.saturating_sub(s.ram_base)) / 4096;
                         write_bytes(map_ptr as *mut u8, 0, total_sz as usize);
-                        wr32(map_ptr, 2); // EfiLoaderData
-                        wr64(map_ptr + 8, s.ram_base);
-                        wr64(map_ptr + 16, s.ram_base);
-                        wr64(map_ptr + 24, used_pages);
-                        wr64(map_ptr + 32, 0x0F); // WB/WT/WC/UC
-                        // Descriptor 1: EfiConventionalMemory
-                        let d1 = map_ptr + DESC_SZ;
-                        let free_pages = (s.ram_end.saturating_sub(s.alloc_next_page)) / 4096;
-                        wr32(d1, 7); // EfiConventionalMemory
-                        wr64(d1 + 8, s.alloc_next_page);
-                        wr64(d1 + 16, s.alloc_next_page);
-                        wr64(d1 + 24, free_pages);
-                        wr64(d1 + 32, 0x0F);
+                        let write_desc = |idx: u64, ty: u32, start: u64, end: u64, attr: u64| {
+                            let d = map_ptr + idx * DESC_SZ;
+                            let pages = end.saturating_sub(start) / 4096;
+                            wr32(d, ty);
+                            wr64(d + 8, start);
+                            wr64(d + 16, start);
+                            wr64(d + 24, pages);
+                            wr64(d + 32, attr);
+                        };
+                        let fw_start = s.ram_base + 0x0010_0000;
+                        let acpi_start = s.ram_base + 0x0020_0000;
+                        let acpi_end = s.ram_base + 0x0021_0000;
+                        let used_end = s.alloc_next_page.max(acpi_end);
+                        write_desc(0, 2, s.ram_base, fw_start, 0x0F);
+                        write_desc(1, 5, fw_start, acpi_start, 0x8000_0000_0000_000F);
+                        write_desc(2, 9, acpi_start, acpi_end, 0x0F);
+                        write_desc(3, 2, acpi_end, used_end, 0x0F);
+                        write_desc(4, 7, used_end, s.ram_end, 0x0F);
                         EFI_SUCCESS
                     }
                 }
@@ -1282,7 +1291,50 @@ pub fn handle_hvc(imm16: u16, cpu: &mut CpuState) -> bool {
                 }
                 EFI_SUCCESS
             }
-            SVC_RT_SET_VIRTUAL_ADDR_MAP => EFI_SUCCESS,
+            SVC_RT_SET_VIRTUAL_ADDR_MAP => {
+                // SetVirtualAddressMap(MemoryMapSize, DescriptorSize, DescriptorVersion, VirtualMap)
+                let map_sz = cpu.x[0];
+                let desc_sz = cpu.x[1].max(48);
+                let vmap = cpu.x[3];
+                let fw_phys = s.ram_base + 0x0010_0000;
+                let fw_end = s.ram_base + 0x0020_0000;
+                if vmap != 0 && map_sz >= desc_sz {
+                    let mut off = 0u64;
+                    while off + desc_sz <= map_sz {
+                        let d = vmap + off;
+                        let phys = read_unaligned((d + 8) as *const u64);
+                        let virt = read_unaligned((d + 16) as *const u64);
+                        let pages = read_unaligned((d + 24) as *const u64);
+                        let pend = phys.saturating_add(pages.saturating_mul(4096));
+                        if s.runtime_services_addr >= phys && s.runtime_services_addr < pend && virt != 0 {
+                            let delta = virt.wrapping_sub(phys);
+                            // Relocate all 14 function pointers in EFI_RUNTIME_SERVICES
+                            let rt = s.runtime_services_addr;
+                            for i in 0..14u64 {
+                                let fp = read_unaligned((rt + 24 + i * 8) as *const u64);
+                                if fp >= fw_phys && fp < fw_end {
+                                    wr64(rt + 24 + i * 8, fp.wrapping_add(delta));
+                                }
+                            }
+                            // Also relocate SystemTable->RuntimeServices pointer
+                            if s.system_table_addr != 0 {
+                                let st_rt = read_unaligned((s.system_table_addr + 88) as *const u64);
+                                if st_rt >= fw_phys && st_rt < fw_end {
+                                    wr64(s.system_table_addr + 88, st_rt.wrapping_add(delta));
+                                }
+                            }
+                            let _ = writeln!(
+                                com,
+                                "[uefi-arm64] SetVirtualAddressMap: {:#x} -> {:#x} (delta={:#x})",
+                                phys, virt, delta
+                            );
+                            break;
+                        }
+                        off += desc_sz;
+                    }
+                }
+                EFI_SUCCESS
+            }
             SVC_RT_GET_VARIABLE | SVC_RT_GET_NEXT_VAR_NAME => EFI_NOT_FOUND,
             SVC_RT_SET_VARIABLE => EFI_SUCCESS,
             SVC_RT_RESET_SYSTEM => {

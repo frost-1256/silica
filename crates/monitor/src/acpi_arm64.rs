@@ -25,7 +25,7 @@ impl AcpiConfig {
         Self {
             base_phys,
             gicd_base: 0x1000_0000,
-            gicr_base: 0x1001_0000,
+            gicr_base: 0x1002_0000,
             gicr_size: 0x0004_0000,
             uart_base: 0x0900_0000,
             uart_intid: 33,
@@ -121,30 +121,32 @@ pub fn build_arm64_acpi(cfg: &AcpiConfig, dst: &mut [u8]) -> Option<AcpiBuildRes
     finalize_sdt(&mut dst[fadt_off..], fadt_len);
     off = align16(off + fadt_len);
 
-    // 4. MADT (APIC): header(44) + GICC(80) + GICD(24) + GICR(16) = 164 bytes
+    // 4. MADT (APIC): header(44) + GICD(24) + GICC(80) + GICR(16) = 164 bytes
     let madt_off = off;
     let madt_phys = cfg.base_phys + madt_off as u64;
-    let madt_len = 44 + 80 + 24 + 16;
+    let madt_len = 44 + 24 + 80 + 16;
     write_sdt_header(&mut dst[madt_off..], b"APIC", madt_len as u32, 5);
     // Local Interrupt Controller Address (36..40) = 0, Flags (40..44) = 0
-    // GICC (Type 11, Length 80) at +44
-    let gicc = madt_off + 44;
-    dst[gicc] = 11;
-    dst[gicc + 1] = 80;
-    // CPU Interface Number (4..8) = 0, ACPI Processor UID (8..12) = 0
-    dst[gicc + 12..gicc + 16].copy_from_slice(&1u32.to_le_bytes()); // Flags: Enabled
-    dst[gicc + 24..gicc + 28].copy_from_slice(&23u32.to_le_bytes()); // PMU GSIV = PPI 23
-    dst[gicc + 48..gicc + 52].copy_from_slice(&25u32.to_le_bytes()); // VGIC Maintenance = PPI 25
-    dst[gicc + 52..gicc + 60].copy_from_slice(&cfg.gicr_base.to_le_bytes()); // GICR Base Address
-    // MPIDR (60..68) = 0
-    // GICD (Type 12, Length 24) at +124
-    let gicd = gicc + 80;
+    // GICD (Type 12, Length 24) at +44
+    let gicd = madt_off + 44;
     dst[gicd] = 12;
     dst[gicd + 1] = 24;
     dst[gicd + 8..gicd + 16].copy_from_slice(&cfg.gicd_base.to_le_bytes());
     dst[gicd + 20] = 3; // GIC Version = 3
+    // GICC (Type 11, Length 80) at +68 (ACPI 6.3 Table 5-46)
+    let gicc = gicd + 24;
+    dst[gicc] = 11;
+    dst[gicc + 1] = 80;
+    // CPU Interface Number (4..8) = 0, ACPI Processor UID (8..12) = 0
+    dst[gicc + 12..gicc + 16].copy_from_slice(&1u32.to_le_bytes()); // Flags: Enabled
+    // Parking Protocol Version (16..20) = 0
+    dst[gicc + 20..gicc + 24].copy_from_slice(&23u32.to_le_bytes()); // Performance Interrupt GSIV = PPI 23
+    // Parked Address (24..32) = 0, Physical Base Address (32..40) = 0, GICV (40..48) = 0, GICH (48..56) = 0
+    dst[gicc + 56..gicc + 60].copy_from_slice(&25u32.to_le_bytes()); // VGIC Maintenance Interrupt = PPI 25
+    // GICR Base Address (60..68) = 0 (Redistributor is described by Type 14 GICR discovery range)
+    // MPIDR (68..76) = 0, Efficiency Class (76) = 0, Reserved (77) = 0, SPE (78..80) = 0
     // GICR (Type 14, Length 16) at +148
-    let gicr = gicd + 24;
+    let gicr = gicc + 80;
     dst[gicr] = 14;
     dst[gicr + 1] = 16;
     dst[gicr + 4..gicr + 12].copy_from_slice(&cfg.gicr_base.to_le_bytes());

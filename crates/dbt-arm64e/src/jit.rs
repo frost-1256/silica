@@ -456,9 +456,9 @@ where
     let mut chain_sites: [Option<ChainSite>; 2] = [None, None];
 
     while insn_count < MAX_BLOCK_INSNS {
-        // Never cross a 16KB guest page boundary inside a single basic block so demand-paged
-        // EL0/EL1 instruction fetches always fault cleanly at block entry.
-        if insn_count > 0 && (cur_pc & 0x3FFF) == 0 {
+        // Never cross a 4KB guest page boundary inside a single basic block so demand-paged
+        // EL0/EL1 instruction fetches (4KB Linux/Windows & 16KB macOS) always fault cleanly at block entry.
+        if insn_count > 0 && (cur_pc & 0x0FFF) == 0 {
             break;
         }
         let word = fetch_word(cur_pc);
@@ -662,6 +662,16 @@ where
                         asm.mov_ri64(Reg64::Rax, 0x8444_C004);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
+                    sysreg::CLIDR_EL1 => {
+                        // L1 separate I+D (3), L2 unified (4), LoUIS=1, LoC=2, LoUU=1
+                        asm.mov_ri64(Reg64::Rax, 0x0A20_0023);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::CCSIDR_EL1 => {
+                        // 64B line (2), 4-way (3), 256 sets (255) = 64 KiB cache
+                        asm.mov_ri64(Reg64::Rax, 0x001F_E01A);
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
                     sysreg::ID_AA64PFR0_EL1 => {
                         // EL0=AArch64(1), EL1=AArch64(1), FP=0, AdvSIMD=0, GICv3 sysreg=1
                         asm.mov_ri64(Reg64::Rax, 0x0000_0000_0100_0011);
@@ -713,6 +723,15 @@ where
                     }
                     sysreg::ICC_SRE_EL1 => {
                         asm.mov_ri64(Reg64::Rax, 0x7); // SRE | DFB | DIB
+                        store_gpr(&mut asm, rt, Reg64::Rax, false, true);
+                    }
+                    sysreg::ICC_RPR_EL1 => {
+                        // Running Priority: 0x80 while an IRQ is active, 0xFF (idle) otherwise
+                        asm.mov_rm(Reg64::Rcx, Reg64::Rbx, CpuState::OFF_ICC_ACTIVE_MASK);
+                        asm.mov_ri64(Reg64::Rax, 0xFF);
+                        asm.mov_ri64(Reg64::Rdx, 0x80);
+                        asm.test_rr(Reg64::Rcx, Reg64::Rcx, true);
+                        asm.cmovcc_rr(0x5, Reg64::Rax, Reg64::Rdx); // CMOVNE -> 0x80
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
                     sysreg::ICC_IAR0_EL1 => {
@@ -803,6 +822,8 @@ where
                             sysreg::FAR_EL1 => Some(CpuState::OFF_FAR_EL1),
                             sysreg::ELR_EL1 => Some(CpuState::OFF_ELR_EL1),
                             sysreg::SPSR_EL1 => Some(CpuState::OFF_SPSR_EL1),
+                            sysreg::ICC_PMR_EL1 => Some(CpuState::OFF_ICC_PMR_EL1),
+                            sysreg::ICC_IGRPEN1_EL1 => Some(CpuState::OFF_ICC_IGRPEN1_EL1),
                             sysreg::APPLE_SPRR_PERM_EL1 => Some(CpuState::OFF_SPRR_PERM_EL1),
                             _ => None,
                         };
@@ -886,6 +907,8 @@ where
                     sysreg::CNTV_CVAL_EL0 => Some(CpuState::OFF_CNTV_CVAL_EL0),
                     sysreg::CNTP_CTL_EL0 => Some(CpuState::OFF_CNTP_CTL_EL0),
                     sysreg::CNTP_CVAL_EL0 => Some(CpuState::OFF_CNTP_CVAL_EL0),
+                    sysreg::ICC_PMR_EL1 => Some(CpuState::OFF_ICC_PMR_EL1),
+                    sysreg::ICC_IGRPEN1_EL1 => Some(CpuState::OFF_ICC_IGRPEN1_EL1),
                     sysreg::APPLE_SPRR_PERM_EL1 => Some(CpuState::OFF_SPRR_PERM_EL1),
                     _ => None,
                 };
@@ -920,6 +943,7 @@ where
                         | sysreg::TTBR1_EL1
                         | sysreg::SCTLR_EL1
                         | sysreg::ICC_SGI1R_EL1
+                        | sysreg::ICC_EOIR1_EL1
                 ) {
                     let arg = (sr as u64) | ((rt as u64) << 16) | (1 << 21);
                     asm.mov_ri64(Reg64::Rax, next_pc);
