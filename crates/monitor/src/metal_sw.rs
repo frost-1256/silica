@@ -562,6 +562,61 @@ fn has_shadow_pso(psos: &[u32], pso_id: u32) -> bool {
 }
 
 #[inline]
+fn is_corner_mask_tex(tex: &TexInfo, has_backdrop_tex4: bool) -> bool {
+    if !(tex.is_a8() || tex.is_rg8())
+        || tex.width != tex.height
+        || tex.width < 10
+        || tex.width > 32
+    {
+        return false;
+    }
+    // 27x27 A8/RG8 are CoreAnimation's standard rounded-window 9-slice corner/border masks.
+    // Smaller square masks (e.g. 14x14 A8 on dropdown menus) pair with a slot-4 backdrop texture.
+    tex.width == 27 || tex.is_rg8() || has_backdrop_tex4
+}
+
+#[inline]
+fn is_stretched_vibrancy_blur(
+    is_screen: bool,
+    target_w: usize,
+    target_h: usize,
+    tex: &TexInfo,
+    dst_w: f32,
+    dst_h: f32,
+    du: f32,
+    dv: f32,
+) -> bool {
+    if tex.is_a8() || tex.is_rg8() || tex.width <= 1 || tex.height <= 1 {
+        return false;
+    }
+    // Classic tiny downscaled blur texture (e.g. 74x7 -> 570x28 or 76x7 -> 585x28)
+    // stretched across a titlebar/window on screen or on a window-backing RT.
+    if (is_screen || (target_w >= 100 && target_h >= 100))
+        && tex.height <= 12
+        && tex.width >= tex.height.saturating_mul(4)
+        && dst_w >= (tex.width as f32) * 3.0
+        && dst_h >= (tex.height as f32) * 2.0
+    {
+        return true;
+    }
+    if !is_screen {
+        return false;
+    }
+    // Menu-bar vibrancy backdrop sampling a large window texture (e.g. Terminal 585x371,
+    // uv=0.02..0.18, 0.00..0.22 -> 94x82 traffic-light crop) squashed into y=0..24 and
+    // stretched horizontally across 1280x24 or 143x18 without the GPU blur shader.
+    let src_w = if du.abs() <= 1.05 { du.abs() * tex.width as f32 } else { du.abs() };
+    let src_h = if dv.abs() <= 1.05 { dv.abs() * tex.height as f32 } else { dv.abs() };
+    tex.height >= 64
+        && dst_h > 0.0
+        && dst_h <= 32.0
+        && src_h >= dst_h * 2.0
+        && src_h >= 32.0
+        && src_w >= 8.0
+        && dst_w > src_w * 1.2
+}
+
+#[inline]
 fn record_shadow_pso(psos: &mut [u32; 8], count: &mut usize, pso_id: u32) {
     if has_shadow_pso(&psos[..*count], pso_id) {
         return;
@@ -1850,18 +1905,75 @@ unsafe fn exec_draw(
     if inst_cnt == 0 {
         return;
     }
-    if inst_cnt > 1 && sw.instanced_log_count < 6 {
-        sw.instanced_log_count += 1;
-        let _ = writeln!(
-            SerialPort,
-            "[metal-sw] INSTANCED prim={} vcnt={} inst={} vb0=({:x}+{:x}) vb1=({:x}+{:x}) vb2=({:x}+{:x}) tex0={:x} tex3={:x} dst={}x{}",
-            prim, count, inst_cnt,
-            vert_buf[0].0, vert_buf[0].1,
-            vert_buf[1].0, vert_buf[1].1,
-            vert_buf[2].0, vert_buf[2].1,
-            frag_tex[0], frag_tex[3],
-            target.width, target.height
-        );
+    let _ = &sw.instanced_log_count;
+    if inst_cnt > 1 && prim == 4 && count == 4 && target.width > 0 && target.height > 0 {
+        // Terminal.app instanced glyph quads:
+        //   vb1: 6 floats/instance = (dst_x, dst_y_top_bottomup, glyph_w, glyph_h, atlas_byte_off, atlas_row_stride)
+        //   frag_buf[9]: linear A8/R8 glyph alpha bitmap buffer
+        if frag_buf[9].0 != 0 && vert_buf[1].0 != 0 {
+            if let (Some((atlas_gva, atlas_len)), Some((b1, _))) = (
+                unsafe { resolve_buffer(root, depth, res_table, frag_buf[9].0) },
+                unsafe { resolve_buffer(root, depth, res_table, vert_buf[1].0) },
+            ) {
+                record(Path::Software);
+                let n = inst_cnt.min(4096);
+                let th_f = target.height as f32;
+                let vb_base = b1.wrapping_add(vert_buf[1].1);
+                let atlas_base = atlas_gva.wrapping_add(frag_buf[9].1);
+                let sc_x1_c = sc_x1.min(target.width);
+                let sc_y1_c = sc_y1.min(target.height);
+                let mut dst_cache = PageCache::new();
+                for i in 0..n {
+                    let p = vb_base + (i as u64) * 24;
+                    let dx = unsafe { read_gpu_f32(root, depth, p) };
+                    let dy = unsafe { read_gpu_f32(root, depth, p + 4) };
+                    let gw = unsafe { read_gpu_f32(root, depth, p + 8) };
+                    let gh = unsafe { read_gpu_f32(root, depth, p + 12) };
+                    let boff = unsafe { read_gpu_f32(root, depth, p + 16) };
+                    let bstr = unsafe { read_gpu_f32(root, depth, p + 20) };
+                    if !(dx.is_finite() && dy.is_finite() && gw >= 1.0 && gh >= 1.0
+                        && gw <= 128.0 && gh <= 128.0 && boff.is_finite() && boff >= 0.0
+                        && bstr.is_finite() && bstr >= 1.0 && bstr <= 256.0)
+                    {
+                        continue;
+                    }
+                    let x0 = (dx + 0.5) as isize;
+                    let y0 = (th_f - dy + 0.5) as isize;
+                    let w = (gw + 0.5) as usize;
+                    let h = (gh + 0.5) as usize;
+                    let stride = (bstr + 0.5) as usize;
+                    let off = (boff + 0.5) as u64;
+                    if atlas_len > 0 && off.saturating_add((h * stride) as u64) > atlas_len {
+                        continue;
+                    }
+                    for gy in 0..h {
+                        let py = y0 + gy as isize;
+                        if py < sc_y0 as isize || py >= sc_y1_c as isize {
+                            continue;
+                        }
+                        let row_off = off + (gy * stride) as u64;
+                        for gx in 0..w {
+                            let px = x0 + gx as isize;
+                            if px < sc_x0 as isize || px >= sc_x1_c as isize {
+                                continue;
+                            }
+                            let a = unsafe { read_gpu_u8(root, depth, atlas_base + row_off + gx as u64) };
+                            if a > 0 {
+                                let c = mul_div_255(0xe6, a as u32) as u8;
+                                unsafe {
+                                    write_pixel_cached(
+                                        root, depth, target, &mut dst_cache,
+                                        px as usize, py as usize,
+                                        c, c, c, a, true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
     }
     sw.draw_log_count += 1;
     let is_idx = indexed.is_some();
@@ -2266,9 +2378,10 @@ unsafe fn exec_draw(
             (x, y, u, v)
         };
         if let Some(src_tex) = active_tex {
-            // Skip CoreAnimation 27x27 A8 rounded-corner alpha-mask passes (slot 3 mask + slot 4 backdrop)
-            // so they don't paint opaque white 12x12 corner squares over window chrome.
-            if src_tex.is_a8() && src_tex.width == 27 && src_tex.height == 27 && frag_tex[4] != 0 {
+            // Skip CoreAnimation rounded-corner border/mask passes (A8/RG8 9-slice corner masks
+            // such as 27x27 on windows and 14x14 + slot-4 backdrop on dropdown menus) so they
+            // don't paint opaque white/gray corner triangles without the shader cutout.
+            if is_corner_mask_tex(&src_tex, frag_tex[4] != 0) {
                 return;
             }
             // Always allow premultiplied blending for non-opaque pixels (write_pixel_cached
@@ -2326,6 +2439,31 @@ unsafe fn exec_draw(
                         };
                         if let Some((u_min_x, v_min_y, u_max_x, v_max_y)) = quad_uv {
                             let tint = vb1_tint_for(&[i0, i1, i2, j0, j1, j2]);
+                            if is_stretched_vibrancy_blur(
+                                is_screen,
+                                target.width,
+                                target.height,
+                                &src_tex,
+                                max_x - min_x,
+                                max_y - min_y,
+                                u_max_x - u_min_x,
+                                v_max_y - v_min_y,
+                            ) {
+                                // Menu-bar vibrancy strips use #1a1a1a; window titlebar strips use #282828.
+                                // Overwrite (`blend=false`) so stale cursor pixels and previous resized title text are cleared.
+                                if max_y - min_y <= 32.0 {
+                                    let rx0 = (min_x.max(0.0) as usize).max(sc_x0);
+                                    let ry0 = (min_y.max(0.0) as usize).max(sc_y0);
+                                    let rx1 = ((max_x + 0.5).max(0.0) as usize).min(sc_x1);
+                                    let ry1 = ((max_y + 0.5).max(0.0) as usize).min(sc_y1);
+                                    let c = if is_screen && max_y <= 24.5 { 0x1a } else { 0x28 };
+                                    unsafe {
+                                        fill_solid_rect(root, depth, target, rx0, ry0, rx1, ry1, c, c, c, 0xff, false);
+                                    }
+                                }
+                                t += 2;
+                                continue;
+                            }
                             unsafe {
                                 emit_clipped_textured_quad(
                                     root, depth, target, &src_tex,
@@ -2409,22 +2547,50 @@ unsafe fn exec_draw(
         } else if pos_off == 0
             && (0..16).all(|s| (frag_tex_fresh_mask & (1 << s)) == 0 || frag_tex[s] == 0)
         {
-            // CoreAnimation untextured solid-color indexed CALayer (`XYZW` at +0, premultiplied `RGBA` at +16)
+            // CoreAnimation / Terminal.app untextured solid-color indexed CALayer:
+            //   - CoreAnimation stores premultiplied f32 RGBA at `vb1 + 16`.
+            //   - Terminal.app (`pso=0xd` background & cursor) stores f16 `half4` RGBA at `vb1 + 32`.
             let read_c = |idx: u32| -> [f32; 4] {
                 let p = vb_base + (idx as u64) * 48 + 16;
                 [0, 4, 8, 12].map(|off| unsafe { read_gpu_f32(root, depth, p + off) })
+            };
+            let read_c_half4 = |idx: u32| -> Option<[u16; 4]> {
+                let p = vb_base + (idx as u64) * 48 + 32;
+                let w0 = unsafe { read_gpu_u32(root, depth, p) };
+                let w1 = unsafe { read_gpu_u32(root, depth, p + 4) };
+                let h = [
+                    (w0 & 0xffff) as u16,
+                    (w0 >> 16) as u16,
+                    (w1 & 0xffff) as u16,
+                    (w1 >> 16) as u16,
+                ];
+                if h.iter().all(|&v| (v & 0x8000) == 0 && (v & 0x7fff) <= 0x3c00) && f16_to_u8(h[3]) > 0 {
+                    Some(h)
+                } else {
+                    None
+                }
             };
             let mut t = 0usize;
             while t < tri_count {
                 let i0 = tri_vert(t, 0);
                 let i1 = tri_vert(t, 1);
                 let i2 = tri_vert(t, 2);
-                let c = read_c(i0);
-                let valid_c = c.iter().all(|v| v.is_finite())
+                let mut c = read_c(i0);
+                let mut valid_c = c.iter().all(|v| v.is_finite())
                     && (0.0..=1.0).contains(&c[3])
                     && c[..3].iter().all(|v| (0.0..=c[3] + 1e-3).contains(v))
                     && read_c(i1) == c
                     && read_c(i2) == c;
+                let mut used_half4: Option<[u16; 4]> = None;
+                if !(valid_c && c[3] > 0.001) {
+                    if let Some(h) = read_c_half4(i0) {
+                        if read_c_half4(i1) == Some(h) && read_c_half4(i2) == Some(h) {
+                            c = h.map(|v| f16_to_u8(v) as f32 / 255.0);
+                            valid_c = true;
+                            used_half4 = Some(h);
+                        }
+                    }
+                }
                 let is_clear = c[0] < 0.001 && c[1] < 0.001 && c[2] < 0.001 && c[3] < 0.001;
                 if valid_c && (c[3] > 0.001 || (is_clear && is_screen)) {
                     let (x0, y0, _, _) = read_v48(i0);
@@ -2436,7 +2602,14 @@ unsafe fn exec_draw(
                         let j0 = tri_vert(t + 1, 0);
                         let j1 = tri_vert(t + 1, 1);
                         let j2 = tri_vert(t + 1, 2);
-                        if read_c(j0) == c && read_c(j1) == c && read_c(j2) == c {
+                        let same_color = if let Some(h) = used_half4 {
+                            read_c_half4(j0) == Some(h)
+                                && read_c_half4(j1) == Some(h)
+                                && read_c_half4(j2) == Some(h)
+                        } else {
+                            read_c(j0) == c && read_c(j1) == c && read_c(j2) == c
+                        };
+                        if same_color {
                             let (ax0, ay0, _, _) = read_v48(j0);
                             let (ax1, ay1, _, _) = read_v48(j1);
                             let (ax2, ay2, _, _) = read_v48(j2);
@@ -2639,11 +2812,13 @@ unsafe fn exec_draw(
         } else {
             None
         };
-        if frag_tint.is_some() {
+        if is_skylight_shadow_bgra {
+            // SkyLight BGRA 9-slice shadow mask (window cutout lives in ftex[3]/ftex[4] shader):
+            // always skip even when frag_buf[0] passes the tint heuristic (frag_buf[0] can hold
+            // non-shadow floats like [0,1,1,1] that paint a solid cyan box over dropdown menus!).
+            return;
+        } else if frag_tint.is_some() {
             frag_tint
-        } else if is_skylight_shadow_bgra {
-            // Skip opaque-white fallback for BGRA shadow mask; render soft dark shadow instead.
-            Some([0.0, 0.0, 0.0, 0.45])
         } else if src_tex.width >= 64 && src_tex.height >= 64 {
             // SkyLight 9-slice window drop-shadow mask fallback when no valid frag_buf tint exists
             Some([0.0, 0.0, 0.0, 1.0])
@@ -3299,5 +3474,32 @@ mod compositor_tests {
             axis_aligned_quad_uv(&xs, &ys, &us_rot, &vs_rot, 10.0, 110.0, 20.0, 70.0),
             None
         );
+
+        // A8/RG8 9-slice corner masks (27x27 windows, 14x14+slot4 dropdown menus) and vibrancy blurs.
+        let a8_27 = TexInfo { width: 27, height: 27, pixfmt: 0x4138_2020, ..TexInfo::EMPTY };
+        let rg8_27 = TexInfo { width: 27, height: 27, pixfmt: 0x5247_3820, ..TexInfo::EMPTY };
+        let a8_14 = TexInfo { width: 14, height: 14, pixfmt: 0x4138_2020, ..TexInfo::EMPTY };
+        let bgra_27 = TexInfo { width: 27, height: 27, pixfmt: BGRA, ..TexInfo::EMPTY };
+        assert!(is_corner_mask_tex(&a8_27, false));
+        assert!(is_corner_mask_tex(&rg8_27, false));
+        assert!(is_corner_mask_tex(&a8_14, true));
+        assert!(!is_corner_mask_tex(&a8_14, false));
+        assert!(!is_corner_mask_tex(&bgra_27, true));
+
+        let vib_74x7 = TexInfo { width: 74, height: 7, pixfmt: BGRA, ..TexInfo::EMPTY };
+        let title_178x16 = TexInfo { width: 178, height: 16, pixfmt: 0x4138_2020, ..TexInfo::EMPTY };
+        let term_585x371 = TexInfo { width: 585, height: 371, pixfmt: BGRA, ..TexInfo::EMPTY };
+        let chrome_116x89 = TexInfo { width: 116, height: 89, pixfmt: BGRA, ..TexInfo::EMPTY };
+        assert!(is_stretched_vibrancy_blur(true, 1280, 800, &vib_74x7, 570.0, 28.0, 1.0, 1.0));
+        assert!(is_stretched_vibrancy_blur(false, 585, 371, &vib_74x7, 585.0, 28.0, 1.0, 1.0));
+        assert!(!is_stretched_vibrancy_blur(false, 74, 7, &vib_74x7, 570.0, 28.0, 1.0, 1.0));
+        assert!(!is_stretched_vibrancy_blur(true, 1280, 800, &title_178x16, 178.0, 16.0, 1.0, 1.0));
+        // Menu-bar vibrancy crop (#3955: 1280x24, #4010: 143x18) from Terminal 585x371.
+        assert!(is_stretched_vibrancy_blur(true, 1280, 800, &term_585x371, 1280.0, 24.0, 0.16, 0.22));
+        assert!(is_stretched_vibrancy_blur(true, 1280, 800, &term_585x371, 143.0, 18.0, 0.16, 0.22));
+        assert!(!is_stretched_vibrancy_blur(false, 585, 371, &term_585x371, 143.0, 18.0, 0.16, 0.22));
+        // Normal 1:1 window blit and 9-slice top chrome border must NOT be filtered.
+        assert!(!is_stretched_vibrancy_blur(true, 1280, 800, &term_585x371, 585.0, 371.0, 1.0, 1.0));
+        assert!(!is_stretched_vibrancy_blur(true, 1280, 800, &chrome_116x89, 102.0, 6.0, 102.0, 6.0));
     }
 }

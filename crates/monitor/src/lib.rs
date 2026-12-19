@@ -670,8 +670,15 @@ pub fn boot_macho_kernel(
     let boot_args_phys = if boot_args_off + boot_args_size <= load_arena.len() {
         let dst_ptr = unsafe { load_arena.as_mut_ptr().add(boot_args_off) };
         boot_args.top_of_kernel_data = phys_base + (data_cursor as u64);
+        // Disable XNU's legacy boot-framebuffer console/progress meter (`vc_progress_meter`)
+        // in the guest copy of `boot_args` so it cannot keep painting a 12x18 `#0D1117`
+        // progress pill directly over the AppleParavirtGPU GOP scanout. Silica still mirrors
+        // verbose boot logs via `fb::write_byte` until `gui_active`.
+        let mut guest_boot_args = *boot_args;
+        guest_boot_args.video.v_display = 0;
+        guest_boot_args.video.v_base_addr = 0;
         unsafe {
-            core::ptr::write_unaligned(dst_ptr as *mut Arm64BootArgs, *boot_args);
+            core::ptr::write_unaligned(dst_ptr as *mut Arm64BootArgs, guest_boot_args);
         }
         dst_ptr as u64
     } else {
