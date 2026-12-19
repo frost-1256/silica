@@ -47,10 +47,24 @@ static GUEST_RAM_END: AtomicU64 = AtomicU64::new(0x2_8000_0000);
 /// Selected guest CPU identity profile (configured from UEFI Setup Utility).
 /// 0 = Apple M1, 1 = Apple M4, 2 = Cortex-A76, 3 = Neoverse N2, 4 = Snapdragon X
 static GUEST_CPU_PROFILE: AtomicU8 = AtomicU8::new(0);
+static mut GUEST_CPU_NAME_BUF: [u8; 32] = [0; 32];
+static GUEST_CPU_NAME_LEN: AtomicU8 = AtomicU8::new(0);
 
 /// Configure the guest CPU / platform identity exposed via MIDR_EL1 & Linux DeviceTree.
 pub fn set_guest_cpu_profile(profile: u8) {
     GUEST_CPU_PROFILE.store(profile, Ordering::Relaxed);
+}
+
+/// Override the guest DeviceTree `model` string with a custom name from UEFI Setup.
+pub fn set_guest_cpu_name(name: &str) {
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(31);
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(GUEST_CPU_NAME_BUF);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        buf[len] = 0;
+    }
+    GUEST_CPU_NAME_LEN.store(len as u8, Ordering::Release);
 }
 
 #[inline]
@@ -66,6 +80,16 @@ pub fn guest_cpu_midr() -> u64 {
 
 #[inline]
 pub fn guest_model_name() -> &'static str {
+    let len = GUEST_CPU_NAME_LEN.load(Ordering::Acquire) as usize;
+    if len > 0 && len <= 31 {
+        let bytes = unsafe {
+            let buf = &*core::ptr::addr_of!(GUEST_CPU_NAME_BUF);
+            &buf[..len]
+        };
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            return s;
+        }
+    }
     match GUEST_CPU_PROFILE.load(Ordering::Relaxed) {
         1 => "Silica VirtualMac (Apple M4)",
         2 => "Silica ARM64 Workstation (Cortex-A76)",

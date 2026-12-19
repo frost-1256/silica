@@ -318,7 +318,7 @@ unsafe fn load_boot_settings(
     rt: *mut EfiRuntimeServices,
     com: &mut monitor::serial::SerialPort,
 ) -> (BootSettings, &'static str) {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 384];
     // 1. Try ESP \EFI\Silica\setup.cfg first (portable across USB sticks)
     let root = open_esp_root(image_handle, bs);
     if !root.is_null() {
@@ -376,7 +376,7 @@ unsafe fn save_boot_settings(
     settings: &BootSettings,
     com: &mut monitor::serial::SerialPort,
 ) -> SaveStatus {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 384];
     let data = settings.serialize(&mut buf);
 
     // 1. Save to UEFI NVRAM (works on QEMU OVMF_VARS and bare-metal UEFI firmware)
@@ -1011,6 +1011,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
         // Apply global runtime settings (HUD visibility, CPU identity & SMP core limit)
         monitor::fb::set_hud_enabled(settings.show_hud);
         monitor::set_guest_cpu_profile(settings.cpu_profile);
+        if settings.cpu_name_len > 0 {
+            monitor::set_guest_cpu_name(settings.cpu_name_str());
+        }
         discover_madt_apic_ids(system_table, &mut com, settings.smp_cores);
         let gpu_fast_test = action == BootAction::GpuFastTest;
         let boot_linux = action == BootAction::Linux;
