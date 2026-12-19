@@ -683,8 +683,8 @@ where
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
                     sysreg::ID_AA64ISAR0_EL1 => {
-                        // AES+PMULL(2), SHA1(1), SHA2(1), CRC32(1), LSE Atomics(2)
-                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0021_1120);
+                        // AES+PMULL(2), SHA1(1), SHA2(1), LSE Atomics(2) (CRC32=0 since CRC32* insns not emitted)
+                        asm.mov_ri64(Reg64::Rax, 0x0000_0000_0020_1120);
                         store_gpr(&mut asm, rt, Reg64::Rax, false, true);
                     }
                     sysreg::ID_AA64DFR0_EL1 => {
