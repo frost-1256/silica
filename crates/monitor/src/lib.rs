@@ -44,6 +44,48 @@ static ASID_DYLD_SHARED: [AtomicU8; 4096] = [const { AtomicU8::new(0) }; 4096];
 static GUEST_RAM_BASE: AtomicU64 = AtomicU64::new(0x2_0000_0000);
 static GUEST_RAM_END: AtomicU64 = AtomicU64::new(0x2_8000_0000);
 
+/// Selected guest CPU identity profile (configured from UEFI Setup Utility).
+/// 0 = Apple M1, 1 = Apple M4, 2 = Cortex-A76, 3 = Neoverse N2, 4 = Snapdragon X
+static GUEST_CPU_PROFILE: AtomicU8 = AtomicU8::new(0);
+
+/// Configure the guest CPU / platform identity exposed via MIDR_EL1 & Linux DeviceTree.
+pub fn set_guest_cpu_profile(profile: u8) {
+    GUEST_CPU_PROFILE.store(profile, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn guest_cpu_midr() -> u64 {
+    match GUEST_CPU_PROFILE.load(Ordering::Relaxed) {
+        1 => 0x610F_0480, // Apple M4
+        2 => 0x413F_D0B1, // ARM Cortex-A76
+        3 => 0x410F_D490, // ARM Neoverse N2
+        4 => 0x510F_0010, // Qualcomm Oryon (Snapdragon X)
+        _ => 0x610F_0220, // Apple M1 Firestorm (default)
+    }
+}
+
+#[inline]
+pub fn guest_model_name() -> &'static str {
+    match GUEST_CPU_PROFILE.load(Ordering::Relaxed) {
+        1 => "Silica VirtualMac (Apple M4)",
+        2 => "Silica ARM64 Workstation (Cortex-A76)",
+        3 => "Silica ARM64 Server (Neoverse N2)",
+        4 => "Silica WoA PC (Snapdragon X)",
+        _ => "Silica VirtualMac (Apple M1)",
+    }
+}
+
+#[inline]
+pub fn guest_cpu_compatible() -> &'static str {
+    match GUEST_CPU_PROFILE.load(Ordering::Relaxed) {
+        1 => "apple,m4",
+        2 => "arm,cortex-a76",
+        3 => "arm,neoverse-n2",
+        4 => "qcom,oryon",
+        _ => "apple,firestorm",
+    }
+}
+
 pub fn set_guest_ram(base: u64, size: u64) {
     GUEST_RAM_BASE.store(base, Ordering::Release);
     GUEST_RAM_END.store(base.saturating_add(size), Ordering::Release);
@@ -505,6 +547,7 @@ pub fn boot_macho_kernel(
     };
 
     let mut cpu = CpuState::new();
+    cpu.midr_el1 = guest_cpu_midr();
     cpu.pc = entry_phys;
     cpu.sp = stack_top;
     cpu.sp_el1 = stack_top;
@@ -639,6 +682,8 @@ pub fn boot_arm64_linux(
         initrd_start,
         initrd_end,
         bootargs: cmdline,
+        model: guest_model_name(),
+        cpu_compatible: guest_cpu_compatible(),
         fb_base: boot_args.video.v_base_addr,
         fb_width: boot_args.video.v_width as u32,
         fb_height: boot_args.video.v_height as u32,
@@ -676,6 +721,7 @@ pub fn boot_arm64_linux(
         s.as_mut_ptr().add(s.len()) as u64
     };
     let mut cpu = CpuState::new();
+    cpu.midr_el1 = guest_cpu_midr();
     cpu.pc = kernel_entry_pa;
     cpu.sp = stack_top;
     cpu.sp_el1 = stack_top;
@@ -841,6 +887,7 @@ pub fn boot_arm64_woa(
     );
 
     let mut cpu = CpuState::new();
+    cpu.midr_el1 = guest_cpu_midr();
     cpu.pc = pe_info.entry_point;
     cpu.sp = stack_top;
     cpu.sp_el1 = stack_top;
@@ -2011,6 +2058,7 @@ pub fn run_ap_vcpu(
     let _ = mmu::init_pcid(&host_features);
 
     let mut cpu = CpuState::new();
+    cpu.midr_el1 = guest_cpu_midr();
     cpu.pc = entry_phys;
     cpu.x[0] = context_id;
     cpu.mpidr_el1 = 0x8000_0000 | (mpidr & 0xFF);

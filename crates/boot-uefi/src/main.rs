@@ -1008,8 +1008,9 @@ extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *mut EfiSyste
                 core::arch::asm!("hlt", options(nomem, nostack));
             }
         }
-        // Apply global runtime settings (HUD visibility & SMP core limit)
+        // Apply global runtime settings (HUD visibility, CPU identity & SMP core limit)
         monitor::fb::set_hud_enabled(settings.show_hud);
+        monitor::set_guest_cpu_profile(settings.cpu_profile);
         discover_madt_apic_ids(system_table, &mut com, settings.smp_cores);
         let gpu_fast_test = action == BootAction::GpuFastTest;
         let boot_linux = action == BootAction::Linux;

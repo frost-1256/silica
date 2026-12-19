@@ -130,6 +130,7 @@ pub struct BootSettings {
     pub boot_timeout_sec: u8,   // 0 = Off (stay in menu), 3, 5, 10
     pub linux_ram_mb: usize,    // 512, 1024, 2048, 3072, 4096
     pub smp_cores: u8,          // 0 = Auto (All), 1, 2, 4
+    pub cpu_profile: u8,        // 0=Apple M1, 1=Apple M4, 2=Cortex-A76, 3=Neoverse N2, 4=Snapdragon X
     pub show_hud: bool,         // true = show [Silica] HUD bar
     pub xe2_hw: bool,           // true = Intel Xe2 HW accel (macOS), false = SW only
     pub linux_fb_console: bool, // true = tty0 + ttyAMA0, false = ttyAMA0 only
@@ -145,6 +146,7 @@ impl BootSettings {
             boot_timeout_sec: 3,
             linux_ram_mb: 1024,
             smp_cores: 0,
+            cpu_profile: 0,
             show_hud: true,
             xe2_hw: true,
             linux_fb_console: true,
@@ -184,6 +186,14 @@ impl BootSettings {
         push(match self.smp_cores {
             1 => "1\n",
             2 => "2\n",
+            4 => "4\n",
+            _ => "0\n",
+        });
+        push("cpu_id=");
+        push(match self.cpu_profile {
+            1 => "1\n",
+            2 => "2\n",
+            3 => "3\n",
             4 => "4\n",
             _ => "0\n",
         });
@@ -251,6 +261,15 @@ impl BootSettings {
                     s.smp_cores = match v {
                         "1" => 1,
                         "2" => 2,
+                        "4" => 4,
+                        _ => 0,
+                    };
+                }
+                "cpu_id" => {
+                    s.cpu_profile = match v {
+                        "1" => 1,
+                        "2" => 2,
+                        "3" => 3,
                         "4" => 4,
                         _ => 0,
                     };
@@ -722,21 +741,21 @@ unsafe fn draw_setup_page(
     draw_chrome(
         c,
         "Silica Setup Utility  |  Firmware & Guest Hardware Parameters",
-        "Arrows: Move   Enter/Space: Change   F10/ESC: Save & Back",
+        "Arrows: Move   Enter/Space: Change   F10: Save & Exit   ESC: Discard",
     );
 
     let total_w = (c.w.saturating_sub(80)).min(960);
     let cx = (c.w - total_w) / 2;
     let col_gap = 18;
     let col_w = (total_w - col_gap) / 2;
-    let start_y = 128;
+    let start_y = 122;
 
-    c.draw_text(cx, start_y - 30, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
-    let badge_text = if dirty { "Modified (F10/ESC to Save)" } else { status_note };
+    c.draw_text(cx, start_y - 28, "SYSTEM CONFIGURATION", COL_ACCENT, 2);
+    let badge_text = if dirty { "Unsaved (F10 Save / ESC Discard)" } else { status_note };
     let badge_col = if dirty { COL_BADGE_WARN } else { COL_BADGE_ON };
     let bw = badge_text.len() * 8 + 24;
     if bw < total_w {
-        c.draw_pill(cx + total_w - bw, start_y - 34, badge_text, COL_BADGE_BG, badge_col, 1);
+        c.draw_pill(cx + total_w - bw, start_y - 32, badge_text, COL_BADGE_BG, badge_col, 1);
     }
 
     let timeout_str = match settings.boot_timeout_sec {
@@ -758,93 +777,112 @@ unsafe fn draw_setup_page(
         4 => "4 Cores",
         _ => "Auto (All)",
     };
+    let cpu_id_str = match settings.cpu_profile {
+        1 => "Apple M4",
+        2 => "Cortex-A76",
+        3 => "Neoverse N2",
+        4 => "Snapdragon X",
+        _ => "Apple M1",
+    };
     let log_str = match settings.linux_loglevel {
         1 => "Quiet",
         2 => "Debug",
         _ => "Normal",
     };
 
-    // 12 items arranged in 2 columns x 6 rows (0..6 left, 6..12 right)
-    let items: [(&str, &str, bool, &str); 12] = [
+    // 14 items arranged in 2 columns x 7 rows (0..7 left, 7..14 right)
+    let items: [(&str, &str, bool, &str); 14] = [
         (
-            "Default Boot OS",
+            "Boot OS",
             settings.default_os.label(),
             true,
-            "Operating system booted automatically when the countdown timer expires.",
+            "Default OS launched automatically when the boot delay expires.",
         ),
         (
-            "Auto-Boot Timer",
+            "Boot Delay",
             timeout_str,
             settings.boot_timeout_sec > 0,
-            "Countdown before launching Default Boot OS (Off stays in Firmware Menu).",
+            "Auto-boot countdown timer (Off stays in Firmware Menu indefinitely).",
         ),
         (
-            "Guest RAM Size",
+            "Memory",
             ram_str,
             true,
             "Contiguous physical RAM allocated for ARM64 Linux / Windows on ARM.",
         ),
         (
-            "CPU / SMP Cores",
+            "CPU Cores",
             smp_str,
             settings.smp_cores == 0 || settings.smp_cores >= 2,
             "Maximum host CPU cores exposed via ACPI MADT / DT to guest OS.",
         ),
         (
-            "Status HUD Bar",
-            if settings.show_hud { "Visible" } else { "Hidden" },
-            settings.show_hud,
-            "Toggle the top [Silica] telemetry overlay bar during guest execution.",
+            "CPU Identity",
+            cpu_id_str,
+            true,
+            "Guest CPU & Host model reported via MIDR_EL1 & Linux DeviceTree (fastfetch).",
         ),
         (
-            "Intel Xe2 GPU",
+            "Overlay HUD",
+            if settings.show_hud { "Visible" } else { "Hidden" },
+            settings.show_hud,
+            "Show or hide the top [Silica] telemetry bar during guest execution.",
+        ),
+        (
+            "Xe2 GPU Accel",
             if settings.xe2_hw { "Auto HW" } else { "SW Only" },
             settings.xe2_hw,
             "Enable bare-metal Intel Arc 130V Xe2 GuC/BCS/RCS acceleration for macOS.",
         ),
         (
-            "Linux Console",
+            "Linux Output",
             if settings.linux_fb_console { "GOP+Ser" } else { "Serial" },
             settings.linux_fb_console,
-            "Output Linux kernel & tty0 shell to GOP framebuffer + COM1 or COM1 only.",
+            "Route Linux kernel & tty0 shell to GOP framebuffer + COM1 or COM1 only.",
         ),
         (
             "Linux KPTI",
             if settings.linux_kpti_off { "OFF (Fast)" } else { "ON" },
             settings.linux_kpti_off,
-            "Disable ARM64 KPTI page-table isolation for significantly faster syscalls.",
+            "Disable ARM64 KPTI page-table isolation for faster system calls.",
         ),
         (
-            "Linux Init",
+            "Linux Shell",
             if settings.linux_direct_sh { "/bin/sh" } else { "/init" },
             !settings.linux_direct_sh,
-            "Boot full Alpine /init (VirtIO modules + bash) or drop straight to /bin/sh.",
+            "Boot full Alpine /init (VirtIO + bash) or drop straight to /bin/sh.",
         ),
         (
-            "Linux Log Level",
+            "Linux Logs",
             log_str,
             settings.linux_loglevel != 2,
             "Control Linux kernel boot verbosity (Normal, Quiet, or Debug).",
         ),
         (
-            "Reset Defaults",
+            "Load Defaults",
             "RESET",
             false,
-            "Restore all Silica UEFI Setup parameters back to factory defaults.",
+            "Restore all Silica UEFI Setup options back to factory defaults.",
+        ),
+        (
+            "Discard & Exit",
+            "ESC",
+            false,
+            "Discard unsaved changes and return to the Firmware Menu without saving.",
         ),
         (
             "Save & Exit",
-            "SAVE",
+            "F10",
             true,
-            "Persist settings to ESP \\EFI\\Silica\\setup.cfg + UEFI NVRAM and return.",
+            "Save settings to ESP \\EFI\\Silica\\setup.cfg + UEFI NVRAM and return.",
         ),
     ];
 
-    let row_h = 54;
-    let gap = 10;
+    let row_h = 46;
+    let gap = 8;
     for (idx, (label, val, highlight, _)) in items.iter().enumerate() {
-        let col = idx / 6;
-        let row = idx % 6;
+        let col = idx / 7;
+        let row = idx % 7;
         let x = cx + col * (col_w + col_gap);
         let y = start_y + row * (row_h + gap);
         let is_sel = idx == selected;
@@ -852,23 +890,23 @@ unsafe fn draw_setup_page(
         let border = if is_sel { COL_ACCENT } else { COL_CARD_BORDER };
         c.draw_round_card(x, y, col_w, row_h, bg, border, if is_sel { 2 } else { 1 });
         if is_sel {
-            c.fill_rect(x + 2, y + 8, 5, row_h - 16, COL_ACCENT);
+            c.fill_rect(x + 2, y + 7, 5, row_h - 14, COL_ACCENT);
         }
-        c.draw_text(x + 18, y + 19, label, COL_TEXT, 2);
+        c.draw_text(x + 18, y + 15, label, COL_TEXT, 2);
 
         let vcol = if *highlight { COL_BADGE_ON } else { COL_BADGE_WARN };
         let pw = val.len() * 8 + 24;
         if pw + 16 < col_w {
-            c.draw_pill(x + col_w - pw - 14, y + 16, val, COL_BADGE_BG, vcol, 1);
+            c.draw_pill(x + col_w - pw - 14, y + 12, val, COL_BADGE_BG, vcol, 1);
         }
     }
 
     // Bottom help strip describing the selected option
-    let help_y = start_y + 6 * (row_h + gap) + 8;
-    if help_y + 38 < c.h - 46 {
-        c.draw_round_card(cx, help_y, total_w, 36, COL_CARD, COL_CARD_BORDER, 1);
+    let help_y = start_y + 7 * (row_h + gap) + 6;
+    if help_y + 34 < c.h - 46 {
+        c.draw_round_card(cx, help_y, total_w, 34, COL_CARD, COL_CARD_BORDER, 1);
         let desc = items[selected.min(items.len() - 1)].3;
-        c.draw_text(cx + 16, help_y + 14, desc, COL_MUTED, 1);
+        c.draw_text(cx + 16, help_y + 13, desc, COL_MUTED, 1);
     }
 }
 
@@ -886,6 +924,7 @@ pub unsafe fn run_boot_menu(
     mut on_save: impl FnMut(&BootSettings) -> SaveStatus,
 ) -> (BootAction, BootSettings) {
     let mut settings = initial_settings;
+    let mut setup_snapshot = settings;
     let mut setup_status: &'static str = loaded_from;
     let mut setup_dirty = false;
     if con_in.is_null() {
@@ -951,6 +990,8 @@ pub unsafe fn run_boot_menu(
                             1 => {
                                 page = MenuPage::Setup;
                                 setup_sel = 0;
+                                setup_snapshot = settings;
+                                setup_dirty = false;
                                 if let Some(ref c) = canvas {
                                     draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                                 }
@@ -1007,8 +1048,17 @@ pub unsafe fn run_boot_menu(
                     }
                 }
                 MenuPage::Setup => {
-                    // ESC (0x17) or F10 (0x14): Save & Return to Main Menu
-                    if sc == 0x17 || sc == 0x14 {
+                    // ESC (0x17): Discard changes & return without saving
+                    if sc == 0x17 {
+                        settings = setup_snapshot;
+                        setup_dirty = false;
+                        max_ticks = (settings.boot_timeout_sec as u32) * 20;
+                        page = MenuPage::Main;
+                        if let Some(ref c) = canvas {
+                            draw_main_page(c, main_sel, None, max_ticks, &settings);
+                        }
+                    // F10 (0x14): Save & Return to Main Menu
+                    } else if sc == 0x14 {
                         if setup_dirty {
                             let st = on_save(&settings);
                             setup_status = st.label();
@@ -1020,17 +1070,17 @@ pub unsafe fn run_boot_menu(
                             draw_main_page(c, main_sel, None, max_ticks, &settings);
                         }
                     } else if sc == 0x01 {
-                        setup_sel = (setup_sel + 11) % 12;
+                        setup_sel = (setup_sel + 13) % 14;
                         if let Some(ref c) = canvas {
                             draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                     } else if sc == 0x02 {
-                        setup_sel = (setup_sel + 1) % 12;
+                        setup_sel = (setup_sel + 1) % 14;
                         if let Some(ref c) = canvas {
                             draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
                     } else if sc == 0x03 || sc == 0x04 {
-                        setup_sel = (setup_sel + 6) % 12;
+                        setup_sel = (setup_sel + 7) % 14;
                         if let Some(ref c) = canvas {
                             draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty);
                         }
@@ -1069,34 +1119,50 @@ pub unsafe fn run_boot_menu(
                                 setup_dirty = true;
                             }
                             4 => {
-                                settings.show_hud = !settings.show_hud;
+                                settings.cpu_profile = (settings.cpu_profile + 1) % 5;
                                 setup_dirty = true;
                             }
                             5 => {
-                                settings.xe2_hw = !settings.xe2_hw;
+                                settings.show_hud = !settings.show_hud;
                                 setup_dirty = true;
                             }
                             6 => {
-                                settings.linux_fb_console = !settings.linux_fb_console;
+                                settings.xe2_hw = !settings.xe2_hw;
                                 setup_dirty = true;
                             }
                             7 => {
-                                settings.linux_kpti_off = !settings.linux_kpti_off;
+                                settings.linux_fb_console = !settings.linux_fb_console;
                                 setup_dirty = true;
                             }
                             8 => {
-                                settings.linux_direct_sh = !settings.linux_direct_sh;
+                                settings.linux_kpti_off = !settings.linux_kpti_off;
                                 setup_dirty = true;
                             }
                             9 => {
-                                settings.linux_loglevel = (settings.linux_loglevel + 1) % 3;
+                                settings.linux_direct_sh = !settings.linux_direct_sh;
                                 setup_dirty = true;
                             }
                             10 => {
+                                settings.linux_loglevel = (settings.linux_loglevel + 1) % 3;
+                                setup_dirty = true;
+                            }
+                            11 => {
                                 settings = BootSettings::default_settings();
                                 setup_dirty = true;
                             }
+                            12 => {
+                                // Discard & Exit (no save)
+                                settings = setup_snapshot;
+                                setup_dirty = false;
+                                max_ticks = (settings.boot_timeout_sec as u32) * 20;
+                                page = MenuPage::Main;
+                                if let Some(ref c) = canvas {
+                                    draw_main_page(c, main_sel, None, max_ticks, &settings);
+                                }
+                                continue;
+                            }
                             _ => {
+                                // Save & Exit
                                 if setup_dirty {
                                     let st = on_save(&settings);
                                     setup_status = st.label();
