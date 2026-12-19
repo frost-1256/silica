@@ -720,11 +720,12 @@ pub fn mmio_write(full_phys: u64, size: u8, val: u64) {
                                             let h_field = core::ptr::read_volatile((desc_phys + 0x18) as *const u32);
                                             w = (((w_field >> 8) & 0x00FF_FFFF) as usize).min(4096);
                                             h = (((h_field >> 8) & 0x00FF_FFFF) as usize).min(4096);
+                                            let bpp = crate::metal_sw::bpp_for_fourcc(pixfmt).max(4);
                                             let raw_bpr = core::ptr::read_volatile((desc_phys + 0x1c) as *const u32) as usize;
-                                            stride = if (raw_bpr & 3) == 0 && raw_bpr >= w * 4 && raw_bpr <= 32768 {
+                                            stride = if (raw_bpr & 3) == 0 && raw_bpr >= w * bpp && raw_bpr <= 65536 {
                                                 raw_bpr
                                             } else {
-                                                w * 4
+                                                w * bpp
                                             };
                                         }
                                     }

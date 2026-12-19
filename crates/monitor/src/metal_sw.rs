@@ -111,7 +111,11 @@ enum Backing {
     /// Linear/paged GPU VA backing (`type = 2` Texture).
     GpuVa { gva: u64 },
     /// `IOSurface` 16 KiB page table (`type = 11` MapperRefTexture).
-    IoSurface { pt_phys: u64 },
+    IoSurface {
+        pt_phys: u64,
+        pt_is_2level: bool,
+        base_offset: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +188,7 @@ impl TexInfo {
 }
 
 #[inline]
-fn bpp_for_fourcc(pixfmt: u32) -> usize {
+pub(crate) fn bpp_for_fourcc(pixfmt: u32) -> usize {
     match pixfmt {
         0 => 0,
         0x4138_2020 | 0x5238_2020 => 1,
@@ -520,6 +524,8 @@ struct SwState {
     seen_unknown_ops: [u64; 4],
     seen_psos: [u32; 32],
     seen_pso_count: usize,
+    shadow_psos: [u32; 8],
+    shadow_pso_count: usize,
     tex_cache_id: [u32; 64],
     tex_cache_gva: [u64; 64],
     tex_cache_w: [u32; 64],
@@ -541,12 +547,30 @@ static mut SW: SwState = SwState {
     seen_unknown_ops: [0; 4],
     seen_psos: [0; 32],
     seen_pso_count: 0,
+    shadow_psos: [0; 8],
+    shadow_pso_count: 0,
     tex_cache_id: [0; 64],
     tex_cache_gva: [0; 64],
     tex_cache_w: [0; 64],
     tex_cache_h: [0; 64],
     tex_cache_bpr: [0; 64],
 };
+
+#[inline]
+fn has_shadow_pso(psos: &[u32], pso_id: u32) -> bool {
+    psos.contains(&pso_id)
+}
+
+#[inline]
+fn record_shadow_pso(psos: &mut [u32; 8], count: &mut usize, pso_id: u32) {
+    if has_shadow_pso(&psos[..*count], pso_id) {
+        return;
+    }
+    if *count < psos.len() {
+        psos[*count] = pso_id;
+        *count += 1;
+    }
+}
 
 #[inline]
 fn record_new_pso(sw: &mut SwState, pso_id: u32) -> bool {
@@ -632,11 +656,13 @@ unsafe fn resolve_iosurface(desc_pt: u64, mapping_id: u64) -> Option<TexInfo> {
     }
     let dp = pg + pg_off;
     let pt_pte = unsafe { core::ptr::read_volatile(dp as *const u32) };
+    let pt_is_2level = (pt_pte & 3) == 3;
     let surf_pt = ((pt_pte >> 2) as u64) << 14;
     if !valid_guest_range(surf_pt, 16384) {
         return None;
     }
     let pixfmt = unsafe { core::ptr::read_volatile((dp + 0x04) as *const u32) };
+    let base_offset = unsafe { core::ptr::read_volatile((dp + 0x08) as *const u32) } as usize;
     let w = (((unsafe { core::ptr::read_volatile((dp + 0x14) as *const u32) }) >> 8) & 0x00FF_FFFF) as usize;
     let h = (((unsafe { core::ptr::read_volatile((dp + 0x18) as *const u32) }) >> 8) & 0x00FF_FFFF) as usize;
     let bpp = bpp_for_fourcc(pixfmt);
@@ -652,7 +678,11 @@ unsafe fn resolve_iosurface(desc_pt: u64, mapping_id: u64) -> Option<TexInfo> {
         return None;
     }
     Some(TexInfo {
-        backing: Backing::IoSurface { pt_phys: surf_pt },
+        backing: Backing::IoSurface {
+            pt_phys: surf_pt,
+            pt_is_2level,
+            base_offset,
+        },
         width: w,
         height: h,
         bpr,
@@ -869,6 +899,41 @@ struct PageCache {
     last_pg_phys: u64,
 }
 
+/// Resolve a 16 KiB IOSurface page index via 1-level or 2-level page table.
+#[inline]
+unsafe fn resolve_iosurf_page_phys(pt_phys: u64, pt_is_2level: bool, pg_idx: usize) -> Option<u64> {
+    if !valid_guest_range(pt_phys, 16384) {
+        return None;
+    }
+    let pte = if pt_is_2level {
+        let l1_idx = pg_idx >> 12;
+        let l2_idx = pg_idx & 0xFFF;
+        if l1_idx >= 4096 {
+            return None;
+        }
+        let l1_pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(l1_idx)) };
+        let l2_pt = ((l1_pte >> 2) as u64) << 14;
+        if l1_pte == 0 || !valid_guest_range(l2_pt, 16384) {
+            return None;
+        }
+        unsafe { core::ptr::read_volatile((l2_pt as *const u32).add(l2_idx)) }
+    } else {
+        if pg_idx >= 4096 {
+            return None;
+        }
+        unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) }
+    };
+    if pte == 0 {
+        return None;
+    }
+    let pg = ((pte >> 2) as u64) << 14;
+    if valid_guest_range(pg, 16384) {
+        Some(pg)
+    } else {
+        None
+    }
+}
+
 impl PageCache {
     #[inline]
     const fn new() -> Self {
@@ -882,7 +947,8 @@ impl PageCache {
     unsafe fn resolve_addr(&mut self, root: u64, depth: u32, tex: &TexInfo, byte_off: usize) -> Option<u64> {
         let (adj_off, base_gva) = match tex.backing {
             Backing::GpuVa { gva } => (((gva & 0x3fff) as usize) + byte_off, gva & !0x3fff),
-            _ => (byte_off, 0),
+            Backing::IoSurface { base_offset, .. } => (base_offset.saturating_add(byte_off), 0),
+            Backing::None => (byte_off, 0),
         };
         let pg_idx = adj_off >> 14;
         let pg_off = adj_off & 0x3fff;
@@ -898,14 +964,8 @@ impl PageCache {
             Backing::GpuVa { .. } => unsafe {
                 translate_gpu_va(root, depth, base_gva.wrapping_add((pg_idx as u64) << 14)).unwrap_or(0) & !0x3fff
             },
-            Backing::IoSurface { pt_phys } => {
-                if pg_idx >= 4096 {
-                    0
-                } else {
-                    let pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) };
-                    let pg = ((pte >> 2) as u64) << 14;
-                    if valid_guest_phys(pg) { pg } else { 0 }
-                }
+            Backing::IoSurface { pt_phys, pt_is_2level, .. } => {
+                unsafe { resolve_iosurf_page_phys(pt_phys, pt_is_2level, pg_idx).unwrap_or(0) }
             }
         };
         self.last_pg_idx = pg_idx;
@@ -1058,6 +1118,12 @@ unsafe fn read_texel(spa: u64, tex: &TexInfo) -> (u8, u8, u8, u8) {
 }
 
 #[inline]
+fn mul_div_255(x: u32, inv: u32) -> u32 {
+    let t = x * inv + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline]
 unsafe fn write_pixel_cached(
     root: u64,
     depth: u32,
@@ -1078,11 +1144,12 @@ unsafe fn write_pixel_cached(
     let Some(dst_pa) = (unsafe { cache.resolve_addr(root, depth, tex, y * tex.bpr + x * bpp) }) else {
         return;
     };
+
     if bpp == 1 {
         let src_ch = if tex.pixfmt == 0x5238_2020 { sr } else { sa };
         let out = if blend && sa < 255 {
             let da = unsafe { *(dst_pa as *const u8) } as u32;
-            ((src_ch as u32) + ((da * (255 - sa) as u32) >> 8)).min(255) as u8
+            ((src_ch as u32) + mul_div_255(da, (255 - sa) as u32)).min(255) as u8
         } else {
             src_ch
         };
@@ -1090,9 +1157,20 @@ unsafe fn write_pixel_cached(
         return;
     }
     if bpp == 2 {
+        let (fr, fa) = if blend && sa < 255 {
+            let dr = unsafe { *(dst_pa as *const u8) } as u32;
+            let da = unsafe { *((dst_pa + 1) as *const u8) } as u32;
+            let inv = (255 - sa) as u32;
+            (
+                ((sr as u32) + mul_div_255(dr, inv)).min(255) as u8,
+                ((sa as u32) + mul_div_255(da, inv)).min(255) as u8,
+            )
+        } else {
+            (sr, sa)
+        };
         unsafe {
-            *(dst_pa as *mut u8) = sr;
-            *((dst_pa + 1) as *mut u8) = sa;
+            *(dst_pa as *mut u8) = fr;
+            *((dst_pa + 1) as *mut u8) = fa;
         }
         return;
     }
@@ -1100,10 +1178,10 @@ unsafe fn write_pixel_cached(
         let (db, dg, dr, da) = unsafe { read_texel(dst_pa, tex) };
         let inv = (255 - sa) as u32;
         (
-            ((sb as u32) + ((db as u32 * inv) >> 8)).min(255) as u8,
-            ((sg as u32) + ((dg as u32 * inv) >> 8)).min(255) as u8,
-            ((sr as u32) + ((dr as u32 * inv) >> 8)).min(255) as u8,
-            ((sa as u32) + ((da as u32 * inv) >> 8)).min(255) as u8,
+            ((sb as u32) + mul_div_255(db as u32, inv)).min(255) as u8,
+            ((sg as u32) + mul_div_255(dg as u32, inv)).min(255) as u8,
+            ((sr as u32) + mul_div_255(dr as u32, inv)).min(255) as u8,
+            ((sa as u32) + mul_div_255(da as u32, inv)).min(255) as u8,
         )
     } else {
         (sb, sg, sr, sa)
@@ -1145,26 +1223,26 @@ unsafe fn tex_clear(root: u64, depth: u32, tex: &TexInfo, b: u8, g: u8, r: u8, a
     let total_bytes = tex.height.saturating_mul(tex.bpr);
     let pages = (total_bytes + 16383) >> 14;
     match tex.backing {
-        Backing::IoSurface { pt_phys } => {
-            if bpp == 4 || bpp == 1 || zero_clear {
+        Backing::IoSurface { pt_phys, pt_is_2level, base_offset } => {
+            if base_offset == 0 && (bpp == 4 || bpp == 1 || zero_clear) {
                 for pg_idx in 0..pages.min(4096) {
                     let page_bytes = total_bytes.saturating_sub(pg_idx * 16384).min(16384);
                     if page_bytes == 0 {
                         break;
                     }
-                    let pte = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(pg_idx)) };
-                    let pg = ((pte >> 2) as u64) << 14;
-                    if valid_guest_range(pg, page_bytes as u64) {
-                        if zero_clear {
-                            unsafe { core::ptr::write_bytes(pg as *mut u8, 0, page_bytes) };
-                        } else if bpp == 4 {
-                            let dst = pg as *mut u32;
-                            for i in 0..(page_bytes / 4) {
-                                unsafe { *dst.add(i) = packed };
+                    if let Some(pg) = unsafe { resolve_iosurf_page_phys(pt_phys, pt_is_2level, pg_idx) } {
+                        if valid_guest_range(pg, page_bytes as u64) {
+                            if zero_clear {
+                                unsafe { core::ptr::write_bytes(pg as *mut u8, 0, page_bytes) };
+                            } else if bpp == 4 {
+                                let dst = pg as *mut u32;
+                                for i in 0..(page_bytes / 4) {
+                                    unsafe { *dst.add(i) = packed };
+                                }
+                            } else if bpp == 1 {
+                                let fill_b = if tex.pixfmt == 0x5238_2020 { r } else { a };
+                                unsafe { core::ptr::write_bytes(pg as *mut u8, fill_b, page_bytes) };
                             }
-                        } else if bpp == 1 {
-                            let fill_b = if tex.pixfmt == 0x5238_2020 { r } else { a };
-                            unsafe { core::ptr::write_bytes(pg as *mut u8, fill_b, page_bytes) };
                         }
                     }
                 }
@@ -1218,10 +1296,8 @@ unsafe fn blt_page(root: u64, depth: u32, tex: &TexInfo, i: usize) -> Option<u64
     match tex.backing {
         Backing::GpuVa { gva } if gva & 0x3fff == 0 =>
             unsafe { translate_gpu_va(root, depth, gva.checked_add((i as u64) << 14)?) },
-        Backing::IoSurface { pt_phys } if i < 4096 && pt_phys & 3 == 0
-            && valid_guest_range(pt_phys, 16384) => {
-            let entry = unsafe { core::ptr::read_volatile((pt_phys as *const u32).add(i)) };
-            Some(((entry >> 2) as u64) << 14)
+        Backing::IoSurface { pt_phys, pt_is_2level, base_offset: 0 } => {
+            unsafe { resolve_iosurf_page_phys(pt_phys, pt_is_2level, i) }
         }
         _ => None,
     }
@@ -1443,6 +1519,64 @@ fn f32_to_u8(v: f32) -> u8 {
 /// form a complementary axis-aligned rectangle `[min_x..max_x, min_y..max_y]` sharing a diagonal.
 /// Rejects duplicate copies of the same right triangle (which have equal cross-product sum
 /// `2 * rect_area`, but cover only 3 corners and shift the 6-vertex centroid to `(1/3, 1/3)`).
+/// Verify a complementary quad has axis-aligned UVs and return `(u_min_x, v_min_y, u_max_x, v_max_y)`
+/// from the actual corner vertices (preserving flipped UVs; returning `None` for rotated/skewed UVs
+/// so callers fall back to exact barycentric triangle rasterization).
+#[inline]
+fn axis_aligned_quad_uv(
+    xs: &[f32; 6],
+    ys: &[f32; 6],
+    us: &[f32; 6],
+    vs: &[f32; 6],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let tol_x = w * 0.03 + 0.5;
+    let tol_y = h * 0.03 + 0.5;
+    let mut u_l: Option<f32> = None;
+    let mut u_r: Option<f32> = None;
+    let mut v_t: Option<f32> = None;
+    let mut v_b: Option<f32> = None;
+    let uv_tol = 1e-2f32;
+    for i in 0..6 {
+        let near_l = (xs[i] - min_x).abs() <= tol_x;
+        let near_r = (xs[i] - max_x).abs() <= tol_x;
+        let near_t = (ys[i] - min_y).abs() <= tol_y;
+        let near_b = (ys[i] - max_y).abs() <= tol_y;
+        if near_l {
+            if let Some(prev) = u_l {
+                if (prev - us[i]).abs() > uv_tol { return None; }
+            } else {
+                u_l = Some(us[i]);
+            }
+        } else if near_r {
+            if let Some(prev) = u_r {
+                if (prev - us[i]).abs() > uv_tol { return None; }
+            } else {
+                u_r = Some(us[i]);
+            }
+        }
+        if near_t {
+            if let Some(prev) = v_t {
+                if (prev - vs[i]).abs() > uv_tol { return None; }
+            } else {
+                v_t = Some(vs[i]);
+            }
+        } else if near_b {
+            if let Some(prev) = v_b {
+                if (prev - vs[i]).abs() > uv_tol { return None; }
+            } else {
+                v_b = Some(vs[i]);
+            }
+        }
+    }
+    Some((u_l?, v_t?, u_r?, v_b?))
+}
+
 #[inline]
 fn is_complementary_quad(
     xs: &[f32; 6],
@@ -1649,7 +1783,10 @@ unsafe fn emit_clipped_textured_quad(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let normalized = max_u <= 1.05 && max_v <= 1.05 && min_u >= -0.05 && min_v >= -0.05;
+    let normalized = min_u.max(max_u) <= 1.05
+        && min_v.max(max_v) <= 1.05
+        && min_u.min(max_u) >= -0.05
+        && min_v.min(max_v) >= -0.05;
     let (su0, sv0, su1, sv1) = if normalized {
         (
             min_u * src_tex.width as f32,
@@ -2134,10 +2271,10 @@ unsafe fn exec_draw(
             if src_tex.is_a8() && src_tex.width == 27 && src_tex.height == 27 && frag_tex[4] != 0 {
                 return;
             }
-            let alpha_blend = src_tex.is_a8()
-                || src_tex.is_rg8()
-                || target.width != src_tex.width
-                || target.height != src_tex.height;
+            // Always allow premultiplied blending for non-opaque pixels (write_pixel_cached
+            // already skips RMW for sa==255 and early-returns for sa==0), so full-screen
+            // same-size transparent overlays never paint black over the desktop.
+            let alpha_blend = true;
             let is_screen_shadow_a8 =
                 is_screen && src_tex.is_a8() && src_tex.width >= 64 && src_tex.height >= 64;
             let vb1_tint_for = |verts: &[u32]| -> [f32; 4] {
@@ -2180,30 +2317,27 @@ unsafe fn exec_draw(
                     let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                     let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
                     if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
-                        let (min_u, max_u, min_v, max_v) = if uv_off.is_some() {
+                        let quad_uv = if uv_off.is_some() {
                             let us = [u0, u1, u2, au0, au1, au2];
                             let vs = [v0, v1, v2, av0, av1, av2];
-                            (
-                                us.iter().copied().fold(f32::MAX, f32::min),
-                                us.iter().copied().fold(f32::MIN, f32::max),
-                                vs.iter().copied().fold(f32::MAX, f32::min),
-                                vs.iter().copied().fold(f32::MIN, f32::max),
-                            )
+                            axis_aligned_quad_uv(&xs, &ys, &us, &vs, min_x, max_x, min_y, max_y)
                         } else {
-                            (0.0, 1.0, 0.0, 1.0)
+                            Some((0.0, 0.0, 1.0, 1.0))
                         };
-                        let tint = vb1_tint_for(&[i0, i1, i2, j0, j1, j2]);
-                        unsafe {
-                            emit_clipped_textured_quad(
-                                root, depth, target, &src_tex,
-                                sc_x0, sc_y0, sc_x1, sc_y1,
-                                min_x, min_y, max_x, max_y,
-                                min_u, min_v, max_u, max_v,
-                                tint, alpha_blend || tint[3] < 1.,
-                            );
+                        if let Some((u_min_x, v_min_y, u_max_x, v_max_y)) = quad_uv {
+                            let tint = vb1_tint_for(&[i0, i1, i2, j0, j1, j2]);
+                            unsafe {
+                                emit_clipped_textured_quad(
+                                    root, depth, target, &src_tex,
+                                    sc_x0, sc_y0, sc_x1, sc_y1,
+                                    min_x, min_y, max_x, max_y,
+                                    u_min_x, v_min_y, u_max_x, v_max_y,
+                                    tint, alpha_blend || tint[3] < 1.,
+                                );
+                            }
+                            t += 2;
+                            continue;
                         }
-                        t += 2;
-                        continue;
                     }
                 }
                 if uv_off.is_some() {
@@ -2431,11 +2565,7 @@ unsafe fn exec_draw(
         && f5.abs() < 0.01
         && f11.abs() < 0.01;
     let stride: u64 = if is_stride24 { 24 } else { 16 };
-    let alpha_blend = src_tex.is_a8()
-        || src_tex.is_rg8()
-        || is_stride24
-        || target.width != src_tex.width
-        || target.height != src_tex.height;
+    let alpha_blend = true;
 
     let read_v = |idx: u32| -> (f32, f32, f32, f32, f32) {
         let p = vb_base + (idx as u64) * stride;
@@ -2452,11 +2582,34 @@ unsafe fn exec_draw(
         (x, y, u, v, a)
     };
 
-    let a8_screen_tint: Option<[f32; 4]> = if is_screen && src_tex.is_a8() {
-        if src_tex.width >= 64 && src_tex.height >= 64 {
-            // SkyLight 9-slice window drop-shadow mask (e.g. 249x249 A8): always render dark shadow, not white box
-            Some([0.0, 0.0, 0.0, 1.0])
-        } else if frag_buf[0].0 != 0 {
+    // Detect SkyLight 9-slice window drop-shadow pass (e.g. blurred 161x161 / 249x249 BGRA
+    // shadow mask at ftex[0] paired with 27x27 A8 rounded-rect cutout mask at ftex[3]).
+    // Partial-damage redraws (e.g. 5px strip under menu bar) reuse the exact same shadow PSO
+    // with `tri_count < 12` and `ftex[3] == 0`, so cache confirmed shadow PSO IDs in `SW`.
+    let is_square_shadow_tex = is_screen
+        && !src_tex.is_a8()
+        && frag_tex[0] != 0
+        && src_tex.width == src_tex.height
+        && src_tex.width >= 64
+        && src_tex.width <= 512;
+    let is_full_shadow_9slice = is_square_shadow_tex && frag_tex[3] != 0 && tri_count >= 12;
+    let is_skylight_shadow_bgra = if is_full_shadow_9slice {
+        unsafe {
+            let sw = &mut *core::ptr::addr_of_mut!(SW);
+            record_shadow_pso(&mut sw.shadow_psos, &mut sw.shadow_pso_count, pso_id);
+        }
+        true
+    } else if is_square_shadow_tex {
+        unsafe {
+            let sw = &*core::ptr::addr_of!(SW);
+            has_shadow_pso(&sw.shadow_psos[..sw.shadow_pso_count], pso_id)
+        }
+    } else {
+        false
+    };
+
+    let a8_screen_tint: Option<[f32; 4]> = if is_screen && (src_tex.is_a8() || is_skylight_shadow_bgra) {
+        let frag_tint = if frag_buf[0].0 != 0 {
             unsafe { resolve_buffer(root, depth, res_table, frag_buf[0].0) }.and_then(|(bgva, blen)| {
                 let boff = frag_buf[0].1;
                 if blen == 0 || boff.saturating_add(16) <= blen {
@@ -2471,6 +2624,17 @@ unsafe fn exec_draw(
                 }
                 None
             })
+        } else {
+            None
+        };
+        if frag_tint.is_some() {
+            frag_tint
+        } else if is_skylight_shadow_bgra {
+            // Skip opaque-white fallback for BGRA shadow mask; render soft dark shadow instead.
+            Some([0.0, 0.0, 0.0, 0.45])
+        } else if src_tex.width >= 64 && src_tex.height >= 64 {
+            // SkyLight 9-slice window drop-shadow mask fallback when no valid frag_buf tint exists
+            Some([0.0, 0.0, 0.0, 1.0])
         } else {
             None
         }
@@ -2513,21 +2677,21 @@ unsafe fn exec_draw(
                     let area1 = ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs();
                     let area2 = ((ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0)).abs();
                     if is_complementary_quad(&xs, &ys, min_x, max_x, min_y, max_y, area1, area2) {
-                        let min_u = us.iter().copied().fold(f32::MAX, f32::min);
-                        let max_u = us.iter().copied().fold(f32::MIN, f32::max);
-                        let min_v = vs.iter().copied().fold(f32::MAX, f32::min);
-                        let max_v = vs.iter().copied().fold(f32::MIN, f32::max);
-                        unsafe {
-                            emit_clipped_textured_quad(
-                                root, depth, target, &src_tex,
-                                sc_x0, sc_y0, sc_x1, sc_y1,
-                                min_x, min_y, max_x, max_y,
-                                min_u, min_v, max_u, max_v,
-                                tint, alpha_blend,
-                            );
+                        if let Some((u_min_x, v_min_y, u_max_x, v_max_y)) =
+                            axis_aligned_quad_uv(&xs, &ys, &us, &vs, min_x, max_x, min_y, max_y)
+                        {
+                            unsafe {
+                                emit_clipped_textured_quad(
+                                    root, depth, target, &src_tex,
+                                    sc_x0, sc_y0, sc_x1, sc_y1,
+                                    min_x, min_y, max_x, max_y,
+                                    u_min_x, v_min_y, u_max_x, v_max_y,
+                                    tint, alpha_blend,
+                                );
+                            }
+                            t += 2;
+                            continue;
                         }
-                        t += 2;
-                        continue;
                     }
                 }
             }
@@ -3088,5 +3252,40 @@ mod compositor_tests {
         assert_eq!(xr10_to_u8(894), 255);
         assert_eq!(xr10_to_u8(0), 0);
         assert_eq!(xr10_to_u8(1023), 255);
+    }
+
+    #[test]
+    fn shadow_pso_cache_and_quad_uv_and_blend_math() {
+        // SkyLight shadow PSO cache records unique IDs and matches partial-damage draws.
+        let mut psos = [0u32; 8];
+        let mut cnt = 0usize;
+        assert!(!has_shadow_pso(&psos[..cnt], 0x60));
+        record_shadow_pso(&mut psos, &mut cnt, 0x60);
+        record_shadow_pso(&mut psos, &mut cnt, 0x60);
+        assert_eq!(cnt, 1);
+        assert!(has_shadow_pso(&psos[..cnt], 0x60));
+        assert!(!has_shadow_pso(&psos[..cnt], 0x61));
+
+        // Rounded premultiplied /255 blend helper matches exact integer rounding.
+        assert_eq!(mul_div_255(255, 255), 255);
+        assert_eq!(mul_div_255(255, 0), 0);
+        assert_eq!(mul_div_255(128, 128), 64);
+        assert_eq!(mul_div_255(200, 128), 100);
+
+        // axis_aligned_quad_uv preserves flipped UVs and rejects rotated/skewed quads.
+        let xs = [10.0, 110.0, 110.0, 110.0, 10.0, 10.0];
+        let ys = [20.0, 20.0, 70.0, 70.0, 70.0, 20.0];
+        let us_flip = [1.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+        let vs_flip = [1.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            axis_aligned_quad_uv(&xs, &ys, &us_flip, &vs_flip, 10.0, 110.0, 20.0, 70.0),
+            Some((1.0, 1.0, 0.0, 0.0))
+        );
+        let us_rot = [0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+        let vs_rot = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0];
+        assert_eq!(
+            axis_aligned_quad_uv(&xs, &ys, &us_rot, &vs_rot, 10.0, 110.0, 20.0, 70.0),
+            None
+        );
     }
 }
