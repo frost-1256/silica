@@ -779,6 +779,39 @@ unsafe fn draw_boot_manager_page(c: &GopCanvas, selected: usize, settings: &Boot
     }
 }
 
+unsafe fn draw_cpu_identity_card(c: &GopCanvas, settings: &BootSettings, editing_cpu: bool) {
+    let total_w = (c.w.saturating_sub(80)).min(960);
+    let cx = (c.w - total_w) / 2;
+    let col_gap = 18;
+    let col_w = (total_w - col_gap) / 2;
+    let start_y = 122;
+    let row_h = 46;
+    let gap = 8;
+    let x = cx;
+    let y = start_y + 4 * (row_h + gap);
+
+    let mut cpu_id_buf = [0u8; 32];
+    let val: &str = if editing_cpu {
+        let n = (settings.cpu_name_len as usize).min(24);
+        cpu_id_buf[..n].copy_from_slice(&settings.cpu_name[..n]);
+        cpu_id_buf[n] = b'_';
+        core::str::from_utf8(&cpu_id_buf[..n + 1]).unwrap_or("_")
+    } else {
+        settings.cpu_name_str()
+    };
+
+    c.draw_round_card(x, y, col_w, row_h, COL_CARD_SEL, COL_ACCENT, 2);
+    c.fill_rect(x + 2, y + 7, 5, row_h - 14, COL_ACCENT);
+    c.draw_text(x + 18, y + 15, "CPU Identity", COL_TEXT, 2);
+
+    let vcol = if editing_cpu { COL_ACCENT } else { COL_BADGE_ON };
+    let pbg = if editing_cpu { COL_HEADER } else { COL_BADGE_BG };
+    let pw = val.len() * 8 + 24;
+    if pw + 16 < col_w {
+        c.draw_pill(x + col_w - pw - 14, y + 12, val, pbg, vcol, 1);
+    }
+}
+
 unsafe fn draw_setup_page(
     c: &GopCanvas,
     selected: usize,
@@ -828,9 +861,8 @@ unsafe fn draw_setup_page(
     };
     let mut cpu_id_buf = [0u8; 32];
     let cpu_id_str: &str = if editing_cpu {
-        let cur = settings.cpu_name_str().as_bytes();
-        let n = cur.len().min(24);
-        cpu_id_buf[..n].copy_from_slice(&cur[..n]);
+        let n = (settings.cpu_name_len as usize).min(24);
+        cpu_id_buf[..n].copy_from_slice(&settings.cpu_name[..n]);
         cpu_id_buf[n] = b'_';
         core::str::from_utf8(&cpu_id_buf[..n + 1]).unwrap_or("_")
     } else {
@@ -1116,31 +1148,44 @@ pub unsafe fn run_boot_menu(
                 MenuPage::Setup => {
                     // Inline text editor for custom CPU Identity name
                     if editing_cpu {
+                        let mut text_changed = false;
+                        let mut exit_edit = false;
                         if sc == 0x17 {
                             // ESC: cancel edit
                             settings.cpu_name = edit_cpu_backup.0;
                             settings.cpu_name_len = edit_cpu_backup.1;
                             editing_cpu = false;
+                            exit_edit = true;
                         } else if ch == b'\r' as u16 || ch == b'\n' as u16 {
                             // Enter: commit edit
                             editing_cpu = false;
                             if settings.cpu_name != edit_cpu_backup.0 || settings.cpu_name_len != edit_cpu_backup.1 {
                                 setup_dirty = true;
                             }
+                            exit_edit = true;
                         } else if ch == 0x08 || sc == 0x08 {
-                            // Backspace
+                            // Backspace (do not redraw when already empty)
                             if settings.cpu_name_len > 0 {
                                 settings.cpu_name_len -= 1;
                                 settings.cpu_name[settings.cpu_name_len as usize] = 0;
+                                text_changed = true;
                             }
                         } else if (0x20..=0x7E).contains(&ch) && settings.cpu_name_len < 24 {
                             let idx = settings.cpu_name_len as usize;
                             settings.cpu_name[idx] = ch as u8;
                             settings.cpu_name_len += 1;
+                            text_changed = true;
                         }
-                        if let Some(ref c) = canvas {
-                            draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                        if exit_edit {
+                            if let Some(ref c) = canvas {
+                                draw_setup_page(c, setup_sel, &settings, setup_status, setup_dirty, editing_cpu);
+                            }
+                        } else if text_changed {
+                            if let Some(ref c) = canvas {
+                                draw_cpu_identity_card(c, &settings, true);
+                            }
                         }
+                        let _ = stall(10_000);
                         continue;
                     }
                     // ESC (0x17): Discard changes & return without saving
